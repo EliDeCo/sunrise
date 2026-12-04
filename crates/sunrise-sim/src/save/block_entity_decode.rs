@@ -98,6 +98,33 @@ pub fn overlay_block_entity_source(
         block_entity_encode::mod_items_path(block),
     )
 }
+/// The chunk save over an overlaid block entity: only the fields vanilla saves, as it saves them.
+pub fn admit_saved_fields(saved: &mut Tag, items: &crate::items::Items, live_items: Option<Tag>) {
+    let stack = |tag: &Tag| {
+        crate::block_entity_nbt::stack(tag)
+            .and_then(|tag| item_from_nbt(&tag))
+            .map(|stack| item_to_nbt(&stack, items))
+    };
+    let Some(mut canonical) =
+        crate::block_entity_nbt::canonical_with_stack(saved, &stack, live_items)
+    else {
+        return;
+    };
+    if let Tag::Compound(map) = &mut *saved
+        && canonical.keys().all(|key| map.contains_key(key))
+    {
+        map.retain(|key, value| {
+            if let Some(admitted) = canonical.remove(key) {
+                *value = admitted;
+                true
+            } else {
+                false
+            }
+        });
+    } else {
+        *saved = Tag::Compound(canonical);
+    }
+}
 /// `block_entity_nbt::overlay`, then a container that now holds items loses its
 /// loot table (vanilla clears it when the loot is generated into the container).
 pub(super) fn merge_block_entity(

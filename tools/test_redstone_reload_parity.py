@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Block entity number fields loaded from disk in another type, saved and reloaded, against vanilla 26.3.
+"""Block entity fields loaded from disk in another type or not read at all, saved and reloaded, against vanilla 26.3.
 
 Vanilla reads a block entity's number fields with `get*Or` (any number type, through the number tag's own
 conversion, and a default for anything else) and saves them in the field's type: a hopper's `TransferCooldown` and a
 comparator's `OutputSignal` with `getIntOr` and `putInt` (`HopperBlockEntity`, `ComparatorBlockEntity`), a shelf's
 `align_items_to_bottom` and a sign's `is_waxed` with `getBooleanOr`, a spawner's `Delay` with `getShortOr` and an end
 gateway's `Age` with `getLongOr`. A lectern's `Page` is clamped into its book (`Mth.clamp(Page, 0, pages - 1)`) and a
-beacon's `Levels` is never loaded (0 until `updateBase`). A world holds them in another type when a tool, an old save or
-an edited file wrote it so. Vanilla 26.3 makes one flat world and saves these block entities far from spawn, then this
-script rewrites their values in the region file in other number types and as strings. Vanilla's dedicated server and
-Sunrise's (`sunrise-client --dedicated --nogui`) each load a copy, with no player on it and ticks frozen: the console
-forceloads the chunk (its first load, from disk), reads each value back (`data get block <pos> <key>`), changes a block
-of the chunk away from them (so the chunk is saved), saves (`save-all flush`) and stops. The script reads the saved
-fields, typed, from the region file (and checks the chunk was written again), then the server starts once more and reads
-them back. Every reply and every saved field must match vanilla's exactly, number type included.
+beacon's `Levels` is never loaded (0 until `updateBase`). A field vanilla saves only when it is set (a command block's
+`LastExecution`, a gateway's `ExactTeleport`, a sign's `allow_op_features`) is gone when it does not read, and so is a
+key no block entity reads: `saveWithFullMetadata`, which `data get` shows, writes only what was loaded. A world holds
+them in another type when a tool, an old save or an edited file wrote it so. Vanilla 26.3 makes one flat world and
+saves these block entities far from spawn, then this script rewrites their values in the region file in other number
+types and as strings. Vanilla's dedicated server and Sunrise's (`sunrise-client --dedicated --nogui`) each load a copy,
+with no player on it and ticks frozen: the console forceloads the chunk (its first load, from disk), reads each value
+back (`data get block <pos> <key>`), changes a block of the chunk away from them (so the chunk is saved), saves
+(`save-all flush`) and stops. The script reads the saved fields, typed, from the region file (and checks the chunk was
+written again), then the server starts once more and reads them back. Every reply and every saved field must match
+vanilla's exactly, number type included.
 
     python3 tools/test_redstone_reload_parity.py [--binary PATH]
 """
@@ -33,7 +36,7 @@ from tools import lab, test_locator_bar_parity as net, test_rust_parity as base
 from tools.test_dedicated_server_parity import Server
 
 NAME = 'redstone-reload-parity'
-# The block entities sit in one chunk (992..1007 on x and z), a row each, two blocks apart so none reads another.
+# The block entities sit in one chunk (992..1007 on x and z), a row each two blocks apart (the ninth on from x 1000).
 X, Y, Z = 992, -60, 992
 INTS = ['7', '23s', '-1b', '4294967297L', '-1.5f', '15.75d', '"wrong"']
 # (block, block entity key, the values it is given by SNBT): one block entity per value.
@@ -46,12 +49,20 @@ CASES = [
     ('minecraft:oak_sign', 'is_waxed', ['2b', '256', '1.5d', '"wrong"']),
     ('minecraft:lectern[has_book=true]', 'Page', ['10s', '10', '-1', '1.5d', '"wrong"']),
     ('minecraft:beacon', 'Levels', ['4s', '4', '-1', '1.5d', '"wrong"']),
+    ('minecraft:command_block', 'LastExecution', ['7', '1.5d', '"wrong"']),
+    ('minecraft:end_gateway', 'ExactTeleport', ['2b', '1.5d', '"x"']),
+    ('minecraft:oak_sign', 'allow_op_features', ['2b', '"x"']),
+    ('minecraft:barrel', 'sunrise_probe', ['1b', '"x"']),
 ]
 # The other fields a block is placed with: a lectern's two-page book.
 PLACED = {
     'minecraft:lectern[has_book=true]':
         'Book:{id:"minecraft:writable_book",count:1,components:{"minecraft:writable_book_content":{pages:["a","b"]}}},',
 }
+# Keys a block entity placed with `{key:0}` does not save: the rewrite adds them.
+ADDED = {'LastExecution', 'ExactTeleport', 'allow_op_features', 'sunrise_probe'}
+GONE = {('LastExecution', '"wrong"'), ('ExactTeleport', '"x"'), ('allow_op_features', '"x"'),
+        ('sunrise_probe', '1b'), ('sunrise_probe', '"x"')}
 # A block of the chunk away from the block entities: setting it makes the chunk unsaved.
 DIRT = (X + 15, Y, Z + 15)
 KINDS = {1: 'byte', 2: 'short', 3: 'int', 4: 'long', 5: 'float', 6: 'double', 8: 'string'}
@@ -101,7 +112,7 @@ def overworld(command):
 def positions():
     for row, (block, key, values) in enumerate(CASES):
         for i, value in enumerate(values):
-            yield block, key, value, (X + i, Y, Z + 2 * row)
+            yield block, key, value, (X + 8 * (row // 8) + i, Y, Z + 2 * (row % 8))
 
 
 def read(console):
@@ -214,7 +225,9 @@ def rewrite_region(region, wanted):
             if pos in wanted:
                 key, value = wanted[pos]
                 if not any(n == key.encode() for n, _ in fields):
-                    raise AssertionError(f'{region}: the block entity at {pos} has no {key}')
+                    if key not in ADDED:
+                        raise AssertionError(f'{region}: the block entity at {pos} has no {key}')
+                    fields.append((key.encode(), (0, None)))
                 fields[:] = [(n, snbt_tag(value) if n == key.encode() else v) for n, v in fields]
                 done.add(pos)
         chunks[i] = head + write_tag(root)
@@ -341,9 +354,15 @@ def main():
     (build / 'vanilla.txt').write_text('\n'.join(expected) + '\n')
     (build / 'sunrise.txt').write_text('\n'.join(actual) + '\n')
     wanted = sum(len(values) for _, _, values in CASES)
-    if sum('has the following block data' in l for l in expected) != 2 * wanted:
-        raise AssertionError(f'vanilla did not answer every read (see {build}/vanilla.txt)')
-    if any(l.startswith('disk ') and ' 0:None' in l for l in expected):
+    # Vanilla loads every value but those in GONE, which `data get` finds nothing of and the save leaves out.
+    gone = [(key, value) in GONE for _, key, value, _ in positions()]
+    for phase in ('loaded', 'reloaded'):
+        replies = [l for l in expected if l.startswith(phase + ' ')]
+        answers = ['Found no elements matching' in l if g else 'has the following block data' in l
+                   for l, g in zip(replies, gone)]
+        if len(replies) != wanted or not all(answers):
+            raise AssertionError(f'vanilla did not answer every {phase} read (see {build}/vanilla.txt)')
+    if [' 0:None' in l for l in expected if l.startswith('disk ')] != gone:
         raise AssertionError(f'vanilla did not save every tested field (see {build}/vanilla.txt)')
     if expected != actual:
         import difflib

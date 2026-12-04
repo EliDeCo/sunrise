@@ -102,12 +102,17 @@ pub fn live_full_metadata(
         .and_then(|saved| saved.block_entity_sources.iter().find(|(p, _)| *p == key))
         .map(|(_, original)| original)
         .filter(|original| block_entity_nbt::id(original) == block_entity_nbt::id(&current));
-    match original {
-        Some(original) => {
-            sunrise_sim::save::overlay_block_entity_source(original, entity, block, &current, items)
-        }
-        None => current,
+    let Some(original) = original else {
+        return current;
+    };
+    let mut tag =
+        sunrise_sim::save::overlay_block_entity_source(original, entity, block, &current, items);
+    // Fields the loaded NBT held that vanilla drops on load (unknown keys, unreadable values) go.
+    sunrise_sim::save::admit_saved_fields(&mut tag, items, None);
+    if let Tag::Compound(fields) = &mut tag {
+        fields.remove(&"keepPacked".into());
     }
+    tag
 }
 
 impl Pending {
@@ -1688,6 +1693,52 @@ impl GameLevel<'_> {
                 motion: Some(piece.motion),
                 delay: 0,
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use sunrise_level::chunk::{Chunk, ChunkExtras};
+    use sunrise_world::registry::BlockStateId;
+
+    /// `saveWithFullMetadata` after a first load: what vanilla does not read is gone.
+    #[test]
+    fn the_full_metadata_of_a_loaded_block_entity_drops_what_vanilla_does_not_read() {
+        let items = Items::empty();
+        let snbt = |text: &str| sunrise_core::nbt::parse_snbt(text).unwrap().0;
+        let gateway = snbt(r#"{id:"minecraft:end_gateway",x:1,y:64,z:1,Age:5L,ExactTeleport:"x"}"#);
+        let chest = snbt(r#"{id:"minecraft:chest",x:3,y:64,z:1,Items:[],sunrise_probe:1b}"#);
+        let extras = ChunkExtras {
+            block_entity_sources: vec![((1, 64, 1), gateway.clone()), ((3, 64, 1), chest)],
+            ..Default::default()
+        };
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.saved = Some(Arc::new(extras));
+        let mut world = sunrise_level::world::World::new(BlockStateId(0), 0);
+        world.chunks.insert((0, 0), Arc::new(chunk));
+        let decoded = sunrise_sim::save::decode_end_gateway(&gateway);
+        for (key, entity, block) in [
+            (
+                (1, 64, 1),
+                BlockEntity::EndGateway(decoded),
+                "minecraft:end_gateway",
+            ),
+            (
+                (3, 64, 1),
+                BlockEntity::Chest(vec![None; 27]),
+                "minecraft:chest",
+            ),
+        ] {
+            let current =
+                sunrise_sim::save::block_entity_encode::encode(key, &entity, block, &items);
+            let view = live_full_metadata(&world, key, &entity, block, &items, current);
+            assert_eq!(view.get("ExactTeleport"), None, "{block}");
+            assert_eq!(view.get("sunrise_probe"), None, "{block}");
+            assert_eq!(view.get("keepPacked"), None, "{block}");
+            assert_eq!(view.get("id"), Some(&Tag::String(block.into())));
         }
     }
 }
