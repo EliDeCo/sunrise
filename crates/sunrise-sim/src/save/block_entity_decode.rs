@@ -125,6 +125,17 @@ pub fn admit_saved_fields(saved: &mut Tag, items: &crate::items::Items, live_ite
         *saved = Tag::Compound(canonical);
     }
 }
+/// An overlaid block entity's view: a vanilla type keeps what vanilla saves, a mod's is its own.
+pub fn admit_viewed_fields(view: &mut Tag, items: &crate::items::Items) {
+    let id = crate::block_entity_nbt::id(view);
+    if !id.is_some_and(|id| crate::block_entity_types::declared(&id)) {
+        admit_saved_fields(view, items, None);
+    }
+    // `keepPacked` is chunk-only, for either kind.
+    if let Tag::Compound(fields) = view {
+        fields.remove(&"keepPacked".into());
+    }
+}
 /// `block_entity_nbt::overlay`, then a container that now holds items loses its
 /// loot table (vanilla clears it when the loot is generated into the container).
 pub(super) fn merge_block_entity(

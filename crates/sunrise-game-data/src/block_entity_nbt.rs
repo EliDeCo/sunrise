@@ -216,10 +216,29 @@ fn f32_tag(v: f32) -> Tag {
     Tag::Float(v.to_bits())
 }
 
-/// `TheEndGatewayBlockEntity.loadAdditional`: BlockPos.CODEC and Level.isInSpawnableBounds.
+/// `Number.intValue` of a numeric tag's boxed value: a long keeps its low bits, a float truncates.
+fn int_value(tag: &Tag) -> Option<i32> {
+    Some(match tag {
+        Tag::Byte(v) => i32::from(*v),
+        Tag::Short(v) => i32::from(*v),
+        Tag::Int(v) => *v,
+        Tag::Long(v) => *v as i32,
+        Tag::Float(b) => f32::from_bits(*b) as i32,
+        Tag::Double(b) => f64::from_bits(*b) as i32,
+        _ => return None,
+    })
+}
+
+/// `TheEndGatewayBlockEntity.loadAdditional`: BlockPos.CODEC (3 numbers) and isInSpawnableBounds.
 pub fn gateway_exit(tag: &Tag) -> Option<[i32; 3]> {
-    let Tag::IntArray(v) = tag else { return None };
-    let p: [i32; 3] = v.as_slice().try_into().ok()?;
+    let v: Vec<i32> = match tag {
+        Tag::IntArray(v) => v.clone(),
+        Tag::ByteArray(v) => v.iter().map(|b| i32::from(*b as i8)).collect(),
+        Tag::LongArray(v) => v.iter().map(|l| *l as i32).collect(),
+        Tag::List(v) => v.iter().map(int_value).collect::<Option<_>>()?,
+        _ => return None,
+    };
+    let p: [i32; 3] = v.try_into().ok()?;
     ((-30_000_000..30_000_000).contains(&p[0])
         && (-20_000_000..20_000_000).contains(&p[1])
         && (-30_000_000..30_000_000).contains(&p[2]))
@@ -674,7 +693,9 @@ fn saved_fields(
         }
         "minecraft:end_gateway" => {
             f.long("Age", 0);
-            f.keep("exit_portal", |t| gateway_exit(t).is_some());
+            if let Some(exit) = tag.get("exit_portal").and_then(gateway_exit) {
+                f.put("exit_portal", Tag::IntArray(exit.to_vec()));
+            }
             if flag(tag.get("ExactTeleport")) == Some(true) {
                 f.put("ExactTeleport", boolean(true));
             }

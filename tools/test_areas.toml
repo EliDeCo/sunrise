@@ -86,6 +86,7 @@ cargo = [
   { package = "sunrise-level", target = "lib", filter = "block_entities::tests::" },
   { package = "sunrise-gameplay", target = "lib", filter = "game::server_side::block_edits::tests::" },
   { package = "sunrise-world", target = "lib", filter = "profile_codec::tests::" },
+  { package = "sunrise-gameplay-common", target = "lib", filter = "game::spill_common::tests::" },
   { package = "sunrise-level", target = "lib", filter = "profile_lookup::tests::" },
   { package = "sunrise-world", target = "lib", filter = "level::" },
   { package = "sunrise-world", target = "lib", filter = "piston_" },

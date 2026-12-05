@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """Block entity fields loaded from disk in another type or not read at all, saved and reloaded, against vanilla 26.3.
 
-Vanilla reads a block entity's number fields with `get*Or` (any number type, through the number tag's own
-conversion, and a default for anything else) and saves them in the field's type: a hopper's `TransferCooldown` and a
-comparator's `OutputSignal` with `getIntOr` and `putInt` (`HopperBlockEntity`, `ComparatorBlockEntity`), a shelf's
+Vanilla reads a block entity's number fields with `get*Or` (any number type, through the number tag's own conversion,
+and a default for anything else) and saves them in the field's type: a hopper's `TransferCooldown` and a comparator's
+`OutputSignal` with `getIntOr` and `putInt` (`HopperBlockEntity`, `ComparatorBlockEntity`), a shelf's
 `align_items_to_bottom` and a sign's `is_waxed` with `getBooleanOr`, a spawner's `Delay` with `getShortOr` and an end
 gateway's `Age` with `getLongOr`. A lectern's `Page` is clamped into its book (`Mth.clamp(Page, 0, pages - 1)`) and a
-beacon's `Levels` is never loaded (0 until `updateBase`). A field vanilla saves only when it is set (a command block's
-`LastExecution`, a gateway's `ExactTeleport`, a sign's `allow_op_features`) is gone when it does not read, and so is a
-key no block entity reads: `saveWithFullMetadata`, which `data get` shows, writes only what was loaded. A world holds
-them in another type when a tool, an old save or an edited file wrote it so. Vanilla 26.3 makes one flat world and
-saves these block entities far from spawn, then this script rewrites their values in the region file in other number
-types and as strings. Vanilla's dedicated server and Sunrise's (`sunrise-client --dedicated --nogui`) each load a copy,
-with no player on it and ticks frozen: the console forceloads the chunk (its first load, from disk), reads each value
-back (`data get block <pos> <key>`), changes a block of the chunk away from them (so the chunk is saved), saves
-(`save-all flush`) and stops. The script reads the saved fields, typed, from the region file (and checks the chunk was
-written again), then the server starts once more and reads them back. Every reply and every saved field must match
-vanilla's exactly, number type included.
+beacon's `Levels` is never loaded (0 until `updateBase`). A field vanilla saves only when it is set (a command
+block's `LastExecution`, a gateway's `ExactTeleport`, a sign's `allow_op_features`) is gone when it does not read,
+and so is a key no block entity reads: `saveWithFullMetadata`, which `data get` shows, writes only what was loaded. A
+gateway's `exit_portal` is read with `BlockPos.CODEC`: three numbers in any list or array, each taken as `intValue`,
+and saved as an int array. A world holds them in another type when a tool, an old save or an edited file wrote it so.
+Vanilla 26.3 makes one flat world and saves these block entities far from spawn, then this script rewrites their
+values in the region file in other number types and as strings. Vanilla's dedicated server and Sunrise's
+(`sunrise-client --dedicated --nogui`) each load a copy, with no player on it and ticks frozen: the console
+forceloads the chunk (its first load, from disk), reads each value back (`data get block <pos> <key>`), changes a
+block of the chunk away from them (so the chunk is saved), saves (`save-all flush`) and stops. The script reads the
+saved fields, typed, from the region file (and checks the chunk was written again), then the server starts once more
+and reads them back. Every reply and every saved field must match vanilla's exactly, number type included.
 
     python3 tools/test_redstone_reload_parity.py [--binary PATH]
 """
@@ -36,7 +37,7 @@ from tools import lab, test_locator_bar_parity as net, test_rust_parity as base
 from tools.test_dedicated_server_parity import Server
 
 NAME = 'redstone-reload-parity'
-# The block entities sit in one chunk (992..1007 on x and z), a row each two blocks apart (the ninth on from x 1000).
+# One chunk (992..1007 on x and z): a row per case, two apart on z; the first eight start at x 992, the rest at 1000.
 X, Y, Z = 992, -60, 992
 INTS = ['7', '23s', '-1b', '4294967297L', '-1.5f', '15.75d', '"wrong"']
 # (block, block entity key, the values it is given by SNBT): one block entity per value.
@@ -53,6 +54,8 @@ CASES = [
     ('minecraft:end_gateway', 'ExactTeleport', ['2b', '1.5d', '"x"']),
     ('minecraft:oak_sign', 'allow_op_features', ['2b', '"x"']),
     ('minecraft:barrel', 'sunrise_probe', ['1b', '"x"']),
+    ('minecraft:end_gateway', 'exit_portal', ['[0,64,0]', '[B;-1b,64b,0b]', '[L;4294967296L,64L,-1L]',
+                                              '[0.9d,64.5d,-0.9d]', '[0,64]']),
 ]
 # The other fields a block is placed with: a lectern's two-page book.
 PLACED = {
@@ -60,9 +63,9 @@ PLACED = {
         'Book:{id:"minecraft:writable_book",count:1,components:{"minecraft:writable_book_content":{pages:["a","b"]}}},',
 }
 # Keys a block entity placed with `{key:0}` does not save: the rewrite adds them.
-ADDED = {'LastExecution', 'ExactTeleport', 'allow_op_features', 'sunrise_probe'}
+ADDED = {'LastExecution', 'ExactTeleport', 'allow_op_features', 'sunrise_probe', 'exit_portal'}
 GONE = {('LastExecution', '"wrong"'), ('ExactTeleport', '"x"'), ('allow_op_features', '"x"'),
-        ('sunrise_probe', '1b'), ('sunrise_probe', '"x"')}
+        ('sunrise_probe', '1b'), ('sunrise_probe', '"x"'), ('exit_portal', '[0,64]')}
 # A block of the chunk away from the block entities: setting it makes the chunk unsaved.
 DIRT = (X + 15, Y, Z + 15)
 KINDS = {1: 'byte', 2: 'short', 3: 'int', 4: 'long', 5: 'float', 6: 'double', 8: 'string'}
@@ -173,9 +176,15 @@ def write_tag(tag):
 
 
 def snbt_tag(text):
-    """The few SNBT values CASES holds, as tags."""
+    """The few SNBT values CASES holds, as tags: strings, numbers, and arrays and lists of numbers."""
     if text.startswith('"'):
         return (8, text.strip('"').encode())
+    if text.startswith('['):
+        kind, _, body = text[1:-1].rpartition(';')
+        items = [snbt_tag(item) for item in body.split(',')]
+        if kind:
+            return ({'B': 7, 'I': 11, 'L': 12}[kind], [value for _, value in items])
+        return (9, (items[0][0], items))
     kind = {'b': 1, 's': 2, 'L': 4, 'f': 5, 'd': 6}.get(text[-1], 3)
     number = text[:-1] if kind != 3 else text
     return (kind, float(number) if kind in (5, 6) else int(number))
