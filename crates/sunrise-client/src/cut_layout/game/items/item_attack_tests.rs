@@ -253,6 +253,106 @@ fn inventory_tick_edits_the_acting_guests_live_slot() {
     });
 }
 
+/// `hurt_enemy` hears a blow that lands on an Ender Dragon part as a hit on the dragon itself
+/// (`Player.itemAttackInteraction` hands `hurtEnemy` the part's `parentMob`), and still hears a
+/// blow on a mob as before.
+#[test]
+#[ignore = "daily"]
+fn hurt_enemy_hears_a_hit_on_a_dragon_part_as_the_dragon() {
+    use sunrise_gameplay_common::game::dragon_common::{Crystal, Dragon, Phase};
+    let probe = Probe::default();
+    with_probe(&probe, || {
+        with_game(|game| {
+            game.with_turn(|game, lp| {
+                let mut player = PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5));
+                player.entity_id = 7;
+                game.hold_console_body(lp, Box::new(player));
+                lp.common.pl.pitch = -90.0;
+                lp.common.pl.inventory[lp.common.pl.selected] =
+                    Some(ItemStack::new("minecraft:iron_sword", 1));
+
+                // Admit a live dragon out of reach, and an End Crystal right above the player.
+                let mut dragon = Dragon::new(
+                    Vec3::new(0.5, 90.0, 0.5),
+                    0.0,
+                    sunrise_level::random_source::fresh_entity_random(),
+                );
+                dragon.id = 15;
+                let dragon_key = game.admit_dragon(lp, dragon, None).unwrap();
+
+                // Punching an End Crystal while a dragon is alive must not fire `hurt_enemy` as the dragon.
+                let crystal_key = game
+                    .admit_crystal(
+                        lp,
+                        Crystal::new(30, Vec3::new(0.5, 66.0, 0.5), false, 0),
+                        [0, 0, 0, 30],
+                    )
+                    .unwrap();
+                lp.pl.attack_ticks = 100;
+                assert!(game.attack(lp));
+                assert!(!lp.common.lv.bodies.crystals.contains(crystal_key));
+                assert!(probe.0.lock().unwrap().hits.is_empty());
+
+                // Move the dragon's body part just above the player's eyes while the dragon itself stays elsewhere.
+                lp.common
+                    .lv
+                    .bodies
+                    .dragons
+                    .get_mut(dragon_key)
+                    .unwrap()
+                    .parts[2]
+                    .0 = Vec3::new(0.5, 66.0, 0.5);
+                lp.pl.attack_ticks = 100;
+                assert!(game.attack(lp));
+                assert!(lp.common.lv.bodies.dragons.get(dragon_key).unwrap().health < 200.0);
+                assert_eq!(
+                    probe.0.lock().unwrap().hits,
+                    [(15, "minecraft:ender_dragon".to_owned())]
+                );
+
+                // A refused hit on a dying dragon must not fire `hurt_enemy`.
+                lp.common
+                    .lv
+                    .bodies
+                    .dragons
+                    .get_mut(dragon_key)
+                    .unwrap()
+                    .phase = Phase::Dying {
+                    target: None,
+                    time: 0,
+                };
+                lp.pl.attack_ticks = 100;
+                assert!(game.attack(lp));
+                assert_eq!(
+                    probe.0.lock().unwrap().hits,
+                    [(15, "minecraft:ender_dragon".to_owned())]
+                );
+
+                // A zombie in the same place: heard as the zombie.
+                lp.common.lv.bodies.dragons.remove(dragon_key);
+                let zombie = game
+                    .spawn_mob(
+                        lp,
+                        "minecraft:zombie",
+                        [0.5, 66.0, 0.5],
+                        true,
+                        SpawnSite::Raw,
+                    )
+                    .unwrap();
+                lp.pl.attack_ticks = 100;
+                assert!(game.attack(lp));
+                assert_eq!(
+                    probe.0.lock().unwrap().hits,
+                    [
+                        (15, "minecraft:ender_dragon".to_owned()),
+                        (zombie, "minecraft:zombie".to_owned())
+                    ]
+                );
+            });
+        });
+    });
+}
+
 /// `swing_hand` asks the item in that hand first: a cancel starts no swing, a pass swings as
 /// before, and a hand holding an item without the Part is not asked.
 #[test]
