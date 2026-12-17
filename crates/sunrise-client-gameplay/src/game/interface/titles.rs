@@ -18,6 +18,32 @@ impl ClientGame<'_> {
             self.client.titles.set_overlay(line, animate_color);
         }
     }
+    /// `Hud.setTitle(title)` on this window's HUD, outside a borrowed server
+    /// guest's turn: no chat, narration or packet, as the direct setter does none.
+    pub(in crate::game) fn set_title(&mut self, title: Text) {
+        if self.common.native_window() {
+            self.client.titles.set_title(title);
+        }
+    }
+    /// `Hud.setSubtitle(subtitle)` on this window's HUD, outside a borrowed
+    /// server guest's turn: no chat, narration or packet, as the direct setter does none.
+    pub(in crate::game) fn set_subtitle(&mut self, subtitle: Text) {
+        if self.common.native_window() {
+            self.client.titles.set_subtitle(subtitle);
+        }
+    }
+    /// `Hud.setTimes(fade_in, stay, fade_out)` on this window's HUD.
+    pub(in crate::game) fn set_title_times(&mut self, fade_in: i32, stay: i32, fade_out: i32) {
+        if self.common.native_window() {
+            self.client.titles.set_times(fade_in, stay, fade_out);
+        }
+    }
+    /// `Hud.clearTitles()` on this window's HUD.
+    pub(in crate::game) fn clear_titles(&mut self) {
+        if self.common.native_window() {
+            self.client.titles.clear();
+        }
+    }
 
     /// `Hud.extractOverlayMessage`: the action bar.
     pub(in crate::game::client_side) fn draw_overlay_message(&self, batch: &mut HudBatch) {

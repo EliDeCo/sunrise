@@ -47,6 +47,41 @@ pub trait ClientViewClientHost {
     fn set_overlay_message(&mut self, line: Text, animate_color: bool)
     -> Result<(), TextFormError>;
     /// Side: client.
+    /// Shows `title` in the middle of this window's screen, as `Hud.setTitle`
+    /// does: it replaces the current title, empty text included, and restarts the
+    /// stock title timer and fade (`Hud.tick`, `Hud.extractTitle`) from the
+    /// current fade-in, stay and fade-out times. One slot: a server's title
+    /// packet replaces a mod's title, and a mod's title replaces theirs. Nothing
+    /// joins chat or its history, no chat event fires, nothing is narrated and
+    /// nothing is sent. Text the boundary refuses is an error and the previous
+    /// title stays.
+    fn set_title(&mut self, title: Text) -> Result<(), TextFormError>;
+    /// Side: client.
+    /// Shows `subtitle` under this window's title, as `Hud.setSubtitle` does: it
+    /// replaces the current subtitle, empty text included. The subtitle shows
+    /// only with a title, and setting it does not restart the title timer, so set
+    /// the title first, or re-set it, to show a subtitle. One slot: a server's
+    /// subtitle packet replaces a mod's subtitle, and a mod's subtitle replaces
+    /// theirs. Nothing joins chat or its history, no chat event fires, nothing is
+    /// narrated and nothing is sent. Text the boundary refuses is an error and
+    /// the previous subtitle stays.
+    fn set_subtitle(&mut self, subtitle: Text) -> Result<(), TextFormError>;
+    /// Side: client.
+    /// Sets the title fade-in, stay and fade-out times in ticks, as
+    /// `Hud.setTimes` does: a negative value keeps the current time for that
+    /// part. The defaults are 10, 70 and 20. A title already showing takes the
+    /// new times at once, its remaining time restarted from them; a later title
+    /// uses them from the start. Call this before `set_title` to show a new title
+    /// for a custom length. Nothing is shown, sent or narrated by this call
+    /// alone.
+    fn set_title_times(&mut self, fade_in: i32, stay: i32, fade_out: i32);
+    /// Side: client.
+    /// Clears this window's title and subtitle at once, as `Hud.clearTitles`
+    /// does: both go away immediately, whatever their timer says. A server's
+    /// later title packet shows again as normal. Nothing joins chat, nothing is
+    /// narrated and nothing is sent.
+    fn clear_titles(&mut self);
+    /// Side: client.
     /// The window's camera type (`Options.getCameraType`), including its latest pending request.
     fn camera_type(&self) -> CameraType;
     /// Side: client.

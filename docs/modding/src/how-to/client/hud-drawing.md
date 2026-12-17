@@ -176,6 +176,27 @@ way round. Nothing is added to chat, narrated or sent. Text the boundary refuses
 {{#include ../../../examples/src/client_rendering.rs:tool_mode_changed}}
 ```
 
+## Showing a title
+
+A client mod puts a title in the middle of the screen with
+`host.set_title(title)`, as `Hud.setTitle` does in Java. No player handle or
+connection is needed: it is this window's HUD. Each call replaces the current
+title (empty text too) and restarts the stock timer and fade from the current
+fade-in, stay and fade-out times, which default to 10, 70 and 20 ticks. The
+game's own titles use the same slot, so a server's title packet replaces a
+mod's title, and the other way round. Nothing is added to chat, narrated or
+sent. Text the boundary refuses returns `Err(TextFormError)` and the previous
+title stays.
+
+A subtitle goes under the title with `host.set_subtitle(subtitle)`. It shows
+only while a title is showing, and setting it does not restart the title
+timer, so set the title first, or re-set it, to show a subtitle. To show a
+title for a custom length, call `host.set_title_times(fade_in, stay, fade_out)`
+before `set_title`; a negative value keeps the current time for that part, and
+a title already showing takes the new times at once. `host.clear_titles()`
+removes the title and subtitle immediately. A mod can read back what is on
+screen with `client_titles()`.
+
 ## Registering F3 text
 
 Push a `DebugEntry::text(id, group, lines)` in `Hooks::register_debug_entries` at client
