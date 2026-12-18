@@ -136,6 +136,98 @@ impl ClientBossBarEntry {
     }
 }
 
+/// The server dialog open now, read with `ClientSession::client_dialog_view`:
+/// what this client has been sent, changing as the server opens, replaces and
+/// clears dialogs. Content only: current input values are not exposed, so a
+/// password field's contents stay unreadable.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub struct ClientDialogView {
+    /// The dialog title (`CommonDialogData.title`) as the server sent it.
+    pub title: Text,
+    /// The body entries in sent order.
+    pub body: Vec<ClientDialogBody>,
+    /// The inputs in sent order.
+    pub inputs: Vec<ClientDialogInput>,
+    /// The button labels in dialog order: a notice dialog's button, a
+    /// confirmation's yes then no, a multi-action dialog's actions then its
+    /// exit button, a dialog list's entries then its exit button, and a
+    /// server-links dialog's exit button when it has one.
+    pub buttons: Vec<Text>,
+}
+
+impl ClientDialogView {
+    /// A dialog view from its parts.
+    pub fn new(
+        title: Text,
+        body: Vec<ClientDialogBody>,
+        inputs: Vec<ClientDialogInput>,
+        buttons: Vec<Text>,
+    ) -> Self {
+        Self {
+            title,
+            body,
+            inputs,
+            buttons,
+        }
+    }
+}
+
+/// One body entry of the open server dialog (`DialogBody`).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub enum ClientDialogBody {
+    /// A plain message (`PlainMessage`): its contents.
+    Message(Text),
+    /// An item body (`ItemBody`): its description text when the server sent
+    /// one. The item itself is not exposed.
+    Item {
+        /// The description beside the item, when sent.
+        description: Option<Text>,
+    },
+}
+
+/// One input of the open server dialog (`Input`): the key its value goes by,
+/// its label and its control kind. The current value is not exposed.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub struct ClientDialogInput {
+    /// The key the input's value is submitted under.
+    pub key: String,
+    /// The input's label as the server sent it.
+    pub label: Text,
+    /// The input's control kind.
+    pub kind: ClientDialogInputKind,
+}
+
+impl ClientDialogInput {
+    /// A dialog input from its parts.
+    pub fn new(key: String, label: Text, kind: ClientDialogInputKind) -> Self {
+        Self { key, label, kind }
+    }
+}
+
+/// The control kind of a dialog input (`InputControl`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub enum ClientDialogInputKind {
+    /// A text field (`TextInput`); `multiline` when it is a multiline one.
+    Text {
+        /// Whether the field takes more than one line.
+        multiline: bool,
+    },
+    /// A checkbox (`BooleanInput`).
+    Boolean,
+    /// A cycling choice (`SingleOptionInput`).
+    SingleOption,
+    /// A slider (`NumberRangeInput`).
+    NumberRange,
+}
+
 /// The local player's current block-breaking operation. An unavailable player
 /// returns `None` from the handle, distinct from [`Self::Idle`].
 #[derive(Clone, Copy, Debug, PartialEq)]

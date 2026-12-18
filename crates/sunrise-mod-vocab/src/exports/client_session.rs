@@ -1,5 +1,6 @@
 pub use client::client_session::{
-    BlockBreakingState, ClientBossBarEntry, ClientFishingHook, ClientFrameStats, ClientServer,
+    BlockBreakingState, ClientBossBarEntry, ClientDialogBody, ClientDialogInput,
+    ClientDialogInputKind, ClientDialogView, ClientFishingHook, ClientFrameStats, ClientServer,
     ClientSessionReadError, ClientTabList, ClientTabListEntry, ClientTitles, ItemUse,
 };
 pub use client::client_session::{

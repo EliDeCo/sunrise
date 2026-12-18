@@ -128,6 +128,18 @@ pub trait ClientSession {
     fn client_boss_bars(&self) -> Result<Option<Vec<ClientBossBarEntry>>, ClientSessionReadError> {
         Err(ClientSessionReadError::Unavailable)
     }
+    /// Side: client.
+    /// The server dialog open now: its title, body entries, inputs (key, label and
+    /// control kind, never the current value) and button labels, in sent order. What
+    /// this client has been sent; `Ok(None)` when no dialog is open, including while
+    /// only the waiting-for-response screen shows. Unlike the other session reads
+    /// this has no logged-in gate: a dialog can open during the configuration phase,
+    /// before login completes, and the read answers then too. A text conversion
+    /// error is returned for the failing read. No plaintext is substituted. Sends
+    /// nothing, and fills, presses and closes nothing.
+    fn client_dialog_view(&self) -> Result<Option<ClientDialogView>, ClientSessionReadError> {
+        Err(ClientSessionReadError::Unavailable)
+    }
 }
 /// The commands service, reached through its host.
 pub trait Commands {
