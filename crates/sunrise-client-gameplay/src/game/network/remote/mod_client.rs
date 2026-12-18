@@ -636,7 +636,7 @@ impl crate::game::ClientGame<'_> {
             C::UpdateRecipes(p) => self.remote_recipe_properties(lp, p),
 
             C::RecipeBookAdd(p) => self.remote_recipe_book_add(lp, p),
-            C::RecipeBookRemove(p) => self.remote_recipe_book_remove(p),
+            C::RecipeBookRemove(p) => self.remote_recipe_book_remove(lp, p),
             C::RecipeBookSettings(p) => self.remote_recipe_book_settings(lp, p),
             C::PlaceGhostRecipe(p) => self.remote_ghost_recipe(lp, p),
             C::MerchantOffers(p) => self.remote_merchant_offers(lp, p),
