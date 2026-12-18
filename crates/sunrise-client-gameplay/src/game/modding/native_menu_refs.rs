@@ -285,6 +285,51 @@ impl ClientGame<'_> {
         Ok(Some(&merchant.session.offers))
     }
 
+    /// The selected offer index of the local player's open merchant menu
+    /// (`MerchantScreen.shopItem`): the session's selection hint, while it
+    /// still names a synchronized offer.
+    pub(in crate::game) fn menu_selected_trade(
+        &self,
+        lp: &crate::game::ClientTurn,
+        menu: MenuRef,
+    ) -> Option<usize> {
+        if self.native_client_menu_name(menu) != Some("minecraft:merchant") {
+            return None;
+        }
+        let session = &lp
+            .common
+            .pl
+            .station
+            .as_ref()
+            .and_then(|station| station.merchant.as_ref())?
+            .session;
+        (session.selection_hint < session.offers.len()).then_some(session.selection_hint)
+    }
+
+    /// Select an offer on the local player's open merchant menu as its trade
+    /// button does, through the same prediction and `SelectTrade` send.
+    pub(in crate::game) fn menu_select_trade(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        menu: MenuRef,
+        index: usize,
+    ) -> bool {
+        if self.common.is_logical_server()
+            || self.native_client_menu_name(menu) != Some("minecraft:merchant")
+            || lp
+                .common
+                .pl
+                .station
+                .as_ref()
+                .and_then(|station| station.merchant.as_ref())
+                .is_none_or(|merchant| index >= merchant.session.offers.len())
+        {
+            return false;
+        }
+        self.try_move_items(lp, index);
+        true
+    }
+
     pub(in crate::game) fn native_client_menu_name(&self, menu: MenuRef) -> Option<&str> {
         let remote = self
             .client

@@ -143,8 +143,13 @@ A refused click sends the authoritative offers and contents again to correct the
 
 `Ok(None)` means the handle is no longer current, doesn't belong to the local player, or isn't a
 merchant menu. An open merchant menu can return `Ok(Some(vec![]))` before the offers arrive.
+
 `Err(LevelReadError::Unavailable)` means the snapshot couldn't be read. The call doesn't select
 an offer, buy anything, or send packets; the server still decides every trade.
+
+`menu.selected_trade(host)` reads which offer is selected on that menu, and
+`menu.select_trade(host, index)` selects one as pressing its trade button does, predicting the
+payment move and sending the select packet; an index past the offers is refused.
 
 ## Frame coordinates
 
