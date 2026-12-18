@@ -780,6 +780,10 @@ mod tests {
                 let level = game.level(lp, "minecraft:overworld").unwrap();
                 lp.common.lv.border.set_center([12.0, -8.0]).unwrap();
                 lp.common.lv.border.set_size(40.0).unwrap();
+                lp.common.lv.border.damage_per_block = 1.5;
+                lp.common.lv.border.safe_zone = 7.0;
+                lp.common.lv.border.warning_distance = 9;
+                lp.common.lv.border.warning_time = 120;
                 assert_eq!(
                     level.world_border(&sunrise_gameplay::game::server_side::ServerAtRef {
                         g: game,
@@ -787,10 +791,38 @@ mod tests {
                     }),
                     Some([-8.0, -28.0, 32.0, 12.0])
                 );
+                assert_eq!(
+                    level.world_border_damage(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some((1.5, 7.0))
+                );
+                assert_eq!(
+                    level.world_border_warning(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    Some((9, 120))
+                );
                 let stale_epoch = WorldEpoch::new(level.epoch().get() + 1);
                 let stale = LevelRef::new(stale_epoch, level.dimension());
                 assert_eq!(
                     stale.world_border(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    None
+                );
+                assert_eq!(
+                    stale.world_border_damage(&sunrise_gameplay::game::server_side::ServerAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    None
+                );
+                assert_eq!(
+                    stale.world_border_warning(&sunrise_gameplay::game::server_side::ServerAtRef {
                         g: game,
                         lp: &*lp
                     }),
@@ -802,6 +834,18 @@ mod tests {
                         g: game,
                         lp: &*lp
                     }),
+                    None
+                );
+                assert_eq!(
+                    unopened.world_border_damage(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }
+                    ),
+                    None
+                );
+                assert_eq!(
+                    unopened.world_border_warning(
+                        &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }
+                    ),
                     None
                 );
                 lp.common.lv.border.set_center([0.0, 0.0]).unwrap();
