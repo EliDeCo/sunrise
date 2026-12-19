@@ -1343,6 +1343,19 @@ impl<'a> Binder<'a> {
         Ok(v.clone())
     }
 
+    /// `DataComponentPatch.CODEC`: each key, `!` or not, names a registered component type.
+    pub(super) fn b_component_patch(&mut self, v: &Value, p: &str) -> Result<Value, BindError> {
+        for key in self.b_obj(v, p)?.keys() {
+            let name = key.strip_prefix('!').unwrap_or(key);
+            self.b_registry(
+                &Value::String(name.to_owned()),
+                &at(p, key),
+                RegistryKind::DataComponentType,
+            )?;
+        }
+        Ok(v.clone())
+    }
+
     pub(super) fn b_enum<E: StrEnum>(&mut self, v: &Value, p: &str) -> Result<E, BindError> {
         let Value::String(text) = v else {
             return Err(wrong(p, "a string", v));

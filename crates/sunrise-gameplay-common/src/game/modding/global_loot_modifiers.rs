@@ -614,8 +614,8 @@ pub(crate) mod test_kit {
         fn rows(&self) -> &dyn RegistryRows {
             self.rows
         }
-        fn has_entry(&self, _registry: RegistryKind, _id: &Identifier) -> bool {
-            false
+        fn has_entry(&self, registry: RegistryKind, _id: &Identifier) -> bool {
+            matches!(registry, RegistryKind::DataComponentType)
         }
         fn has_tag(&self, _registry: RegistryKind, _tag: &Identifier) -> bool {
             false

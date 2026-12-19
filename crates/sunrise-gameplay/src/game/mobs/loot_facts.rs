@@ -90,16 +90,22 @@ impl LoadedRegistries {
 
     fn has_entry(&self, registry: RegistryKind, id: &Identifier) -> bool {
         let id = id.as_str();
+        let prepared = || {
+            self.snapshot
+                .ids(registry_name(registry))
+                .iter()
+                .any(|entry| entry == id)
+        };
         match registry {
             RegistryKind::MobEffect => sunrise_game_data::potions::effect(id).is_some(),
             RegistryKind::Potion => sunrise_game_data::potions::potion(id).is_some(),
             RegistryKind::Enchantment => self.enchantments.get(id).is_some(),
             RegistryKind::Instrument => self.instruments.contains(id),
-            _ => self
-                .snapshot
-                .ids(registry_name(registry))
-                .iter()
-                .any(|entry| entry == id),
+            // The prepared report holds vanilla's types; a mod's register at startup.
+            RegistryKind::DataComponentType => {
+                prepared() || sunrise_protocol::item::custom::id(id).is_some()
+            }
+            _ => prepared(),
         }
     }
 

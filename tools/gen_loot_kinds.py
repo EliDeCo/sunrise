@@ -333,7 +333,8 @@ class Type:
             kind = parts[1]
             USED_OPAQUE.add(kind)
             self.ty, self.rust = f"Ty::Opaque(OpaqueKind::{kind})", "Value"
-            self.build = lambda r, v, p: f"{r}.b_json({v}, {p})?"
+            method = "b_component_patch" if kind == "ComponentPatch" else "b_json"
+            self.build = lambda r, v, p: f"{r}.{method}({v}, {p})?"
         elif head == "enum":
             name = parts[1]
             self.ty, self.rust = f"Ty::Enum(\"{name}\")", name
