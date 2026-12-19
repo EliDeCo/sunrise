@@ -2,7 +2,7 @@
 use std::sync::{Arc, mpsc};
 
 use mod_api::__private::entity_types as vt;
-use sunrise_core::geometry::Vec3;
+use sunrise_core::{geometry::Vec3, position::ChunkPos};
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
 use sunrise_gameplay_common::game::creatures::SpawnSite;
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
@@ -17,7 +17,10 @@ use sunrise_sim::lan::Out;
 use sunrise_sim::store::key::EntityKey;
 
 use crate::game::ServerGame;
-use crate::game::native_entity_refs::tests::with_resident_game;
+use crate::game::native_entity_refs::tests::{
+    prepare_entity_ticking_neighborhood, ruby_types_root, run_fresh_cases, with_game_at,
+    with_resident_game,
+};
 use crate::game::server_side::ServerTurn;
 
 /// Where the tests spawn: inside the guest's sent chunks.
@@ -1653,5 +1656,60 @@ fn a_held_rider_pairs_at_its_own_tell_after_an_earlier_independent_join() {
             [add(vehicle), add(mob), add(rider)],
             "{seen:?}"
         );
+    });
+}
+
+/// A template-declared mod mob and a mod thrown projectile reach a watching guest as `AddEntity` of their own registry type, with the mob's pairing data after it.
+#[test]
+#[ignore = "daily"]
+fn a_template_mod_mob_and_a_mod_thrown_projectile_are_paired_under_their_own_types() {
+    if run_fresh_cases(
+        concat!(
+            module_path!(),
+            "::a_template_mod_mob_and_a_mod_thrown_projectile_are_paired_under_their_own_types"
+        )
+        .split_once("::")
+        .unwrap()
+        .1,
+        "SUNRISE_MOD_TRACK_ADMISSION_CASE",
+        &["admission"],
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = ruby_types_root(
+        dir.path(),
+        &[
+            ("hound", r#"{"template":"minecraft:villager"}"#),
+            (
+                "bolt",
+                r#"{"template":"minecraft:snowball","item":"ruby:gem","damage":2}"#,
+            ),
+        ],
+    );
+    with_game_at(root, |game| {
+        game.with_turn(|game, lp| {
+            prepare_entity_ticking_neighborhood(game, lp, ChunkPos::new(0, 0));
+            let rx = rig(game, lp);
+            summon(game, lp, "summon ruby:hound 1.5 70 1.5");
+            summon(game, lp, "summon ruby:bolt 1.5 70 1.5");
+            let key = |id| mod_api::__private::resolved_entity_type_key(id).unwrap();
+            let (hound, bolt) = (mob_of(lp, key("ruby:hound")), mob_of(lp, key("ruby:bolt")));
+            let seen = deliver(game, lp, &rx);
+            assert!(tracked(lp, hound) && tracked(lp, bolt), "{seen:?}");
+            let vanilla = vt::VANILLA_NAMES.len() as i32;
+            let mut wire = Vec::new();
+            for id in [hound, bolt] {
+                let Some(Seen::Add { kind, .. }) = pair_of(&seen, id).first().cloned() else {
+                    unreachable!("pair_of starts at the add")
+                };
+                assert!(
+                    kind >= vanilla,
+                    "{id} is a mod type past vanilla's {vanilla}: {kind}"
+                );
+                wire.push(kind);
+            }
+            assert_ne!(wire[0], wire[1], "each mod type has its own registry id");
+        });
     });
 }

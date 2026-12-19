@@ -905,11 +905,10 @@ mod departure_order_tests {
 mod mod_mob_join_tests {
     use super::*;
     use crate::game::native_entity_refs::tests::{
-        prepare_entity_ticking_neighborhood, run_fresh_cases, with_game_at,
+        prepare_entity_ticking_neighborhood, ruby_types_root, run_fresh_cases, with_game_at,
     };
     use sunrise_gameplay_common::game::SideGame as _;
     use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
-    use sunrise_mod_package::{Package, content::Content};
 
     const CASE: &str = "SUNRISE_MOD_MOB_JOIN_CASE";
     const HOUND: &str = "ruby:hound";
@@ -932,32 +931,10 @@ mod mod_mob_join_tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ruby.smod");
-        let manifest = "id = \"ruby\"\nname = \"Ruby\"\nversion = \"1.0\"\napi = \"0.2\"\nside = \"both\"\ncapabilities = [\"registries\"]\n";
-        let files: [(&str, &[u8]); 1] = [(
-            "data/ruby/sunrise/entity_type/hound.json",
-            br#"{"template":"minecraft:villager"}"#,
-        )];
-        std::fs::write(&path, Package::write_files(manifest, &files).unwrap()).unwrap();
-        let package = Package::read(&path).unwrap();
-        let mods = [sunrise_sim::mod_content::ContentMod {
-            id: "ruby".into(),
-            content: Content::read(&path, &package.manifest).unwrap(),
-            jars: Vec::new(),
-        }];
-        let base = sunrise_gameplay_common::game::test_fixtures::fixture_root();
-        let root = sunrise_sim::mod_content::test_fixtures::resource_root_fixture(
-            &base,
+        let root = ruby_types_root(
             dir.path(),
-            &mods,
-            dir.path(),
-        )
-        .unwrap();
-        assert!(sunrise_sim::lan::track::register_templates(
-            sunrise_sim::mod_content::entity_types(&mods)
-                .into_iter()
-                .map(|t| (t.id.clone(), t.template.clone()))
-        ));
+            &[("hound", r#"{"template":"minecraft:villager"}"#)],
+        );
         with_game_at(root, |game| {
             game.with_turn(|game, lp| {
                 prepare_entity_ticking_neighborhood(
