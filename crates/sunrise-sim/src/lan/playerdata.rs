@@ -183,9 +183,9 @@ pub fn keeps_backup(file: &Path) -> bool {
     dat_name(file).ends_with(".dat")
 }
 
-/// Forces a file and its folder through fresh handles, so a backup found in place is on the disk before its input goes.
+/// Forces a file (through a writable handle, which Windows `FlushFileBuffers` needs) and its folder, so a backup found in place is on the disk before its input goes.
 pub fn force_file(file: &Path) -> std::io::Result<()> {
-    std::fs::File::open(file)?.sync_all()?;
+    sunrise_world::region::sync_file(file)?;
     sunrise_world::region::sync_parent(file)
 }
 
@@ -1762,6 +1762,20 @@ mod tests {
     use crate::lan::{Joined, PlayerSender, TestRecord, ThreadSlab};
     use std::sync::{Arc, atomic::AtomicI32, mpsc};
     use sunrise_protocol::packets::configuration::ClientInformation;
+
+    #[test]
+    fn force_file_syncs_an_existing_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("world_clocks.dat_old");
+        std::fs::write(&file, b"backup").unwrap();
+        force_file(&file).unwrap();
+        assert_eq!(
+            force_file(&dir.path().join("missing.dat"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
 
     mod departure_order_tests {
         use super::*;
