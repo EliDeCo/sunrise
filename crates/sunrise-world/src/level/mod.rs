@@ -476,6 +476,12 @@ pub enum LevelEvent {
         event: &'static str,
         context: mod_api::GameEventContext,
     },
+    /// A mod's `Block.pushEntitiesUp`, both states kept from the call: the cell may change again first.
+    PushEntitiesUp {
+        pos: BlockPos,
+        old: BlockStateId,
+        new: BlockStateId,
+    },
 }
 
 /// What spreads from one block to another (`LevelAccess::allow_spread`).

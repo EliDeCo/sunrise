@@ -3039,6 +3039,19 @@ impl Hub {
         self.teleport_relative(i, Some(position), relatives, [0.0; 3], players);
     }
 
+    /// `ServerPlayer.teleportRelative(0, dy, 0)`, the body already at `to`: the client keeps its look and motion.
+    pub fn teleport_up(
+        &mut self,
+        i: usize,
+        to: [f64; 3],
+        dy: f64,
+        players: &mut impl PlayerBodies,
+    ) {
+        use play::relative::{DELTA_X, DELTA_Y, DELTA_Z, ROTATE_DELTA, X, X_ROT, Y, Y_ROT, Z};
+        let all = X | Y | Z | Y_ROT | X_ROT | DELTA_X | DELTA_Y | DELTA_Z | ROTATE_DELTA;
+        self.teleport_relative(i, Some(to), all, [0.0, dy, 0.0], players);
+    }
+
     /// ServerGamePacketListenerImpl.teleport with `relatives`: the rotation
     /// and motion they name are sent as zero changes, and a position axis it names
     /// as `shift` (no change when `shift` is zero).

@@ -2476,6 +2476,33 @@ pub trait LevelWriteHost: LevelTicksHost + LevelRandomHost {
     fn perform_bonemeal(&mut self, _pos: [i32; 3]) -> bool {
         unimplemented!("LevelWriteHost::perform_bonemeal")
     }
+    /// `Block.pushEntitiesUp(oldState, newState, level, pos)`: lifts everything standing in the
+    /// part of the block at `pos` that `new_state` adds over `old_state` (a 15/16 farmland or
+    /// path turning into a full block adds the top 1/16) onto the new block's top: players,
+    /// guests and other entities alike, while a rider stays in its vehicle and moves with it.
+    ///
+    /// Call it right BEFORE the [`set_block`](Self::set_block) that makes the change, naming the
+    /// state the block has now and the state the write gives it, exactly as vanilla's
+    /// `Block.pushEntitiesUp(old, new, ...)` runs before `setBlock`, and as the engine's own
+    /// farmland and path block does when it turns to dirt (`FarmBlock.turnToDirt`). The push is
+    /// queued, not run here: it runs after the block write that follows has been applied. Both
+    /// states are kept from this call, so a later write at `pos` (back to `old_state`, say) does
+    /// not cancel the lift, and two states of the same shape move nothing.
+    ///
+    /// Inside an open transaction the push runs at the outermost commit, in call order with the
+    /// other deferred effects, and is discarded on abort; otherwise it runs when the write that
+    /// runs the hook is done, with the write's own level events, in order.
+    ///
+    /// True when the push was queued; false off an authoritative server, for a position that is
+    /// not loaded or outside the build height, or a state the game does not know.
+    fn push_entities_up(
+        &mut self,
+        _pos: [i32; 3],
+        _old_state: BlockState,
+        _new_state: BlockState,
+    ) -> bool {
+        unimplemented!("LevelWriteHost::push_entities_up")
+    }
 }
 
 /// Search parameters for `LevelRef::find_nearest_structure`.

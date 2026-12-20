@@ -1555,6 +1555,9 @@ impl crate::game::ServerGame<'_> {
                         |_, _lp| true,
                     );
                 }
+                LevelEvent::PushEntitiesUp { pos, old, new } => {
+                    self.push_entities_up(lp, pos, old, new, |_, _lp| true);
+                }
                 LevelEvent::GrowTree { .. }
                 | LevelEvent::PlaceFeature { .. }
                 | LevelEvent::BlockEvent { .. } => {}

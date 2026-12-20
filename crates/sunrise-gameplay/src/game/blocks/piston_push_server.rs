@@ -2266,6 +2266,21 @@ impl crate::game::ServerGame<'_> {
             }
         }
         if write(self, lp) {
+            // A lifted guest's client learns of it here; the actor's own turn exit corrects theirs.
+            for (selected, moved) in lift {
+                if let Some((from, to)) = moved
+                    && let Some(MoveWho::Guest(conn)) = self.resolve_push_target(lp, selected)
+                    && let Some(host) = self.server.lan.as_mut()
+                    && let Some(i) = host.hub.guests.connection_index(conn)
+                {
+                    let mut players = crate::game::server_side::players::ServerPlayers::new(
+                        &mut self.server.players,
+                        &mut lp.common.pl,
+                        &mut lp.pl,
+                    );
+                    host.hub.teleport_up(i, to, to[1] - from.y, &mut players);
+                }
+            }
             return true;
         }
         for (selected, moved) in lift.into_iter().rev() {

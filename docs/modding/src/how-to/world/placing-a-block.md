@@ -64,6 +64,19 @@ To place from a stack or saved data, write the state with `set_block`, then load
 if any, then call `set_placed_by` with the original stack (if any). `BlockItem.place` applies item data
 before `Block.setPlacedBy`; the standalone call only runs the last step.
 
+## Lift entities when a block grows taller
+
+A block that turns into a taller one in a hook that holds a `LevelWriteHost` (a 15/16 farmland-like
+soil that becomes a full block in `random_tick`, for instance) must lift what stands on it, as vanilla's
+`Block.pushEntitiesUp(oldState, newState, level, pos)` does. Call
+`level.push_entities_up(pos, old_state, new_state)` with the state the block has now and the state it is
+about to get, right *before* the `set_block` that changes it. The push is queued and runs after that write
+has been applied: players, guests and other entities standing in the part `new_state` adds are lifted onto
+it, and a rider (a pig in a boat) stays seated in its vehicle. Both states are kept from the call, so a later
+write at the same position does not cancel the lift. Inside a transaction it runs at the outermost commit and
+is discarded on abort. It returns `false` off an authoritative server, at a position that is not loaded,
+and for a state the game does not know.
+
 ## Initialize a block after placement
 
 Implement `BlockPart::set_placed_by` on the placed block to read the supplied stack and initialize
