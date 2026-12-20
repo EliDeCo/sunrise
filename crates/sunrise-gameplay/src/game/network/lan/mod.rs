@@ -1766,7 +1766,7 @@ impl crate::game::ServerGame<'_> {
             self.save_unreached_leavers(lp, &mut events)
         }));
         for key in leavers {
-            self.server.players.retire_departing(key);
+            self.retire_departing_player(lp, key);
         }
         match processed {
             Ok(host) => {
@@ -2187,7 +2187,7 @@ impl crate::game::ServerGame<'_> {
                     let left = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         self.depart_guest(lp, guest)
                     }));
-                    self.server.players.retire_departing(key);
+                    self.retire_departing_player(lp, key);
                     match left {
                         Ok(Some(())) => {}
                         Ok(None) => return None,

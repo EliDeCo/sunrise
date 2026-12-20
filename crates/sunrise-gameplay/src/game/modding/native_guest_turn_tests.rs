@@ -99,19 +99,30 @@ pub fn add_fixture_guest_listening(
     game: &mut crate::game::ServerGame<'_>,
     id: u32,
 ) -> std::sync::mpsc::Receiver<sunrise_sim::lan::Out> {
+    add_fixture_guest_as(game, id, u128::from(id), id as i32, &format!("guest{id}"))
+}
+
+/// A fixture guest with its own connection, UUID, entity id and name: the same UUID and name again after a leave is a rejoin.
+pub fn add_fixture_guest_as(
+    game: &mut crate::game::ServerGame<'_>,
+    conn: u32,
+    uuid: u128,
+    entity_id: i32,
+    name: &str,
+) -> std::sync::mpsc::Receiver<sunrise_sim::lan::Out> {
     // These guests bypass login's entity ID allocation; reserve their IDs before spawning.
-    game.server.next_entity = game.server.next_entity.max(id);
+    game.server.next_entity = game.server.next_entity.max(entity_id as u32);
     let (tx, rx) = std::sync::mpsc::channel();
     let key = game
         .server
         .players
         .allocate_with(
             ActorIdentity {
-                conn: id,
-                uuid: u128::from(id),
-                entity_id: id as i32,
+                conn,
+                uuid,
+                entity_id,
                 fake: false,
-                name: format!("guest{id}").into(),
+                name: name.into(),
             },
             PlayerRecord::for_guest(),
         )
@@ -119,9 +130,9 @@ pub fn add_fixture_guest_listening(
     let mut guest = Guest::new(
         key,
         Joined {
-            conn: id,
-            uuid: u128::from(id),
-            name: format!("guest{id}"),
+            conn,
+            uuid,
+            name: name.to_owned(),
             properties: Vec::new(),
             info: ClientInformation::new(8),
             brand: String::new(),
@@ -130,7 +141,7 @@ pub fn add_fixture_guest_listening(
             address: "127.0.0.1:1".parse().unwrap(),
             expected: false,
         },
-        id as i32,
+        entity_id,
         [3.0, 64.0, 5.0],
         10,
     );
@@ -565,6 +576,55 @@ fn a_nested_turn_puts_the_outer_player_in_its_own_place() {
                     .awaiting_teleport
                     .is_some()
             );
+        });
+    });
+}
+
+/// A player who leaves and joins again under the same name and UUID is homed each time: the leave frees the record's home, body and directory row, so the next join's wire id and UUID bind.
+#[test]
+#[ignore = "daily"]
+fn a_player_who_leaves_and_joins_again_is_homed_every_time() {
+    use sunrise_sim::lan::hub::HostEvent;
+    const UUID: u128 = 0x5eed;
+    with_guests(|game| {
+        game.with_turn(|game, lp| {
+            for round in 0..4u32 {
+                let (conn, entity_id) = (40 + round, 40 + round as i32);
+                add_fixture_guest_as(game, conn, UUID, entity_id, "rejoiner");
+                let motion =
+                    sunrise_sim::motion::PlayerMotion::new(game.motion, Vec3::new(3.0, 64.0, 5.0));
+                give_admitted_guest_body(game, lp, conn, motion, false);
+                let host = game.server.lan.as_ref().unwrap();
+                let key = game.server.players.locate(host, conn).unwrap();
+                let home = game.server.levels.0.player_homes().home(key);
+                assert!(home.is_some(), "round {round}: the join is homed");
+                assert!(
+                    lp.common.lv.store.by_uuid(UUID).is_some(),
+                    "round {round}: the UUID is bound"
+                );
+                let mut host = game.server.lan.take().unwrap();
+                let at = host.hub.guests.connection_index(conn).unwrap();
+                let mut gone = host.hub.guests.remove(at, &mut game.server.players);
+                gone.tracker.clear();
+                game.server.lan = game.lan_process_events(
+                    lp,
+                    host,
+                    [HostEvent::Left(Box::new(gone))],
+                    [8.5, 64.0, 8.5],
+                );
+                assert!(
+                    game.server.levels.0.player_homes().home(key).is_none(),
+                    "round {round}: the leave forgets the home"
+                );
+                assert!(
+                    lp.common.lv.store.by_uuid(UUID).is_none(),
+                    "round {round}: the leave frees the UUID"
+                );
+                assert!(
+                    game.server.players.player_body_of(key).is_none(),
+                    "round {round}: the record is retired"
+                );
+            }
         });
     });
 }
