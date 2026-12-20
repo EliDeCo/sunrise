@@ -278,7 +278,7 @@ def _open_sibling_prs(fetch, repository: str, repo_id: int, base_ref: str, head_
 def _status_description(description: str) -> str:
     return " ".join(description.split())[:140]
 
-def _status_unchanged(fetch, repository: str, head_sha: str, ctx: str, state: str, desc: str) -> bool:
+def _status_unchanged(fetch, repository: str, head_sha: str, ctx: str, state: str, desc: str = "") -> bool:
     try:
         combined = fetch(f"repos/{repository}/commits/{head_sha}/status", paginate=False)
     except ApiError:
@@ -286,9 +286,12 @@ def _status_unchanged(fetch, repository: str, head_sha: str, ctx: str, state: st
     if not isinstance(combined, dict) or not isinstance(statuses := combined.get("statuses"), list):
         return False
     ctx_fold = ctx.casefold()
+    want_desc = _status_description(desc)
     for entry in statuses:
         if isinstance(entry, dict) and isinstance(entry_ctx := entry.get("context"), str) and entry_ctx.casefold() == ctx_fold:
-            return entry.get("state") == state and entry.get("description") == desc
+            if entry.get("state") != state:
+                return False
+            return True if state == "failure" else entry.get("description") == want_desc
     return False
 
 def _post_status(repository: str, head_sha: str, context: str, state: str, description: str, target_url: str,
@@ -300,20 +303,22 @@ def _post_status(repository: str, head_sha: str, context: str, state: str, descr
 
 
 def resolve_pr_live(*, repository: str, pr_number: str, token: str, api_url: str = "https://api.github.com",
-                    invalidate_pending: bool = False, target_url: str = "", refresh_seconds: float = 30.0,
-                    poll_seconds: float = 3.0, api_get=None, api_post=None,
-                    clock=time.monotonic, sleeper=time.sleep) -> tuple[dict[str, str] | None, str]:
+                    invalidate_pending: bool = False, publish_failure: bool = False, skip_if_unchanged: bool = False,
+                    target_url: str = "", refresh_seconds: float = 30.0, poll_seconds: float = 3.0,
+                    api_get=None, api_post=None, clock=time.monotonic, sleeper=time.sleep) -> tuple[dict[str, str] | None, str]:
     if err := check_repo_and_pr(repository, pr_number):
         return None, err
     fetch = _make_fetch(token, api_url, api_get)
     deadline, waiting, last_head_sha, last_base_ref = clock() + refresh_seconds, "GitHub has not returned a fresh test merge", None, ""
 
     def fail(reason: str) -> tuple[None, str]:
-        if invalidate_pending and last_head_sha is not None and last_base_ref:
+        if (publish_failure or invalidate_pending) and last_head_sha is not None and last_base_ref:
             try:
-                _post_status(repository, last_head_sha, status_context(last_base_ref), "failure",
-                             f"PR #{pr_number} -> {last_base_ref}: {reason}",
-                             target_url, token=token, api_url=api_url, api_post=api_post)
+                ctx = status_context(last_base_ref)
+                desc = _status_description(f"PR #{pr_number} -> {last_base_ref}: {reason}")
+                if not (skip_if_unchanged and _status_unchanged(fetch, repository, last_head_sha, ctx, "failure", desc)):
+                    _post_status(repository, last_head_sha, ctx, "failure", desc,
+                                 target_url, token=token, api_url=api_url, api_post=api_post)
             except (ApiError, ValueError):
                 pass
         return None, reason
@@ -383,6 +388,7 @@ def publish_status(*, repository: str, pr_number: str, repo_id: int, base_ref: s
         return 1, "invalid publish-status parameters"
     fetch = _make_fetch(token, api_url, api_get)
     passed, downgraded, reason = (surface_result == "success" and gate_result == "success"), False, ""
+    siblings: list[str] = []
     if passed:
         if verdict not in VALID_VERDICTS:
             passed, downgraded, reason = False, True, f"invalid verdict {verdict!r}"
@@ -417,9 +423,12 @@ def publish_status(*, repository: str, pr_number: str, repo_id: int, base_ref: s
             except ApiError as error:
                 passed, downgraded, reason = False, True, f"live re-verification failed: {error}"
     state = "success" if passed else "failure"
-    desc = _status_description(
-        f"PR #{pr_number} -> {base_ref} ({base_sha[:9]}..{head_sha[:9]}): {verdict}" if passed
-        else f"PR #{pr_number} -> {base_ref}: {reason or f'surface={surface_result}, gate={gate_result}'}")
+    if passed:
+        shared_prs = sorted({int(pr_number), *(int(s) for s in siblings)})
+        pr_label = f"PR #{shared_prs[0]}" if len(shared_prs) == 1 else f"PRs {','.join(f'#{n}' for n in shared_prs)}"
+        desc = _status_description(f"{pr_label} -> {base_ref} ({base_sha[:9]}..{head_sha[:9]}): {verdict}")
+    else:
+        desc = _status_description(f"PR #{pr_number} -> {base_ref}: {reason or f'surface={surface_result}, gate={gate_result}'}")
     if skip_if_unchanged and _status_unchanged(fetch, repository, head_sha, ctx, state, desc):
         return (1 if downgraded else 0), f"Unchanged {ctx}={state} on {head_sha[:12]} ({desc}); skipped status write.\n"
     try:
@@ -456,6 +465,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disc.add_argument("--max-prs", type=int, default=MAX_DISCOVERED_PRS)
     p_res.add_argument("--pr", required=True)
     p_res.add_argument("--invalidate-pending", action="store_true")
+    p_res.add_argument("--publish-failure", action="store_true")
+    p_res.add_argument("--skip-if-unchanged", action="store_true")
     p_res.add_argument("--target-url", default="")
     for flag in ("--event", "--base-ref", "--pr", "--repo-id", "--base-sha", "--head-sha", "--expected-diff-sha256"):
         p_chk.add_argument(flag, required=True)
@@ -485,7 +496,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "resolve-pr":
         outputs, err = resolve_pr_live(repository=args.repository, pr_number=args.pr, token=token, api_url=args.api_url,
-                                       invalidate_pending=args.invalidate_pending, target_url=args.target_url)
+                                       invalidate_pending=args.invalidate_pending, publish_failure=args.publish_failure,
+                                       skip_if_unchanged=args.skip_if_unchanged, target_url=args.target_url)
         if outputs is None:
             return print(f"::error::{err}", file=sys.stderr) or 1
         _emit_outputs(outputs)

@@ -675,6 +675,107 @@ class ModApiGateCliTests(unittest.TestCase):
                     state["status_code"], state["statuses"] = code_http, entries
                     self.assertEqual((pub()[0], len(state["posted"]), state["posted"][-1]["state"]), (0, 1, "success"))
 
+    def test_publish_status_sibling_reconcile_dedup_across_ticks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base_sha, head_sha, git = init_council_repo(root)
+            merge_sha, ctx = "3" * 40, cli.status_context("dev/26.3")
+            state = {"posted": [], "statuses": [],
+                     "reviews": {"77": [review(OWNER_1, "owner1", "APPROVED", head_sha)],
+                                 "78": [review(OWNER_2, "owner2", "APPROVED", head_sha)]}}
+
+            def handler(method, path, _h, body, _u):
+                if method == "POST" and path == f"/repos/{REPO}/statuses/{head_sha}":
+                    payload = json.loads(body)
+                    state["posted"].append(payload)
+                    state["statuses"] = [{"context": payload["context"], "state": payload["state"],
+                                          "description": payload["description"]}]
+                    return self.json_resp({}, status=201)
+                if path == f"/repos/{REPO}/commits/{head_sha}/status":
+                    return self.json_resp({"statuses": state["statuses"]})
+                for num in ("77", "78"):
+                    if path == f"/repos/{REPO}/pulls/{num}":
+                        return self.json_resp(self.pr_obj(base_ref="dev/26.3", base_sha=base_sha,
+                                                          head_sha=head_sha, merge_sha=merge_sha))
+                    if path.startswith(f"/repos/{REPO}/pulls/{num}/reviews"):
+                        return self.json_resp(state["reviews"][num])
+                if path.startswith(f"/repos/{REPO}/pulls?"):
+                    return self.json_resp([self.pr_listing(77, base_ref="dev/26.3", head_sha=head_sha),
+                                           self.pr_listing(78, base_ref="dev/26.3", head_sha=head_sha)])
+                if path == f"/repos/{REPO}/git/commits/{merge_sha}":
+                    return self.json_resp({"sha": merge_sha, "parents": [{"sha": base_sha}, {"sha": head_sha}]})
+                if path == f"/repos/{REPO}/git/ref/heads/dev%2F26.3":
+                    return self.json_resp({"ref": "refs/heads/dev/26.3",
+                                           "object": {"type": "commit", "sha": base_sha}})
+                return 404, [], b"{}"
+
+            srv = self.start_http(handler)
+            pub = lambda pr_num, verdict="breaking": cli.publish_status(
+                repository=REPO, pr_number=pr_num, repo_id=REPO_ID, base_ref="dev/26.3", base_sha=base_sha,
+                head_sha=head_sha, surface_result="success", gate_result="success", verdict=verdict,
+                target_url="https://github.com/run/10", token="tok", git_text=git, api_url=srv.url,
+                skip_if_unchanged=True)
+
+            for verdict in ("breaking", "additive"):
+                with self.subTest(verdict=verdict):
+                    state["posted"].clear()
+                    state["statuses"] = []
+                    for _ in range(3):
+                        for pr_num in ("77", "78"):
+                            self.assertEqual(pub(pr_num, verdict)[0], 0)
+                    want_desc = f"PRs #77,#78 -> dev/26.3 ({base_sha[:9]}..{head_sha[:9]}): {verdict}"
+                    self.assertEqual([(p["context"], p["state"], p["description"]) for p in state["posted"]],
+                                     [(ctx, "success", want_desc)])
+
+            state["posted"].clear()
+            state["statuses"] = [{"context": ctx, "state": "success",
+                                  "description": f"PRs #77,#78 -> dev/26.3 ({base_sha[:9]}..{head_sha[:9]}): breaking"}]
+            state["reviews"]["78"] = []
+            outs = []
+            for _ in range(3):
+                for pr_num in ("77", "78"):
+                    code, out = pub(pr_num, "breaking")
+                    self.assertEqual(code, 1, out)
+                    outs.append(out)
+            self.assertEqual(len(state["posted"]), 1)
+            self.assertEqual((state["posted"][0]["context"], state["posted"][0]["state"]), (ctx, "failure"))
+            self.assertIn("sibling PR #78", state["posted"][0]["description"])
+            self.assertIn("no org-owner approval", outs[1])
+
+    def test_resolve_pr_reconcile_publishes_failure_without_pending_and_dedups(self):
+        base_sha, head_sha, ctx = "1" * 40, "2" * 40, cli.status_context("dev/26.3")
+        state = {"posted": [], "statuses": [{"context": ctx, "state": "success",
+                                             "description": f"PR #{PR} -> dev/26.3 (ok)"}]}
+
+        def handler(method, path, _h, body, _u):
+            if method == "POST" and path == f"/repos/{REPO}/statuses/{head_sha}":
+                payload = json.loads(body)
+                state["posted"].append(payload)
+                state["statuses"] = [{"context": payload["context"], "state": payload["state"],
+                                      "description": payload["description"]}]
+                return self.json_resp({}, status=201)
+            if path == f"/repos/{REPO}/commits/{head_sha}/status":
+                return self.json_resp({"statuses": state["statuses"]})
+            if path == f"/repos/{REPO}/pulls/{PR}":
+                return self.json_resp(self.pr_obj(base_sha=base_sha, head_sha=head_sha, mergeable=False, merge_sha=None))
+            if path == f"/repos/{REPO}/git/ref/heads/dev%2F26.3":
+                return self.json_resp({"ref": "refs/heads/dev/26.3", "object": {"type": "commit", "sha": base_sha}})
+            return 404, [], b"{}"
+
+        srv = self.start_http(handler)
+        outputs, err = cli.resolve_pr_live(repository=REPO, pr_number=PR, token="tok", api_url=srv.url,
+                                           invalidate_pending=False, publish_failure=True, skip_if_unchanged=True)
+        self.assertIsNone(outputs)
+        self.assertIn("conflicts with live base", err)
+        self.assertEqual([(p["context"], p["state"]) for p in state["posted"]], [(ctx, "failure")])
+
+        state["posted"].clear()
+        outputs, err = cli.resolve_pr_live(repository=REPO, pr_number=PR, token="tok", api_url=srv.url,
+                                           invalidate_pending=False, publish_failure=True, skip_if_unchanged=True)
+        self.assertIsNone(outputs)
+        self.assertIn("conflicts with live base", err)
+        self.assertEqual(state["posted"], [])
+
     def test_check_cli_enforces_digest_and_approval(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -769,8 +870,15 @@ class ModApiGateWorkflowContractTests(unittest.TestCase):
         jobs = doc["jobs"]
         resolve_step = jobs["resolve"]["steps"][-1]
         self.assertEqual(resolve_step["env"]["RECONCILE"], "${{ inputs.reconcile }}")
-        self.assertIn('if [ "$RECONCILE" != true ]; then', resolve_step["run"])
-        self.assertIn("--invalidate-pending", resolve_step["run"])
+        resolve_lines = [line.strip() for line in resolve_step["run"].splitlines() if line.strip()]
+        self.assertTrue(any(line.startswith("args=(") and "--publish-failure" in line for line in resolve_lines))
+        if_idx = resolve_lines.index('if [ "$RECONCILE" != true ]; then')
+        else_idx = resolve_lines.index("else")
+        fi_idx = resolve_lines.index("fi")
+        self.assertTrue(any("--invalidate-pending" in line for line in resolve_lines[if_idx + 1:else_idx]))
+        self.assertFalse(any("--skip-if-unchanged" in line for line in resolve_lines[if_idx + 1:else_idx]))
+        self.assertTrue(any("--skip-if-unchanged" in line for line in resolve_lines[else_idx + 1:fi_idx]))
+        self.assertFalse(any("--invalidate-pending" in line for line in resolve_lines[else_idx + 1:fi_idx]))
         for name, job in jobs.items():
             with self.subTest(job=name):
                 self.assertEqual(job["runs-on"], "ubuntu-latest")

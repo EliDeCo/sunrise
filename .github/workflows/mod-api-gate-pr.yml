@@ -52,9 +52,11 @@ jobs:
           RECONCILE: ${{ inputs.reconcile }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          args=(--repository "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" --target-url "$RUN_URL")
+          args=(--repository "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" --target-url "$RUN_URL" --publish-failure)
           if [ "$RECONCILE" != true ]; then
             args+=(--invalidate-pending)
+          else
+            args+=(--skip-if-unchanged)
           fi
           python3 tools/ci/mod_api_gate_cli.py resolve-pr "${args[@]}"
 
