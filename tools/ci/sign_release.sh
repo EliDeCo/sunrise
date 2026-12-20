@@ -33,8 +33,16 @@ done
 also=${ALSO_FOR:-}
 # Escape dots before regex matching so nightly-26.4 never matches nightly-26x4.
 mc='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?'
-stable="^${mc}-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+semver='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+stable="^${mc}-${semver}$"
 channel_tag="^(nightly|dev)(-${mc})?$"
+build_tag="^(nightly|dev)(-${mc})?-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{7,40}$"
+sdk_tag='^sdk-[0-9a-f]{40}$'
+non_game_tag="^(mod-tool|(launcher|verifier)@${semver}|v[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.-]+)?)$"
+if [[ ! ( "$tag" =~ $stable || "$tag" =~ $channel_tag || "$tag" =~ $build_tag \
+      || "$tag" =~ $sdk_tag || "$tag" =~ $non_game_tag ) ]]; then
+  echo "$tag: not a valid Sunrise release tag" >&2; exit 1
+fi
 tag_re=${tag//./\\.}
 if [[ -n "$also" && ! ( "$tag" =~ $channel_tag && "$also" =~ ^${tag_re}-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{7,40}$ ) \
       && ! ( "$tag" =~ $stable && "$also" == "$tag" ) ]]; then

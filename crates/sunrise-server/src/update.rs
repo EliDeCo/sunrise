@@ -346,21 +346,37 @@ fn newest_on_line(
 /// API, with the SHA-256 its signed checksums give for this computer's archive. With no Nightly
 /// published, GitHub's latest release.
 pub fn release(tag: Option<&str>) -> Result<Release, String> {
-    let text = match tag {
-        Some(tag) => fetch(&api(tag)),
+    release_from(tag, fetch, &sunrise_release_sign::trusted_keys_for(REPO))
+}
+
+fn release_from(
+    tag: Option<&str>,
+    fetch: impl Fn(&str) -> Result<Vec<u8>, String>,
+    keys: &[sunrise_release_sign::PublicKey],
+) -> Result<Release, String> {
+    let (text, expected_tag) = match tag {
+        Some(tag) => (fetch(&api(tag)), Some(tag)),
         None => match fetch(&api(sunrise_release_sign::NIGHTLY)) {
-            Err(e) if e == "404" => fetch(&format!(
-                "https://api.github.com/repos/{REPO}/releases/latest"
-            )),
-            found => found,
+            Err(e) if e == "404" => (
+                fetch(&format!(
+                    "https://api.github.com/repos/{REPO}/releases/latest"
+                )),
+                None,
+            ),
+            found => (found, Some(sunrise_release_sign::NIGHTLY)),
         },
-    }
-    .map_err(|e| match e.as_str() {
+    };
+    let text = text.map_err(|e| match e.as_str() {
         "404" => format!("no release {} on GitHub", tag.unwrap_or("")),
         _ => e,
     })?;
-    let json = serde_json::from_slice(&text).map_err(|e| format!("GitHub's answer: {e}"))?;
-    pick(&json, fetch, &sunrise_release_sign::trusted_keys_for(REPO))
+    let json: Value = serde_json::from_slice(&text).map_err(|e| format!("GitHub's answer: {e}"))?;
+    if let Some(expected) = expected_tag
+        && json["tag_name"].as_str() != Some(expected)
+    {
+        return Err(format!("GitHub's release {expected} names another tag"));
+    }
+    pick(&json, fetch, keys)
 }
 
 /// The archive for this computer in a release's JSON, with the SHA-256 the release's SHA256SUMS
@@ -469,7 +485,10 @@ fn pick_for_assets(
             signature.as_deref(),
             keys,
         )?;
-        (tag.to_owned(), sha256, false)
+        let require_release_file = stable(tag).is_some()
+            && sunrise_release_sign::tag_game_line(tag)
+                != Some(sunrise_release_sign::LEGACY_GAME_LINE);
+        (tag.to_owned(), sha256, require_release_file)
     };
     let listed = sunrise_release_sign::parse_sums(&String::from_utf8_lossy(
         sums.as_deref().unwrap_or_default(),
@@ -561,6 +580,9 @@ fn parse_game_nums(game: &str) -> Option<Vec<u64>> {
 fn stable(tag: &str) -> Option<(Vec<u64>, [u64; 3])> {
     let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
     let (target, version) = tag.split_once('-')?;
+    if !sunrise_release_sign::is_game_version(target) {
+        return None;
+    }
     let game = target
         .split('.')
         .map(|n| digits(n).then(|| n.parse().ok()).flatten())
@@ -1310,6 +1332,8 @@ mod tests {
         for tag in [
             "26.3-0.1",
             "26.3-01.1.0",
+            "026.3-0.1.0",
+            "26.04-0.1.0",
             "26-0.1.0",
             "26.3-0.1.0-rc.1",
             "26.3.1.2-0.1.0",
@@ -2070,5 +2094,137 @@ mod tests {
         assert!(update_available(v2641, v264));
         assert!(!update_available(v264, v2641));
         assert!(newer(v264, "26.4.1-9.9.9"));
+    }
+
+    #[test]
+    fn release_from_verifies_requested_tag_and_allows_latest_fallback() {
+        use sunrise_release_sign::{SigningKey, sha256_hex, sums_file};
+        let Some(first) = ASSETS.first() else { return };
+        let (key, _) = SigningKey::generate().unwrap();
+        let asset = |name: &str| {
+            json!({
+                "name": name,
+                "browser_download_url": format!("https://example.invalid/{name}")
+            })
+        };
+
+        for (requested, returned, expected_err) in [
+            (
+                Some("nightly-26.4"),
+                "nightly-26.3",
+                "GitHub's release nightly-26.4 names another tag",
+            ),
+            (
+                Some("nightly-26.4-2026-12-20"),
+                "nightly-26.4-2026-12-19",
+                "GitHub's release nightly-26.4-2026-12-20 names another tag",
+            ),
+            (
+                Some("26.4-0.1.0"),
+                "26.3-0.2.0",
+                "GitHub's release 26.4-0.1.0 names another tag",
+            ),
+            (
+                None,
+                "nightly-26.4",
+                "GitHub's release nightly names another tag",
+            ),
+        ] {
+            let expected_url = api(requested.unwrap_or(sunrise_release_sign::NIGHTLY));
+            let fetch = |url: &str| -> Result<Vec<u8>, String> {
+                if url == expected_url {
+                    Ok(json!({ "tag_name": returned, "assets": [] })
+                        .to_string()
+                        .into_bytes())
+                } else {
+                    panic!("unexpected fetch: {url}");
+                }
+            };
+            let err = release_from(requested, fetch, &[key.public()]).unwrap_err();
+            assert_eq!(err, expected_err);
+        }
+
+        let sums = sums_file(&[(first.to_string(), sha256_hex(b"server"))]);
+        let sig = key.sign("v0.2.95", sums.as_bytes());
+        let latest_url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+        let fetch_fallback = |url: &str| -> Result<Vec<u8>, String> {
+            match url {
+                u if u == api(sunrise_release_sign::NIGHTLY) => Err("404".into()),
+                u if u == latest_url => Ok(json!({
+                    "tag_name": "v0.2.95",
+                    "assets": [asset(first), asset("SHA256SUMS"), asset("SHA256SUMS.sig")],
+                })
+                .to_string()
+                .into_bytes()),
+                "https://example.invalid/SHA256SUMS" => Ok(sums.clone().into_bytes()),
+                "https://example.invalid/SHA256SUMS.sig" => Ok(sig.clone().into_bytes()),
+                other => panic!("unexpected fetch: {other}"),
+            }
+        };
+        let picked = release_from(None, fetch_fallback, &[key.public()]).unwrap();
+        assert_eq!(picked.tag, "v0.2.95");
+        assert_eq!(picked.sha256, sha256_hex(b"server"));
+    }
+
+    #[test]
+    fn new_stable_releases_require_signed_release_metadata() {
+        use sunrise_release_sign::{RELEASE_FILE, SigningKey, sha256_hex, sums_file};
+        let Some(first) = ASSETS.first() else { return };
+        let (key, _) = SigningKey::generate().unwrap();
+        let asset = |name: &str| {
+            json!({
+                "name": name,
+                "browser_download_url": format!("https://example.invalid/{name}")
+            })
+        };
+        let serve = |tag: &str, meta: Option<Vec<u8>>| {
+            let mut entries = vec![(first.to_string(), sha256_hex(b"server"))];
+            if let Some(bytes) = &meta {
+                entries.push((RELEASE_FILE.to_string(), sha256_hex(bytes)));
+            }
+            let sums = sums_file(&entries);
+            let sig = key.sign(tag, sums.as_bytes());
+            move |url: &str| -> Result<Vec<u8>, String> {
+                match url.rsplit('/').next() {
+                    Some("SHA256SUMS") => Ok(sums.clone().into_bytes()),
+                    Some("SHA256SUMS.sig") => Ok(sig.clone().into_bytes()),
+                    Some(RELEASE_FILE) => meta.clone().ok_or_else(|| "404".into()),
+                    _ => Err("404".into()),
+                }
+            }
+        };
+
+        for (tag, mc) in [("26.4-0.1.0", "26.4"), ("26.4.1-0.1.0", "26.4.1")] {
+            let without_meta = json!({
+                "tag_name": tag,
+                "assets": [asset(first), asset("SHA256SUMS"), asset("SHA256SUMS.sig")],
+            });
+            let err = pick(&without_meta, serve(tag, None), &[key.public()]).unwrap_err();
+            assert!(err.contains(RELEASE_FILE), "{tag}: {err}");
+
+            let meta = json!({ "version_id": mc, "build": tag })
+                .to_string()
+                .into_bytes();
+            let with_meta = json!({
+                "tag_name": tag,
+                "assets": [
+                    asset(first),
+                    asset("SHA256SUMS"),
+                    asset("SHA256SUMS.sig"),
+                    asset(RELEASE_FILE),
+                ],
+            });
+            let picked = pick(&with_meta, serve(tag, Some(meta)), &[key.public()]).unwrap();
+            assert_eq!(picked.tag, tag);
+            assert_eq!(picked.sha256, sha256_hex(b"server"));
+        }
+
+        let legacy = json!({
+            "tag_name": "26.3-0.2.0",
+            "assets": [asset(first), asset("SHA256SUMS"), asset("SHA256SUMS.sig")],
+        });
+        let picked = pick(&legacy, serve("26.3-0.2.0", None), &[key.public()]).unwrap();
+        assert_eq!(picked.tag, "26.3-0.2.0");
+        assert_eq!(picked.sha256, sha256_hex(b"server"));
     }
 }

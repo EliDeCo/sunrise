@@ -31,6 +31,7 @@ LAUNCHER_MIN = "1.0.0"
 UNKNOWN_KINDS_LAUNCHER = ""
 CHANNELS = ("nightly", "dev", "stable")
 MC_VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?"
+LEGACY_GAME_LINE = "26.3"
 # A stable release's build is its tag, `<target>-<semver>` (tools/release_train.py STABLE_TAG).
 STABLE_BUILD = rf"({MC_VERSION})-(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 BRANCH_RE = rf"(dev|nightly|release)/({MC_VERSION})"
@@ -46,7 +47,15 @@ def constant(source: str, name: str) -> str:
     return found.group(1).strip('"')
 
 
-def facts(read: Callable[[str], str], channel: str, date: str, commit: str, build: str = "", *, branch: str = "") -> dict:
+def facts(
+    read: Callable[[str], str],
+    channel: str,
+    date: str,
+    commit: str,
+    build: str = "",
+    *,
+    branch: str | None = None,
+) -> dict:
     """The release file for the build of `commit` on `channel`, reading the commit's files with `read`."""
     if channel not in CHANNELS:
         raise SystemExit(f"--channel takes {' or '.join(CHANNELS)}, not {channel}")
@@ -56,7 +65,8 @@ def facts(read: Callable[[str], str], channel: str, date: str, commit: str, buil
         raise SystemExit(f"--date takes YYYY-MM-DD, not {date}")
     version = read(VERSION_RS)
     version_id = constant(version, "VERSION_ID")
-    valid_mc = re.fullmatch(MC_VERSION, version_id, re.ASCII) is not None
+    if not re.fullmatch(MC_VERSION, version_id, re.ASCII):
+        raise SystemExit(f"{VERSION_RS} VERSION_ID is invalid: {version_id!r}")
     if channel == "stable":
         matched = re.fullmatch(STABLE_BUILD, build, re.ASCII) if build else None
         if not matched or matched.group(1) != version_id:
@@ -64,18 +74,16 @@ def facts(read: Callable[[str], str], channel: str, date: str, commit: str, buil
         resolved_build = build
     else:
         legacy = f"{channel}-{date}-{commit[:7]}"
-        versioned = f"{channel}-{version_id}-{date}-{commit[:7]}" if valid_mc else None
+        versioned = f"{channel}-{version_id}-{date}-{commit[:7]}"
+        allowed = (versioned, legacy) if version_id == LEGACY_GAME_LINE else (versioned,)
         if not build:
-            resolved_build = legacy
-        elif build == legacy or (versioned is not None and build == versioned):
+            resolved_build = legacy if version_id == LEGACY_GAME_LINE else versioned
+        elif build in allowed:
             resolved_build = build
         else:
-            raise SystemExit(
-                f"--build for --channel {channel} must be {legacy!r}"
-                + (f" or {versioned!r}" if versioned else "")
-                + f", not {build!r}"
-            )
-    if branch:
+            expected = " or ".join(repr(item) for item in allowed)
+            raise SystemExit(f"--build for --channel {channel} must be {expected}, not {build!r}")
+    if branch is not None:
         expected_prefix = "release" if channel == "stable" else channel
         matched_branch = re.fullmatch(BRANCH_RE, branch, re.ASCII)
         allowed_main = channel in ("nightly", "dev") and branch == "main"
@@ -95,7 +103,7 @@ def facts(read: Callable[[str], str], channel: str, date: str, commit: str, buil
         "java_major": int(constant(version, "JAVA_VERSION")),
         "rust": read(RUST_VERSION).strip(),
     }
-    if branch:
+    if branch is not None:
         document["branch"] = branch
     return document
 
@@ -119,7 +127,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     write.add_argument(
         "--branch",
-        default="",
+        default=None,
         help="optional release branch, e.g. main, dev/26.4, nightly/26.4, release/26.4.1",
     )
     write.add_argument("--date", required=True, help="the build's date, YYYY-MM-DD (UTC)")
