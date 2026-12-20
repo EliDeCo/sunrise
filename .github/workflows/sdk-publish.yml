@@ -36,6 +36,10 @@ on:
         description: Publish Linux and Windows legs now while macOS attaches asynchronously
         type: boolean
         default: false
+    outputs:
+      published:
+        description: Whether sdk-<sha> was published (false on dry runs or when RELEASES_PAUSED == '1')
+        value: ${{ jobs.authorize.outputs.publish }}
 permissions:
   contents: read
 # `shell: bash` runs each step with `-eo pipefail`: a failing command on a pipe's left side fails the step.
@@ -53,13 +57,18 @@ jobs:
     permissions:
       contents: read
     outputs:
-      publish: ${{ steps.authorize.outputs.publish }}
+      publish: ${{ steps.authorize.outputs.publish == 'true' && (inputs.draft || vars.RELEASES_PAUSED != '1') && 'true' || 'false' }}
+      paused: ${{ steps.authorize.outputs.publish == 'true' && !inputs.draft && vars.RELEASES_PAUSED == '1' && 'true' || 'false' }}
+      branch: ${{ steps.ref.outputs.branch }}
     steps:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: tools/release_train.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - id: ref
+        run: |
+          if [ "$GITHUB_REF" = refs/heads/main ]; then echo "branch=main"; else echo "branch="; fi >> "$GITHUB_OUTPUT"
       - id: authorize
         env:
           DRY_INPUT: ${{ !inputs.publish }}
@@ -113,6 +122,7 @@ jobs:
         id: previous
         env:
           GH_TOKEN: ${{ github.token }}
+          SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
         run: |
           set -euo pipefail
           previous=$(python3 tools/ci/nightly.py sdk-previous "$COMMIT" previous-surface.json)
@@ -302,8 +312,15 @@ jobs:
             # attempt's, perhaps half uploaded) it is replaced, as a Dev build replaces it: nobody sees a draft.
             check="$RUNNER_TEMP/draft"
             rm -rf "$check"
-            if [[ -z "$DRAFT" ]] && gh release download "$TAG" --dir "$check" \
-              && [[ "$(ls "$check" | sort)" == "$(python3 tools/ci/nightly.py sdk-assets ${WITHOUT_MACOS:+--without-macos} | sort)" ]] \
+            draft_ok=false
+            if [[ -z "$DRAFT" ]] && gh release download "$TAG" --dir "$check"; then
+              actual_draft=$(ls "$check" | sort)
+              if [[ "$actual_draft" == "$(python3 tools/ci/nightly.py sdk-assets | sort)" ]] \
+                || { [[ -n "$WITHOUT_MACOS" ]] && [[ "$actual_draft" == "$(python3 tools/ci/nightly.py sdk-assets --without-macos | sort)" ]]; }; then
+                draft_ok=true
+              fi
+            fi
+            if [[ "$draft_ok" == true ]] \
               && python3 tools/ci/nightly.py verify-sums --tag "$TAG" --publishing "$check"; then
               gh release edit "$TAG" --draft=false --prerelease --latest=false
               echo "### Made the draft $TAG public" >> "$GITHUB_STEP_SUMMARY"
@@ -328,15 +345,21 @@ jobs:
           overwrite: true
       - name: Dry run, the SDK that would be published
         if: env.PUBLISH != 'true'
+        env:
+          PAUSED: ${{ needs.authorize.outputs.paused }}
         run: |
-          echo "### Would publish $TAG (a branch or dry run: signed with a throwaway key)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PAUSED" = true ]; then
+            echo "### Skipped publishing $TAG (RELEASES_PAUSED=1: signed with a throwaway key)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Would publish $TAG (a branch or dry run: signed with a throwaway key)" >> "$GITHUB_STEP_SUMMARY"
+          fi
           ls -l dist | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The generated modding book for this commit (modding-book-generated.yml), once sdk-<sha> is public: a Dev build's
   # draft gets it from promote-dev.yml when it is made public.
   book:
     needs: [authorize, publish]
-    if: needs.authorize.outputs.publish == 'true' && !inputs.draft
+    if: needs.authorize.outputs.publish == 'true' && needs.authorize.outputs.branch == 'main' && !inputs.draft
     permissions:
       contents: write  # the orphan branch modding-book-generated
     uses: ./.github/workflows/modding-book-generated.yml

@@ -13,9 +13,9 @@ on:
         type: string
         default: ''
       kind:
-        description: Channel of the release (dev, nightly, or sdk-only)
+        description: Channel of the release (dev, nightly, stable, or sdk-only)
         type: choice
-        options: [dev, nightly, sdk-only]
+        options: [dev, nightly, stable, sdk-only]
         default: dev
       version:
         description: SUNRISE_VERSION baked into the game binaries
@@ -42,26 +42,175 @@ defaults:
   run:
     shell: bash
 jobs:
-  # Extract exporters from the already-published Linux archive in a tiny job so build-game-macos needs only contents: read.
+  authorize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+      branch: ${{ steps.check.outputs.branch }}
+      attach_game: ${{ steps.check.outputs.attach_game }}
+      expected_build: ${{ steps.check.outputs.expected_build }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: tools/release_train.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: check
+        env:
+          COMMIT: ${{ inputs.commit }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          KIND: ${{ inputs.kind }}
+          VERSION: ${{ inputs.version }}
+          DATE: ${{ inputs.date }}
+          SHORT: ${{ inputs.short }}
+        run: |
+          set -euo pipefail
+          case "$KIND" in
+            sdk-only) PUBLISH_KIND=sdk ;;
+            dev|nightly|stable) PUBLISH_KIND=$KIND ;;
+            *) echo "::error::unsupported kind=$KIND"; exit 1 ;;
+          esac
+          GITHUB_OUTPUT="$RUNNER_TEMP/auth.out" python3 tools/release_train.py authorize --publish-kind "$PUBLISH_KIND" --dry-run false
+          if ! grep -qx 'publish=true' "$RUNNER_TEMP/auth.out"; then
+            echo "::error::refused: $GITHUB_REF is not authorized for macos-attach kind=$KIND"
+            exit 1
+          fi
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be a 40-char lowercase SHA"; exit 1; }
+          branch=${GITHUB_REF#refs/heads/}
+          [[ "$branch" != "$GITHUB_REF" && -n "$branch" ]] || { echo "::error::expected a branch ref, got $GITHUB_REF"; exit 1; }
+          if [[ "$KIND" == sdk-only ]]; then
+            [[ -z "$RELEASE_TAG" ]] || { echo "::error::release_tag must be empty for kind=sdk-only"; exit 1; }
+            attach_game=false
+            expected_build=""
+          else
+            [[ -n "$RELEASE_TAG" ]] || { echo "::error::release_tag is required for kind=$KIND"; exit 1; }
+            attach_game=true
+            case "$KIND" in
+              dev)
+                [[ "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "::error::invalid date for dev: $DATE"; exit 1; }
+                [[ "$SHORT" == "${COMMIT:0:7}" ]] || { echo "::error::short must equal ${COMMIT:0:7}, got $SHORT"; exit 1; }
+                [[ "$RELEASE_TAG" =~ ^dev-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{7}$ && "$RELEASE_TAG" == "dev-$DATE-$SHORT" ]] \
+                  || { echo "::error::invalid release_tag for dev: $RELEASE_TAG"; exit 1; }
+                expected_build="${KIND}-${DATE}-${SHORT}"
+                ;;
+              nightly)
+                [[ "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "::error::invalid date for nightly: $DATE"; exit 1; }
+                [[ "$SHORT" == "${COMMIT:0:7}" ]] || { echo "::error::short must equal ${COMMIT:0:7}, got $SHORT"; exit 1; }
+                [[ "$RELEASE_TAG" == nightly ]] || { echo "::error::invalid release_tag for nightly: $RELEASE_TAG"; exit 1; }
+                expected_build="${KIND}-${DATE}-${SHORT}"
+                ;;
+              stable)
+                [[ "$RELEASE_TAG" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
+                  || { echo "::error::invalid release_tag for stable: $RELEASE_TAG"; exit 1; }
+                [[ "$VERSION" == "$RELEASE_TAG" ]] || { echo "::error::version must equal release_tag for stable"; exit 1; }
+                expected_build="$RELEASE_TAG"
+                ;;
+            esac
+          fi
+          {
+            echo "publish=true"
+            echo "branch=$branch"
+            echo "attach_game=$attach_game"
+            echo "expected_build=$expected_build"
+          } >> "$GITHUB_OUTPUT"
+
+  # Extract exporters from the authenticated Linux archive in a small job so build-game-macos needs only contents: read.
   fetch-exporters:
-    if: inputs.release_tag != '' && github.ref == 'refs/heads/main'
+    needs: authorize
+    if: ${{ !cancelled() && needs.authorize.result == 'success' && needs.authorize.outputs.attach_game == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
+    outputs:
+      current: ${{ steps.fetch.outputs.current }}
+      release_id: ${{ steps.fetch.outputs.release_id }}
     steps:
-      - name: Extract exporters from the published Linux archive
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: |
+            tools/ci
+            tools/release_train.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Extract exporters from the authenticated Linux archive
+        id: fetch
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.release_tag }}
+          COMMIT: ${{ inputs.commit }}
+          KIND: ${{ inputs.kind }}
+          EXPECTED_BUILD: ${{ needs.authorize.outputs.expected_build }}
+          SIGN_FOR: ${{ inputs.kind == 'stable' && inputs.release_tag || inputs.kind }}
+          ALSO_FOR: ${{ inputs.kind == 'stable' && inputs.release_tag || format('{0}-{1}-{2}', inputs.kind, inputs.date, inputs.short) }}
+          RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
         run: |
           set -euo pipefail
+          meta=$(gh release view "$TAG" --json databaseId,isDraft)
+          release_id=$(jq -r '.databaseId // empty' <<< "$meta")
+          is_draft=$(jq -r '.isDraft' <<< "$meta")
+          [[ "$release_id" =~ ^[0-9]+$ ]] || { echo "::error::could not resolve release id for $TAG"; exit 1; }
+          if [[ "$is_draft" != true && "${RELEASES_PAUSED:-}" == 1 ]]; then
+            echo "::warning::RELEASES_PAUSED=1 — skipping macOS game attach for public release $TAG"
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           mkdir -p "$RUNNER_TEMP/linux-pkg" exporters
-          gh release download "$TAG" --pattern sunrise-linux-x86_64.tar.gz -D "$RUNNER_TEMP/linux-pkg"
+          if ! python3 tools/ci/nightly.py download-release-by-id "$release_id" "$RUNNER_TEMP/linux-pkg" \
+            --expect-tag "$TAG" \
+            --pattern sunrise-release.json \
+            --pattern sunrise-linux-x86_64.tar.gz \
+            --pattern SHA256SUMS \
+            --pattern SHA256SUMS.sig \
+            --pattern SHA256SUMS.v2.sig \
+            --pattern sunrise-attach-recovery.json > /dev/null; then
+            if [[ "$KIND" == nightly ]]; then
+              live_tag=$(gh api "repos/$GH_REPO/releases/$release_id" --jq '.tag_name // empty' 2>/dev/null || true)
+              if [[ "$live_tag" != "$TAG" ]]; then
+                echo "::warning::release $release_id rotated away from $TAG (now ${live_tag:-<gone>}); skipping game attach for $COMMIT"
+                echo "current=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+            exit 1
+          fi
+          rm -f "$RUNNER_TEMP/attach-recovery.json"
+          if [[ -f "$RUNNER_TEMP/linux-pkg/sunrise-attach-recovery.json" ]]; then
+            cp "$RUNNER_TEMP/linux-pkg/sunrise-attach-recovery.json" "$RUNNER_TEMP/attach-recovery.json"
+          fi
+          python3 tools/ci/nightly.py recover-release "$RUNNER_TEMP/linux-pkg" \
+            --release-id "$release_id" --tag "$TAG" \
+            --sign-for "$SIGN_FOR" \
+            --only sunrise-release.json --only sunrise-linux-x86_64.tar.gz --publishing > /dev/null
+          got_commit=$(jq -r '.commit // empty' "$RUNNER_TEMP/linux-pkg/sunrise-release.json")
+          got_build=$(jq -r '.build // empty' "$RUNNER_TEMP/linux-pkg/sunrise-release.json")
+          if [[ "$got_commit" != "$COMMIT" || "$got_build" != "$EXPECTED_BUILD" ]]; then
+            if [[ "$KIND" == nightly ]]; then
+              echo "::warning::$TAG rotated to commit ${got_commit:-<missing>} build ${got_build:-<missing>} before macOS build; skipping game attach for $COMMIT ($EXPECTED_BUILD)"
+              echo "current=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::$TAG is at commit ${got_commit:-<missing>} build ${got_build:-<missing>}, expected $COMMIT ($EXPECTED_BUILD)"
+            exit 1
+          fi
+          if [[ -f "$RUNNER_TEMP/attach-recovery.json" ]]; then
+            cp "$RUNNER_TEMP/attach-recovery.json" "$RUNNER_TEMP/linux-pkg/sunrise-attach-recovery.json"
+          fi
+          python3 tools/ci/nightly.py recover-release "$RUNNER_TEMP/linux-pkg" \
+            --release-id "$release_id" --tag "$TAG" \
+            --sign-for "$SIGN_FOR" --also-for "$ALSO_FOR" \
+            --only sunrise-release.json --only sunrise-linux-x86_64.tar.gz --publishing > /dev/null
           tar xzf "$RUNNER_TEMP/linux-pkg/sunrise-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/linux-pkg"
           cp -a "$RUNNER_TEMP/linux-pkg/sunrise-linux-x86_64/exporters/." exporters/
+          echo "current=true" >> "$GITHUB_OUTPUT"
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
+        if: steps.fetch.outputs.current == 'true'
         with:
           name: macos-exporters
           path: exporters
@@ -69,10 +218,12 @@ jobs:
           retention-days: 1
 
   build-game-macos:
-    needs: fetch-exporters
-    if: inputs.release_tag != '' && github.ref == 'refs/heads/main'
+    needs: [authorize, fetch-exporters]
+    if: ${{ !cancelled() && needs.authorize.result == 'success' && needs.authorize.outputs.attach_game == 'true' && needs.fetch-exporters.result == 'success' && needs.fetch-exporters.outputs.current == 'true' }}
     runs-on: macos-15
     timeout-minutes: 100
+    permissions:
+      contents: read
     env:
       TARGET: aarch64-apple-darwin
       SUNRISE_VERSION: ${{ inputs.version }}
@@ -107,7 +258,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: macos-attach-game
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ needs.authorize.outputs.branch == 'main' }}
       - name: Build official game and tools for macOS arm64
         run: |
           cargo build --release --locked --timings --target "$TARGET" \
@@ -150,118 +301,373 @@ jobs:
           ls -lh sunrise-macos-arm64.zip
       - uses: actions/upload-artifact@v7
         with:
-          name: sunrise-macos-arm64.zip
+          name: macos-game-package
           path: dist/sunrise-macos-arm64.zip
           if-no-files-found: error
           retention-days: 3
 
   build-sdk-macos:
-    if: github.ref == 'refs/heads/main'
+    needs: authorize
+    if: ${{ !cancelled() && needs.authorize.result == 'success' && needs.authorize.outputs.publish == 'true' }}
     uses: ./.github/workflows/prebuilt-game-build.yml
     with:
       commit: ${{ inputs.commit }}
       legs: macos
       dev: ${{ inputs.kind == 'dev' }}
 
-  attach-sdk:
-    needs: build-sdk-macos
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.build-sdk-macos.result == 'success' && needs.build-sdk-macos.outputs.needed == 'true' }}
+  # Fetch and authenticate existing sdk-<sha> (including private drafts) without executing candidate code.
+  fetch-sdk-existing:
+    needs: [authorize, build-sdk-macos]
+    if: ${{ !cancelled() && needs.authorize.result == 'success' && needs.authorize.outputs.publish == 'true' && needs.build-sdk-macos.result == 'success' && needs.build-sdk-macos.outputs.needed == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    environment: release
+    timeout-minutes: 15
     permissions:
       contents: write
+    outputs:
+      needed: ${{ steps.fetch.outputs.needed }}
+      release_id: ${{ steps.fetch.outputs.release_id }}
+      is_draft: ${{ steps.fetch.outputs.is_draft }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: |
+            tools/ci
+            tools/release_train.py
+            crates/sunrise-mod-package/src/sdk/package-format
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Download and authenticate existing sdk-<sha> release
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ inputs.commit }}
+          TAG: sdk-${{ inputs.commit }}
+          RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
+        run: |
+          set -euo pipefail
+          meta=$(gh release view "$TAG" --json databaseId,isDraft)
+          release_id=$(jq -r '.databaseId // empty' <<< "$meta")
+          is_draft=$(jq -r '.isDraft' <<< "$meta")
+          [[ "$release_id" =~ ^[0-9]+$ ]] || { echo "::error::could not resolve release id for $TAG"; exit 1; }
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+          echo "is_draft=$is_draft" >> "$GITHUB_OUTPUT"
+          if [[ "$is_draft" != true && "${RELEASES_PAUSED:-}" == 1 ]]; then
+            echo "::warning::RELEASES_PAUSED=1 — skipping macOS SDK attach for public release $TAG"
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p existing
+          python3 tools/ci/nightly.py download-release-by-id "$release_id" existing --expect-tag "$TAG" > /dev/null
+          had_recovery=false
+          [[ -f existing/sunrise-attach-recovery.json ]] && had_recovery=true
+          rec=$(python3 tools/ci/nightly.py recover-release existing --release-id "$release_id" --tag "$TAG" --publishing)
+          rm -f existing/sunrise-attach-recovery.json
+          status=$(python3 - "$COMMIT" "$TAG" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, ".")
+          from tools.ci import nightly
+
+          commit, tag = sys.argv[1], sys.argv[2]
+          existing = Path("existing")
+          index_bytes = (existing / nightly.SDK_INDEX).read_bytes()
+          rows = nightly.sums_rows(tag, (existing / "SHA256SUMS").read_bytes())
+          listed = {name for name, _ in rows}
+          present = {p.name for p in existing.iterdir() if p.is_file()}
+          required_listed = set(nightly.SDK_ARCHIVES) | {nightly.SDK_INDEX}
+          complete = False
+          if set(nightly.SDK_ASSETS) <= present and required_listed <= listed:
+              try:
+                  nightly.checked_index(commit, index_bytes, allow_without_macos=False)
+                  complete = True
+              except SystemExit:
+                  complete = False
+          keep = listed | {"SHA256SUMS", "SHA256SUMS.sig", "SHA256SUMS.v2.sig"}
+          if complete:
+              for p in existing.iterdir():
+                  if p.is_file() and p.name not in keep:
+                      p.unlink()
+              print("complete")
+          else:
+              nightly.checked_index(commit, index_bytes, allow_without_macos=True)
+              for p in existing.iterdir():
+                  if p.is_file() and (p.name not in keep or p.name in nightly.SDK_MACOS_ARCHIVES):
+                      p.unlink()
+              print("incomplete")
+          PY
+          )
+          if [[ "$status" == complete && "$rec" == clean && "$had_recovery" == false ]]; then
+            echo "### Complete signed macOS SDK is already attached to $TAG; skipping" >> "$GITHUB_STEP_SUMMARY"
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: steps.fetch.outputs.needed == 'true'
+        with:
+          name: sdk-existing-snapshot
+          path: existing
+          if-no-files-found: error
+          retention-days: 1
+
+  # Candidate-code indexing runs strictly read-only with zero write permissions or signing secrets.
+  index-sdk-macos:
+    needs: [authorize, fetch-sdk-existing]
+    if: ${{ !cancelled() && needs.authorize.result == 'success' && needs.authorize.outputs.publish == 'true' && needs.fetch-sdk-existing.result == 'success' && needs.fetch-sdk-existing.outputs.needed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       COMMIT: ${{ inputs.commit }}
       TAG: sdk-${{ inputs.commit }}
+      BRANCH: ${{ needs.authorize.outputs.branch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
           ref: ${{ inputs.commit }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
+          ref: ${{ github.workflow_sha }}
           path: workflow-tools
-          sparse-checkout: tools/ci
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: |
+            tools/ci
+            tools/release_train.py
+            crates/sunrise-mod-package/src/sdk/package-format
+          sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: The commit is on main
+      - name: The commit is on the authorized branch
         run: |
-          git fetch -q --no-tags --filter=blob:none origin "+refs/heads/main:refs/remotes/origin/main"
-          git merge-base --is-ancestor "$COMMIT" refs/remotes/origin/main \
-            || { echo "::error::$COMMIT is not on main"; exit 1; }
-      - name: The pinned Rust
-        id: rust
-        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@master
+          set -euo pipefail
+          git fetch -q --no-tags --filter=blob:none origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          git merge-base --is-ancestor "$COMMIT" "refs/remotes/origin/$BRANCH" \
+            || { echo "::error::$COMMIT is not on $BRANCH"; exit 1; }
+          git -C workflow-tools fetch -q --no-tags --filter=blob:none origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          git -C workflow-tools merge-base --is-ancestor "$COMMIT" "refs/remotes/origin/$BRANCH" \
+            || { echo "::error::$COMMIT is not on $BRANCH in workflow-tools"; exit 1; }
+      - uses: actions/download-artifact@v8
         with:
-          toolchain: ${{ steps.rust.outputs.version }}
+          name: sdk-existing-snapshot
+          path: existing
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdk-leg-macos
+          path: macos
+      - name: The pinned Rust
+        run: |
+          set -euo pipefail
+          if ! command -v rustup > /dev/null; then
+            home=${CARGO_HOME:-$HOME/.cargo}
+            [ -x "$home/bin/rustup" ] || curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
+            export PATH="$home/bin:$PATH"
+            echo "$home/bin" >> "$GITHUB_PATH"
+          fi
+          bash workflow-tools/tools/ci/rustup_install.sh --profile minimal
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: sdk-publish
           save-if: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: sdk-leg-macos
-          path: macleg
-      - name: Merge macOS SDK archives into existing sdk-<sha> and re-sign
+      - name: Merge macOS SDK archives and build sdk.json
         env:
-          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-          RELEASE_SIGNING_KEY_NEXT: ${{ secrets.RELEASE_SIGNING_KEY_NEXT }}
+          SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
         run: |
           set -euo pipefail
-          mkdir -p existing dist
-          gh release download "$TAG" -D existing
-          cmp existing/surface.json macleg/surface.json || { echo "::error::macOS surface.json differs from $TAG"; exit 1; }
-          cmp existing/build-data.tar.xz macleg/build-data.tar.xz || { echo "::error::macOS build-data.tar.xz differs from $TAG"; exit 1; }
+          mkdir -p dist
+          cmp existing/surface.json macos/surface.json || { echo "::error::macOS surface.json differs from $TAG"; exit 1; }
+          cmp existing/build-data.tar.xz macos/build-data.tar.xz || { echo "::error::macOS build-data.tar.xz differs from $TAG"; exit 1; }
+          has_existing_macos=false
+          if compgen -G "existing/*aarch64-apple-darwin*.tar.xz" > /dev/null; then
+            has_existing_macos=true
+          fi
           for f in existing/*; do
             name=$(basename "$f")
-            case "$name" in sdk.json|SHA256SUMS|SHA256SUMS.sig) continue ;; esac
+            case "$name" in
+              sdk.json|SHA256SUMS|SHA256SUMS.sig|SHA256SUMS.v2.sig|sunrise-attach-recovery.json) continue ;;
+              *aarch64-apple-darwin*.tar.xz) [[ "$has_existing_macos" == true ]] || continue ;;
+            esac
             cp "$f" "dist/$name"
           done
-          for f in macleg/*aarch64-apple-darwin*.tar.xz; do
-            cp "$f" dist/
-          done
-          previous=$(python3 workflow-tools/tools/ci/nightly.py sdk-previous "$COMMIT" previous-surface.json || true)
-          prev_args=()
-          if [[ -n "$previous" ]] && [[ -s previous-surface.json ]] && ! (
-            [[ -f tools/ci/surface-schema-3-reset.json ]] &&
-            jq -e '.schema == 2' previous-surface.json >/dev/null &&
-            jq -e '.schema == 3' dist/surface.json >/dev/null
-          ); then
-            mkdir -p base
-            if git cat-file -e "$previous:crates/sunrise-mod-vocab/changes" 2>/dev/null; then
-              git archive "$previous" crates/sunrise-mod-vocab/changes | tar -x -C base
-            fi
-            cargo run --locked -q -p sunrise-stage -- surface-diff \
-              previous-surface.json dist/surface.json --notes crates/sunrise-mod-vocab/changes \
-              --base-notes base/crates/sunrise-mod-vocab/changes --api-notes-only --json surface-diff.json || true
-            [[ -s surface-diff.json ]] && prev_args=(--previous "$previous" surface-diff.json)
+          if [[ "$has_existing_macos" != true ]]; then
+            for f in macos/*aarch64-apple-darwin*.tar.xz; do
+              cp "$f" dist/
+            done
           fi
-          python3 tools/prebuilt_game.py index dist "${prev_args[@]}"
-          bash workflow-tools/tools/ci/sign_release.sh "$TAG" dist/*
-          python3 workflow-tools/tools/ci/nightly.py verify-sums --tag "$TAG" --publishing dist
-          expected=$(python3 workflow-tools/tools/ci/nightly.py sdk-assets | sort)
-          actual=$(ls dist | sort)
-          if [[ "$expected" != "$actual" ]]; then
-            echo "::error::unexpected asset set for $TAG (expected: $(echo $expected); found: $(echo $actual))"
-            exit 1
-          fi
-          gh release upload "$TAG" --clobber \
-            dist/*aarch64-apple-darwin*.tar.xz dist/sdk.json dist/SHA256SUMS dist/SHA256SUMS.sig
-          echo "### Attached macOS SDK to $TAG and re-signed" >> "$GITHUB_STEP_SUMMARY"
+          python3 tools/prebuilt_game.py index dist
+          mv dist/sdk.json generated-sdk.json
+          python3 workflow-tools/tools/ci/nightly.py merge-macos-index "$COMMIT" existing/sdk.json generated-sdk.json dist/sdk.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-sdk-staged
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
 
-  attach-game:
-    needs: [build-game-macos, build-sdk-macos, attach-sdk]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.release_tag != '' && needs.build-game-macos.result == 'success' && (needs.attach-sdk.result == 'success' || needs.attach-sdk.result == 'skipped') }}
+  attach-sdk:
+    needs: [authorize, fetch-sdk-existing, index-sdk-macos]
+    if: ${{ !cancelled() && needs.authorize.result == 'success' && needs.authorize.outputs.publish == 'true' && needs.fetch-sdk-existing.result == 'success' && needs.fetch-sdk-existing.outputs.needed == 'true' && needs.index-sdk-macos.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release
     permissions:
       contents: write
+    concurrency:
+      group: macos-attach-sdk-${{ inputs.commit }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      COMMIT: ${{ inputs.commit }}
+      TAG: sdk-${{ inputs.commit }}
+      BRANCH: ${{ needs.authorize.outputs.branch }}
+      RELEASE_ID: ${{ needs.fetch-sdk-existing.outputs.release_id }}
+      RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: |
+            tools/ci
+            tools/release_train.py
+            crates/sunrise-mod-package/src/sdk/package-format
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: The commit is on the authorized branch
+        run: |
+          set -euo pipefail
+          git fetch -q --no-tags --filter=blob:none origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          git merge-base --is-ancestor "$COMMIT" "refs/remotes/origin/$BRANCH" \
+            || { echo "::error::$COMMIT is not on $BRANCH"; exit 1; }
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-sdk-staged
+          path: dist
+      - name: Verify retained assets, sign, and upload complete macOS SDK release
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_SIGNING_KEY_NEXT: ${{ secrets.RELEASE_SIGNING_KEY_NEXT }}
+        run: |
+          set -euo pipefail
+          mkdir -p live-existing
+          meta=$(python3 tools/ci/nightly.py download-release-by-id "$RELEASE_ID" live-existing --expect-tag "$TAG")
+          had_recovery=false
+          [[ -f live-existing/sunrise-attach-recovery.json ]] && had_recovery=true
+          is_draft=$(jq -r '.draft' <<< "$meta")
+          if [[ "$is_draft" != true && "${RELEASES_PAUSED:-}" == 1 ]]; then
+            echo "::warning::RELEASES_PAUSED=1 — skipping macOS SDK sign/upload for public release $TAG"
+            exit 0
+          fi
+          rec=$(python3 tools/ci/nightly.py recover-release live-existing --release-id "$RELEASE_ID" --tag "$TAG" --publishing)
+          if [[ "$had_recovery" == true ]]; then
+            python3 - "$COMMIT" "$TAG" <<'PY'
+          import hashlib
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, ".")
+          from tools.ci import nightly
+
+          commit, tag = sys.argv[1], sys.argv[2]
+          live = Path("live-existing")
+          present = {p.name for p in live.iterdir() if p.is_file()}
+          missing_assets = sorted(set(nightly.SDK_ASSETS) - present)
+          if missing_assets:
+              raise SystemExit(
+                  f"::error::recovery present on {tag} but live release is missing SDK assets: {', '.join(missing_assets)}"
+              )
+          rows = nightly.sums_rows(tag, (live / "SHA256SUMS").read_bytes())
+          listed = {name for name, _ in rows}
+          required_listed = set(nightly.SDK_ARCHIVES) | {nightly.SDK_INDEX}
+          missing_listed = sorted(required_listed - listed)
+          if missing_listed:
+              raise SystemExit(
+                  f"::error::recovery present on {tag} but SHA256SUMS is missing: {', '.join(missing_listed)}"
+              )
+          try:
+              doc = nightly.checked_index(commit, (live / nightly.SDK_INDEX).read_bytes(), allow_without_macos=False)
+          except SystemExit as err:
+              raise SystemExit(f"::error::recovery present on {tag} but sdk.json is not a complete macOS SDK: {err}")
+          if set(doc["assets"]) != set(nightly.SDK_ARCHIVES):
+              raise SystemExit(f"::error::recovery present on {tag} but sdk.json assets set does not match SDK_ARCHIVES")
+          for name in nightly.SDK_ARCHIVES:
+              entry = doc["assets"][name]
+              data = (live / name).read_bytes()
+              if (not isinstance(entry, dict) or entry.get("size") != len(data)
+                      or entry.get("sha256") != hashlib.sha256(data).hexdigest()):
+                  raise SystemExit(f"::error::recovery present on {tag} but {name} does not match sdk.json")
+          PY
+            if [[ "$rec" == recovered ]]; then
+              python3 tools/ci/nightly.py upload-release-by-id "$RELEASE_ID" --expect-tag "$TAG" --resume-recovery \
+                live-existing/sdk.json live-existing/SHA256SUMS live-existing/SHA256SUMS.sig
+              echo "### Resumed interrupted macOS SDK attach for $TAG (release $RELEASE_ID) from authenticated recovery bundle" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            elif [[ "$rec" == clean ]]; then
+              python3 tools/ci/nightly.py upload-release-by-id "$RELEASE_ID" --expect-tag "$TAG" --resume-recovery
+              echo "### Cleaned up leftover recovery bundle for already-complete $TAG (release $RELEASE_ID)" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            else
+              echo "::error::unexpected recover-release status for $TAG: ${rec:-<empty>}"
+              exit 1
+            fi
+          fi
+          python3 tools/ci/nightly.py verify-retained live-existing dist
+          rm -f dist/SHA256SUMS dist/SHA256SUMS.sig dist/SHA256SUMS.v2.sig
+          python3 - "$COMMIT" <<'PY'
+          import hashlib
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, ".")
+          from tools.ci import nightly
+
+          dist = Path("dist")
+          doc = nightly.checked_index(sys.argv[1], (dist / nightly.SDK_INDEX).read_bytes(), allow_without_macos=False)
+          expected = set(nightly.SDK_ARCHIVES) | {nightly.SDK_INDEX}
+          actual = {p.name for p in dist.iterdir() if p.is_file()}
+          if actual != expected:
+              raise SystemExit(f"::error::unexpected pre-sign SDK files: expected {sorted(expected)}, got {sorted(actual)}")
+          if set(doc["assets"]) != set(nightly.SDK_ARCHIVES):
+              raise SystemExit("::error::dist/sdk.json assets set does not match SDK_ARCHIVES")
+          for name in nightly.SDK_ARCHIVES:
+              entry = doc["assets"][name]
+              data = (dist / name).read_bytes()
+              if entry["size"] != len(data) or entry["sha256"] != hashlib.sha256(data).hexdigest():
+                  raise SystemExit(f"::error::dist/{name} does not match dist/sdk.json")
+          PY
+          bash tools/ci/sign_release.sh "$TAG" dist/*
+          python3 tools/ci/nightly.py verify-sums --tag "$TAG" --publishing dist
+          expected=$(python3 tools/ci/nightly.py sdk-assets | sort)
+          actual=$(ls dist | sort)
+          if [[ "$expected" != "$actual" ]]; then
+            echo "::error::unexpected asset set for $TAG (expected: $(echo "$expected"); found: $(echo "$actual"))"
+            exit 1
+          fi
+          python3 tools/ci/nightly.py upload-release-by-id "$RELEASE_ID" --expect-tag "$TAG" \
+            dist/*aarch64-apple-darwin*.tar.xz dist/sdk.json dist/SHA256SUMS dist/SHA256SUMS.sig
+          echo "### Attached macOS SDK to $TAG (release $RELEASE_ID) and re-signed" >> "$GITHUB_STEP_SUMMARY"
+
+  attach-game:
+    needs: [authorize, fetch-exporters, build-game-macos, build-sdk-macos, fetch-sdk-existing, index-sdk-macos, attach-sdk]
+    if: ${{ !cancelled() && needs.authorize.result == 'success' && needs.authorize.outputs.attach_game == 'true' && needs.fetch-exporters.result == 'success' && needs.fetch-exporters.outputs.current == 'true' && needs.build-game-macos.result == 'success' && needs.build-sdk-macos.result == 'success' && (needs.attach-sdk.result == 'success' || (needs.attach-sdk.result == 'skipped' && (needs.build-sdk-macos.outputs.needed == 'false' || (needs.fetch-sdk-existing.result == 'success' && needs.fetch-sdk-existing.outputs.needed == 'false')))) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    concurrency:
+      group: ${{ inputs.kind == 'nightly' && 'nightly-release-write' || format('macos-attach-game-{0}', inputs.release_tag) }}
+      cancel-in-progress: false
+      queue: max
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -270,42 +676,164 @@ jobs:
       KIND: ${{ inputs.kind }}
       DATE: ${{ inputs.date }}
       SHORT: ${{ inputs.short }}
-      SIGN_FOR: ${{ inputs.kind }}
-      ALSO_FOR: ${{ format('{0}-{1}-{2}', inputs.kind, inputs.date, inputs.short) }}
-      RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-      RELEASE_SIGNING_KEY_NEXT: ${{ secrets.RELEASE_SIGNING_KEY_NEXT }}
+      BRANCH: ${{ needs.authorize.outputs.branch }}
+      RELEASE_ID: ${{ needs.fetch-exporters.outputs.release_id }}
+      EXPECTED_BUILD: ${{ needs.authorize.outputs.expected_build }}
+      RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
+      SIGN_FOR: ${{ inputs.kind == 'stable' && inputs.release_tag || inputs.kind }}
+      ALSO_FOR: ${{ inputs.kind == 'stable' && inputs.release_tag || format('{0}-{1}-{2}', inputs.kind, inputs.date, inputs.short) }}
     steps:
       - uses: actions/checkout@v7
         with:
-          sparse-checkout: tools/ci
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: |
+            tools/ci
+            tools/release_train.py
+            crates/sunrise-mod-package/src/sdk/package-format
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: sunrise-macos-arm64.zip
-          path: dist
-      - name: Merge macOS game archive + updated sdk.json into release and re-sign
+      - name: The commit is on the authorized branch
         run: |
           set -euo pipefail
+          git fetch -q --no-tags --filter=blob:none origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          git merge-base --is-ancestor "$COMMIT" "refs/remotes/origin/$BRANCH" \
+            || { echo "::error::$COMMIT is not on $BRANCH"; exit 1; }
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-game-package
+          path: dist
+      - name: Merge macOS game archive + updated sdk.json into release and re-sign
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_SIGNING_KEY_NEXT: ${{ secrets.RELEASE_SIGNING_KEY_NEXT }}
+        run: |
+          set -euo pipefail
+          if ! live=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" 2>/dev/null); then
+            if [[ "$KIND" == nightly ]]; then
+              echo "::warning::nightly release $RELEASE_ID no longer exists; skipping macOS attach for $COMMIT"
+              exit 0
+            fi
+            echo "::error::release $RELEASE_ID ($TAG) not found"
+            exit 1
+          fi
+          live_tag=$(jq -r '.tag_name // empty' <<< "$live")
+          is_draft=$(jq -r '.draft' <<< "$live")
+          if [[ "$live_tag" != "$TAG" ]]; then
+            if [[ "$KIND" == nightly ]]; then
+              echo "::warning::nightly rotated away from release $RELEASE_ID (now ${live_tag:-<missing>}); skipping macOS attach for $COMMIT"
+              exit 0
+            fi
+            echo "::error::release $RELEASE_ID has tag ${live_tag:-<missing>}, expected $TAG"
+            exit 1
+          fi
+          if [[ "$is_draft" != true && "${RELEASES_PAUSED:-}" == 1 ]]; then
+            echo "::warning::RELEASES_PAUSED=1 — skipping macOS game attach for public release $TAG"
+            exit 0
+          fi
           mkdir -p existing
-          gh release download "$TAG" -D existing
-          for f in existing/*; do
-            name=$(basename "$f")
-            case "$name" in SHA256SUMS|SHA256SUMS.sig|SHA256SUMS.v2.sig|smoke-test.json|sunrise-macos-arm64.zip|sdk.json) continue ;; esac
-            cp "$f" "dist/$name"
-          done
-          gh release download "sdk-$COMMIT" --pattern sdk.json -D dist
-          bash tools/ci/sign_release.sh "$SIGN_FOR" dist/sunrise-linux-x86_64.tar.gz dist/sunrise-windows-x64.zip \
-            dist/sdk.json dist/sunrise-macos-arm64.zip dist/sunrise-server-linux-x86_64.tar.gz \
-            dist/sunrise-source.tar.gz dist/sunrise-release.json
+          python3 tools/ci/nightly.py download-release-by-id "$RELEASE_ID" existing --expect-tag "$TAG" > /dev/null
+          had_recovery=false
+          [[ -f existing/sunrise-attach-recovery.json ]] && had_recovery=true
+          rm -f "$RUNNER_TEMP/attach-recovery.json"
+          if [[ -f existing/sunrise-attach-recovery.json ]]; then
+            cp existing/sunrise-attach-recovery.json "$RUNNER_TEMP/attach-recovery.json"
+          fi
+          rec1=$(python3 tools/ci/nightly.py recover-release existing \
+            --release-id "$RELEASE_ID" --tag "$TAG" \
+            --sign-for "$SIGN_FOR" --publishing)
+          got_commit=$(jq -r '.commit // empty' existing/sunrise-release.json)
+          got_build=$(jq -r '.build // empty' existing/sunrise-release.json)
+          if [[ "$got_commit" != "$COMMIT" || "$got_build" != "$EXPECTED_BUILD" ]]; then
+            if [[ "$KIND" == nightly ]]; then
+              echo "::warning::$TAG rotated to commit ${got_commit:-<missing>} build ${got_build:-<missing>} during macOS build; skipping game attach for $COMMIT ($EXPECTED_BUILD)"
+              exit 0
+            fi
+            echo "::error::$TAG is at commit ${got_commit:-<missing>} build ${got_build:-<missing>}, expected $COMMIT ($EXPECTED_BUILD)"
+            exit 1
+          fi
+          if [[ -f "$RUNNER_TEMP/attach-recovery.json" ]]; then
+            cp "$RUNNER_TEMP/attach-recovery.json" existing/sunrise-attach-recovery.json
+          fi
+          rec2=$(python3 tools/ci/nightly.py recover-release existing \
+            --release-id "$RELEASE_ID" --tag "$TAG" \
+            --sign-for "$SIGN_FOR" --also-for "$ALSO_FOR" --publishing)
+          case "$rec1" in clean|recovered) ;; *) echo "::error::unexpected recover-release status for $TAG: ${rec1:-<empty>}"; exit 1 ;; esac
+          case "$rec2" in clean|recovered) ;; *) echo "::error::unexpected recover-release status for $TAG: ${rec2:-<empty>}"; exit 1 ;; esac
+          recovered=false
+          [[ "$rec1" == recovered || "$rec2" == recovered ]] && recovered=true
+          if [[ "$had_recovery" == true ]]; then
+            python3 - "$COMMIT" "$TAG" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, ".")
+          from tools.ci import nightly
+
+          commit, tag = sys.argv[1], sys.argv[2]
+          existing = Path("existing")
+          required_files = (
+              "sunrise-macos-arm64.zip",
+              nightly.SDK_INDEX,
+              "sunrise-release.json",
+              "SHA256SUMS",
+              "SHA256SUMS.sig",
+              "SHA256SUMS.v2.sig",
+          )
+          missing_files = [name for name in required_files if not (existing / name).is_file()]
+          if missing_files:
+              raise SystemExit(
+                  f"::error::recovery present on {tag} but live release is missing: {', '.join(missing_files)}"
+              )
+          rows = nightly.sums_rows(tag, (existing / "SHA256SUMS").read_bytes())
+          listed = {name for name, _ in rows}
+          missing_listed = [
+              name for name in ("sunrise-macos-arm64.zip", nightly.SDK_INDEX, "sunrise-release.json")
+              if name not in listed
+          ]
+          if missing_listed:
+              raise SystemExit(
+                  f"::error::recovery present on {tag} but SHA256SUMS is missing: {', '.join(missing_listed)}"
+              )
+          try:
+              nightly.checked_index(commit, (existing / nightly.SDK_INDEX).read_bytes(), allow_without_macos=False)
+          except SystemExit as err:
+              raise SystemExit(f"::error::recovery present on {tag} but sdk.json is not a complete macOS SDK: {err}")
+          PY
+            if [[ "$recovered" == true ]]; then
+              python3 tools/ci/nightly.py upload-release-by-id "$RELEASE_ID" --expect-tag "$TAG" --resume-recovery \
+                existing/sdk.json existing/SHA256SUMS existing/SHA256SUMS.sig existing/SHA256SUMS.v2.sig
+              echo "### Resumed interrupted macOS game attach for $TAG (release $RELEASE_ID) from authenticated recovery bundle" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            else
+              python3 tools/ci/nightly.py upload-release-by-id "$RELEASE_ID" --expect-tag "$TAG" --resume-recovery
+              echo "### Cleaned up leftover recovery bundle for already-complete $TAG (release $RELEASE_ID)" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          while read -r _ name || [[ -n "${name:-}" ]]; do
+            name=${name#\*}
+            case "$name" in
+              ""|sdk.json|sunrise-macos-arm64.zip) continue ;;
+            esac
+            cp "existing/$name" "dist/$name"
+          done < existing/SHA256SUMS
+          python3 tools/ci/nightly.py sdk-index "$COMMIT" dist/sdk.json
+          bash tools/ci/sign_release.sh "$SIGN_FOR" \
+            dist/sunrise-linux-x86_64.tar.gz \
+            dist/sunrise-windows-x64.zip \
+            dist/sdk.json \
+            dist/sunrise-macos-arm64.zip \
+            dist/sunrise-server-linux-x86_64.tar.gz \
+            dist/sunrise-source.tar.gz \
+            dist/sunrise-release.json
           python3 tools/ci/nightly.py verify-sums --tag "$SIGN_FOR" --publishing dist
           python3 tools/ci/nightly.py verify-sums --tag "$ALSO_FOR" --signature SHA256SUMS.v2.sig --publishing dist
-          mac_arg="dist/sunrise-macos-arm64.zip"
-          sdk_arg="dist/sdk.json"
+          label_args=()
           if [[ "$KIND" == nightly ]]; then
-            mac_arg="dist/sunrise-macos-arm64.zip#Game files the launcher installs (Nightly): macOS on Apple silicon (sunrise-macos-arm64.zip)"
-            sdk_arg="dist/sdk.json#The mod SDK of this build (sdk.json; its files are the release sdk-$COMMIT)"
+            label_args=(--label "sunrise-macos-arm64.zip=Game files the launcher installs (Nightly): macOS on Apple silicon (sunrise-macos-arm64.zip)")
           fi
-          gh release upload "$TAG" --clobber \
-            "$mac_arg" "$sdk_arg" dist/SHA256SUMS dist/SHA256SUMS.sig dist/SHA256SUMS.v2.sig
-          echo "### Attached macOS game archive + updated sdk.json to $TAG and re-signed" >> "$GITHUB_STEP_SUMMARY"
+          python3 tools/ci/nightly.py upload-release-by-id "$RELEASE_ID" --expect-tag "$TAG" \
+            ${label_args[@]+"${label_args[@]}"} \
+            dist/sunrise-macos-arm64.zip dist/sdk.json dist/SHA256SUMS dist/SHA256SUMS.sig dist/SHA256SUMS.v2.sig
+          echo "### Attached macOS game archive + updated sdk.json to $TAG (release $RELEASE_ID) and re-signed" >> "$GITHUB_STEP_SUMMARY"
