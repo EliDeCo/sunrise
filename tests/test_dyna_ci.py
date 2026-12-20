@@ -1025,7 +1025,7 @@ class LauncherMirrorsStepTests(unittest.TestCase):
 
 class BookQuickstartWorkflowTests(unittest.TestCase):
     PREPARE = "Prepare dedicated server resources for the own-sdk tests"
-    SERVER_TESTS = ("m2m_mod_events", "convention_tags", "m2m_load_conditions")
+    SERVER_TESTS = ("m2m_mod_events", "convention_tags", "m2m_load_conditions", "cross_line_proof")
 
     def test_the_server_is_prepared_once_with_java_25_before_every_test_that_starts_one(self):
         steps = workflow("book-quickstart.yml")["jobs"]["quickstart"]["steps"]

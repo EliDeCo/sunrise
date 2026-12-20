@@ -503,7 +503,7 @@ harnesses = ["wire_stream", "x11_mouse_look", "protocol_*", "item_wire", "stop_s
 name = "mod-api"
 about = "the native mod API: hooks, the Host, handles and parts"
 paths = [
-  "crates/sunrise-mod-*", "crates/cargo-sunrise-mod/*", "crates/sunrise-native-build/*",
+  "crates/sunrise-mod-*", "crates/cargo-sunrise-mod/*", "crates/sunrise-native-build/*", "tools/fixtures/cross-line-proof/*",
   "crates/sunrise-client/src/cut_layout/game/modding/native_entity_refs/parked_entities_tests.rs",
   "crates/sunrise-client/src/cut_layout/game/modding/native_datapack_values_tests.rs",
   "crates/sunrise-client/src/cut_layout/game/modding/native_falling_tests.rs",
@@ -551,6 +551,8 @@ cargo = [
   { package = "sunrise-mod-vocab", target = "lib", filter = "world::data_maps::tests::" },
   { package = "sunrise-mod-api", target = "lib", filter = "parts::registration_refusal::tests::" },
   { package = "cargo-sunrise-mod", target = "test:m2m_data_maps", filter = "" },
+  { package = "cargo-sunrise-mod", target = "test:cross_line_proof", filter = "" },
+  { package = "sunrise-mod-package", target = "test:cross_line_proof", filter = "" },
   { package = "sunrise-mod-api", target = "test:area_macros", filter = "" },
   { package = "sunrise-gameplay-common", target = "lib", filter = "game::entity_sections::tests::" },
   { package = "sunrise-mod-api", target = "lib", filter = "parts::payloads::fake_host_tests::" },
