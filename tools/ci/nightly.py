@@ -1201,6 +1201,13 @@ def require_ref(kind: str) -> None:
 
 def pick(force: bool) -> None:
     require_ref("nightly")
+    repo, token = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GH_TOKEN", "")
+    issue = os.environ.get("NIGHTLY_ISSUE", "")
+    dry_run = os.environ.get("DRY_RUN") == "true"
+    if os.environ.get("RELEASES_PAUSED") == "1" and not force:
+        if not dry_run:
+            stop(repo, issue, "the build stopped: RELEASES_PAUSED is set (pass force=true to override for Nightly).")
+        print("::warning::RELEASES_PAUSED is set: a real non-forced Nightly would stop here")
     refs = ["+refs/heads/main:refs/remotes/origin/main"]
     # A new repository has no Nightly yet. Only fetch the tag when the remote advertises it;
     # main's fetch and every network error still fail normally.
@@ -1208,12 +1215,10 @@ def pick(force: bool) -> None:
         refs.append("+refs/tags/nightly:refs/tags/nightly")
     git("fetch", "--quiet", "origin", *refs)
     today = dt.datetime.now(dt.timezone.utc).date().isoformat()
-    repo, token = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GH_TOKEN", "")
-    main = green_base(repo, os.environ.get("NIGHTLY_ISSUE", ""))
-    dry_run = os.environ.get("DRY_RUN") == "true"
+    main = green_base(repo, issue)
     if repo == "sunrise-org/sunrise":
         if os.environ.get("NIGHTLY_PRS", "").strip():
-            stop(repo, os.environ.get("NIGHTLY_ISSUE", ""), "Sunrise Nightlies require a gate-checked main commit, not PR picks")
+            stop(repo, issue, "Sunrise Nightlies require a gate-checked main commit, not PR picks")
         return build_set(main, [], [], today, force, dry_run)
     if spec := os.environ.get("NIGHTLY_PRS", "").strip():  # a dry run's own set; the saved one stays
         return build_set(main, requested(spec, ns.lookup(repo)), [], today, force, dry_run)
@@ -1665,6 +1670,8 @@ def reserve_stable_tag(sha: str, tag: str) -> None:
     train.require_ref(os.environ.get("GITHUB_REF", ""), "stable")
     if break_glass_present():
         raise SystemExit("::error::refused: break-glass releases are disabled")
+    if os.environ.get("RELEASES_PAUSED") == "1":
+        raise SystemExit("::error::refused: RELEASES_PAUSED=1 — cannot publish stable release while releases are paused")
     found = train.stable_version(tag)
     if not found or found[0] != train.TARGET:
         raise SystemExit(f"::error::refused: {tag} is not a stable tag on {train.TARGET}")
@@ -1697,6 +1704,11 @@ def reserve_stable_tag(sha: str, tag: str) -> None:
 
 def rotate() -> None:
     """The current `nightly` becomes nightly-<its date>, so tonight's can take the tag."""
+    if os.environ.get("RELEASES_PAUSED") == "1" and os.environ.get("FORCE") != "yes":
+        raise SystemExit(
+            "::error::refused: RELEASES_PAUSED=1 — cannot rotate/publish nightly while releases are paused "
+            "(pass force=true to override)"
+        )
     current = gh("release", "view", "nightly", "--json", "name", check=False)
     if not current:
         return
