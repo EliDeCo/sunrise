@@ -61,7 +61,7 @@ pub mod tests {
                     let context = reader.context();
                     mod_api::dispatch_modify_default_components(&context, item, components);
                 },
-                loot_registry: || Some(crate::game::loot_types::registry()),
+                loot_registry: crate::game::loot_types::optional_registry,
             },
         );
     }

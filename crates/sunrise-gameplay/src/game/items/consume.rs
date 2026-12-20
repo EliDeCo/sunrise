@@ -61,6 +61,19 @@ impl crate::game::ServerGame<'_> {
         })
     }
 
+    /// Snapshot the consuming player's live handle only when `effects` contains a native effect.
+    pub(in crate::game::server_side) fn consuming_player_entity_for(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        effects: &[ConsumeEffect],
+    ) -> Option<mod_api::EntityRef> {
+        effects
+            .iter()
+            .any(|effect| matches!(effect, ConsumeEffect::Native(_)))
+            .then(|| self.consuming_player_entity(lp))
+            .flatten()
+    }
+
     /// `ServerPlayer.completeUsingItem`: the player's own client is told
     /// first, and completes the use itself (eating the food there too).
     pub(in crate::game::server_side) fn send_use_item_complete(
@@ -261,7 +274,7 @@ impl crate::game::ServerGame<'_> {
             return true;
         }
         let Some((consumer, usage)) = mob_use else {
-            let user = self.consuming_player_entity(lp);
+            let user = self.consuming_player_entity_for(lp, effects);
             for effect in effects {
                 self.apply_consume_effect(lp, stack, effect, None, user);
             }

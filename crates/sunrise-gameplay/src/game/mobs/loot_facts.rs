@@ -168,7 +168,7 @@ fn row_tag_exists(tags: &TagGeneration, registry: RowRegistry, tag: &Identifier)
 pub(in crate::game) struct ServerGenerationSources<'a> {
     tags: &'a TagGeneration,
     registries: LoadedRegistries,
-    registry: OnceLock<Arc<dyn LootRegistry>>,
+    registry: OnceLock<Option<Arc<dyn LootRegistry>>>,
 }
 
 pub(in crate::game) fn generation_sources<'a>(
@@ -237,7 +237,9 @@ impl GenerationSources for ServerGenerationSources<'_> {
     }
 
     fn registered(&self) -> Option<&dyn LootRegistry> {
-        Some(&**self.registry.get_or_init(loot_types::registry))
+        self.registry
+            .get_or_init(loot_types::optional_registry)
+            .as_deref()
     }
 }
 
@@ -245,7 +247,7 @@ impl GenerationSources for ServerGenerationSources<'_> {
 pub(in crate::game) struct OwnedGenerationSources {
     tags: Arc<TagGeneration>,
     registries: LoadedRegistries,
-    registry: Arc<dyn LootRegistry>,
+    registry: OnceLock<Option<Arc<dyn LootRegistry>>>,
 }
 
 pub(in crate::game) fn owned_generation_sources(
@@ -255,7 +257,7 @@ pub(in crate::game) fn owned_generation_sources(
     Arc::new(OwnedGenerationSources {
         tags,
         registries: LoadedRegistries::of(items),
-        registry: loot_types::registry(),
+        registry: OnceLock::new(),
     })
 }
 
@@ -281,7 +283,9 @@ impl GenerationSources for OwnedGenerationSources {
     }
 
     fn registered(&self) -> Option<&dyn LootRegistry> {
-        Some(&*self.registry)
+        self.registry
+            .get_or_init(loot_types::optional_registry)
+            .as_deref()
     }
 }
 

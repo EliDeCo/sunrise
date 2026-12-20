@@ -123,8 +123,7 @@ impl crate::game::ServerGame<'_> {
         Some((id, guard_incarnation(guard)?))
     }
 
-    /// The exact handle of the acting player's current body under wire id `wire`: its live
-    /// incarnation (a respawn bumps it), read from the turn's body guard, never through a lease.
+    /// Live handle of the acting player's current body under `wire`, read from the turn's guard without a lease.
     pub(in crate::game) fn server_acting_body_entity(
         &self,
         lp: &crate::game::server_side::ServerTurn,

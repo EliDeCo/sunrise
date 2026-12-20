@@ -19,54 +19,73 @@ fn with_tables(
     test: impl FnOnce(&mut ServerGame<'_>, &mut crate::game::server_side::ServerTurn),
 ) {
     crate::game::native_entity_refs::tests::with_game(|game| {
-        game.with_turn(|game, lp| {
-            let root =
-                std::env::temp_dir().join(format!("loot-context-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            game.options.game_dir = Some(root.join("game"));
-            game.build_registries();
-            game.set_allow_commands(true);
-            lp.common
-                .lv
-                .world
-                .chunks
-                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            lp.common
-                .lv
-                .block_ticks
-                .add_empty_chunk(ChunkPos::new(0, 0))
-                .unwrap();
-            let world_dir = root.join("world");
-            game.server.session.install_fixture_root(&world_dir);
-            let pack = world_dir.join("datapacks/context");
-            std::fs::create_dir_all(&pack).unwrap();
-            std::fs::write(
-                pack.join("pack.mcmeta"),
-                r#"{"pack":{"description":"loot context fixture"}}"#,
-            )
+        run_with_tables(game, name, tables, test);
+    });
+}
+
+fn with_tables_at(
+    root: std::path::PathBuf,
+    name: &str,
+    tables: &[(&str, &str)],
+    test: impl FnOnce(&mut ServerGame<'_>, &mut crate::game::server_side::ServerTurn),
+) {
+    crate::game::native_entity_refs::tests::with_game_at(root, |game| {
+        run_with_tables(game, name, tables, test);
+    });
+}
+
+fn run_with_tables(
+    game: &mut ServerGame<'_>,
+    name: &str,
+    tables: &[(&str, &str)],
+    test: impl FnOnce(&mut ServerGame<'_>, &mut crate::game::server_side::ServerTurn),
+) {
+    game.with_turn(|game, lp| {
+        let root = std::env::temp_dir().join(format!("loot-context-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        game.options.game_dir = Some(root.join("game"));
+        game.build_registries();
+        game.set_allow_commands(true);
+        lp.common
+            .lv
+            .world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        lp.common
+            .lv
+            .block_ticks
+            .add_empty_chunk(ChunkPos::new(0, 0))
             .unwrap();
-            for (id, json) in tables {
-                let (namespace, path) = id.split_once('/').unwrap();
-                let file = pack.join(format!("data/{namespace}/loot_table/{path}.json"));
-                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-                std::fs::write(file, json).unwrap();
-            }
-            std::fs::write(
-                world_dir.join("datapacks.json"),
-                r#"{"enabled":["vanilla","file/context"],"disabled":[]}"#,
-            )
-            .unwrap();
-            let stack = game.reload_datapacks(lp, false, &[]).unwrap();
-            game.server.world_tables.0 = game
-                .stage_world_tables(lp, &stack, false, &game.options.resources.clone())
-                .unwrap()
-                .tables;
-            game.ensure_datapacks(lp);
-            assert!(game.run_command(lp, "forceload add 0 0 15 15"));
-            assert!(game.run_command(lp, "fill 0 99 0 15 99 15 stone"));
-            test(game, lp);
-            let _ = std::fs::remove_dir_all(&root);
-        });
+        let world_dir = root.join("world");
+        game.server.session.install_fixture_root(&world_dir);
+        let pack = world_dir.join("datapacks/context");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            r#"{"pack":{"description":"loot context fixture"}}"#,
+        )
+        .unwrap();
+        for (id, json) in tables {
+            let (namespace, path) = id.split_once('/').unwrap();
+            let file = pack.join(format!("data/{namespace}/loot_table/{path}.json"));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, json).unwrap();
+        }
+        std::fs::write(
+            world_dir.join("datapacks.json"),
+            r#"{"enabled":["vanilla","file/context"],"disabled":[]}"#,
+        )
+        .unwrap();
+        let stack = game.reload_datapacks(lp, false, &[]).unwrap();
+        game.server.world_tables.0 = game
+            .stage_world_tables(lp, &stack, false, &game.options.resources.clone())
+            .unwrap()
+            .tables;
+        game.ensure_datapacks(lp);
+        assert!(game.run_command(lp, "forceload add 0 0 15 15"));
+        assert!(game.run_command(lp, "fill 0 99 0 15 99 15 stone"));
+        test(game, lp);
+        let _ = std::fs::remove_dir_all(&root);
     });
 }
 
@@ -462,11 +481,16 @@ mod mod_loot_types {
 
     #[derive(Clone, Copy)]
     struct Types;
+    struct DirectSetCount;
     #[mod_api::__subscriptions]
     impl Hooks for Types {
         fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
             r.register_loot_condition_type(&Identifier::parse("proof:flag").unwrap(), Types);
             r.register_loot_function_type(&Identifier::parse("proof:set_count").unwrap(), Types);
+            r.register_loot_function_type(
+                &Identifier::parse("proof:direct_set_count").unwrap(),
+                DirectSetCount,
+            );
         }
     }
     impl ModLootConditionCodec for Types {
@@ -481,14 +505,27 @@ mod mod_loot_types {
             Ok(Arc::new(SetCount(count as i32)))
         }
     }
+    impl ModLootFunctionCodec for DirectSetCount {
+        fn conditional(&self) -> bool {
+            false
+        }
+        fn decode(&self, data: &serde_json::Value) -> Result<Arc<dyn ModLootFunction>, String> {
+            let count = data["condition"]["count"]
+                .as_i64()
+                .ok_or("condition.count: expected integer")?;
+            Ok(Arc::new(SetCount(count as i32)))
+        }
+    }
 
-    /// The mod overrides stone's drops: sticks sized by its function behind its passing condition, no diamond behind its failing one.
+    /// The mod overrides stone's drops: conditional sticks, no diamond behind its failing flag, and iron sized by a direct codec owning `condition`.
     const STONE: &str = r#"{"type":"minecraft:block","pools":[
         {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick",
             "condition":{"type":"proof:flag","pass":true},
             "modifier":{"type":"proof:set_count","count":7}}]},
         {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond",
-            "condition":{"type":"proof:flag","pass":false}}]}
+            "condition":{"type":"proof:flag","pass":false}}]},
+        {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:iron_ingot",
+            "modifier":{"type":"proof:direct_set_count","condition":{"count":7}}}]}
     ]}"#;
 
     /// A table naming a mod's registered loot condition and function types must load on the server and drop through both.
@@ -509,7 +546,12 @@ mod mod_loot_types {
         mod_platform::testing::with_mods(mods, || {
             mod_platform::__private::part_tests::install_parts_fixture(mod_api::__private::mods())
                 .unwrap();
-            with_tables(
+            sunrise_gameplay_common::game::native_data_bound::tests::install_default_component_loads();
+            let root = crate::prepared_test_root::prepared_root(&[
+                sunrise_core::prepared_test_support::SERVER_INPUTS,
+            ]);
+            with_tables_at(
+                root,
                 "mod-types",
                 &[("minecraft/blocks/stone", STONE)],
                 |game, lp| {
@@ -520,7 +562,10 @@ mod mod_loot_types {
                         block_drops_of(level, at, state, None, None)
                     });
                     let counted: Vec<_> = drops.iter().map(|s| (&*s.item, s.count)).collect();
-                    assert_eq!(counted, [("minecraft:stick", 7)]);
+                    assert_eq!(
+                        counted,
+                        [("minecraft:stick", 7), ("minecraft:iron_ingot", 7)]
+                    );
                 },
             );
         });
