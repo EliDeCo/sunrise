@@ -5,6 +5,7 @@ mod __private {
     pub use crate::parts::{
         HookParts, KnownIds, PartsRef, ResolvePartsError, clear_game_parts, has_part_hook,
         has_scoped_hook, install_resolved_parts, mark_game_thread, parts, prepare_parts,
-        publish_worldgen_parts, resolve_parts, worldgen_feature, worldgen_part_mods,
+        publish_worldgen_parts, resolve_parts, with_worldgen_parts, worldgen_feature,
+        worldgen_part_mods,
     };
 }

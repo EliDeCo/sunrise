@@ -118,6 +118,14 @@ fn current_published() -> Option<Arc<Published>> {
         .clone()
 }
 
+/// Whether the active worldgen generation's block tag `tag` has the block `block_id`; None before
+/// the server's tags load.
+pub(in crate::game) fn block_id_in_tag(block_id: &str, tag: &str) -> Option<bool> {
+    let published = current_published()?;
+    let tags = published.block_tags.as_ref()?;
+    Some(tags.contains(block_id, tag))
+}
+
 /// Runs `f` with the active worldgen generation as a `WorldgenHost` (pinned inside a feature, latest outside).
 pub(in crate::game) fn with_host<R>(
     f: impl FnOnce(&mod_api::OwningWorldgen<'_>) -> R,

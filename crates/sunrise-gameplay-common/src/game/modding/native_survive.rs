@@ -516,17 +516,29 @@ pub trait NativeSurviveGameExt<'g>: crate::game::SideGame<'g> {
         let _query =
             super::super::native_hooks::enter_survival_query(world as *const _, pos, state)
                 .ok_or(LevelReadError::Unavailable)?;
-        let read = ReadLevel::new(lp, self, level, world);
+        Ok(self.native_world_can_survive(lp, level, (world, ticks), pos, state))
+    }
+
+    /// `BlockState.canSurvive` of `state` at `pos` in `level`, whose world and signal ticks are
+    /// at hand, asking its survival Parts. Reads only. Each Part call is guarded against asking
+    /// the same question again.
+    fn native_world_can_survive(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        level: LevelRef,
+        (world, ticks): (&World, &Ticks),
+        pos: BlockPos,
+        state: BlockStateId,
+    ) -> bool {
         let mut query = SurvivalReadLevel {
-            read,
+            read: ReadLevel::new(lp, self, level, world),
             signal_ticks: ticks,
             random: LevelRandom::for_level(LegacyRandom::new(0)),
             lp,
         };
-        Ok(self
-            .res
+        self.res
             .behaviours()
-            .can_survive_read_only(&mut query, ticks, pos, state))
+            .can_survive_read_only(&mut query, ticks, pos, state)
     }
 
     /// `Block.getStateForPlacement(BlockPlaceContext)` without placing anything, on either side.

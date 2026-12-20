@@ -211,11 +211,13 @@ pub(crate) struct GamePartsLookup {
     pub(super) parts: Option<Rc<Parts>>,
     pub(super) game_thread: bool,
     pre_world: bool,
+    /// Whether this thread asks a level hook for the world generation, from the published table.
+    worldgen: bool,
 }
 thread_local! {
     /// The per-game table and the context that determines which fallback is valid.
     pub(crate) static GAME_PARTS: RefCell<GamePartsLookup> = const { RefCell::new(GamePartsLookup {
-        parts: None, game_thread: false, pre_world: false,
+        parts: None, game_thread: false, pre_world: false, worldgen: false,
     }) };
 }
 
@@ -334,6 +336,20 @@ pub fn worldgen_feature<T>(feature: impl FnOnce() -> T) -> T {
     feature()
 }
 
+/// Run `dispatch`, a level hook's (`can_survive`), for a region being generated: its Parts come
+/// from the table the server published, as [`worldgen_parts`] reads it, whatever thread this is.
+pub fn with_worldgen_parts<T>(dispatch: impl FnOnce() -> T) -> T {
+    struct Leave(bool);
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            GAME_PARTS.with_borrow_mut(|lookup| lookup.worldgen = self.0);
+        }
+    }
+    let _leave =
+        Leave(GAME_PARTS.with_borrow_mut(|lookup| std::mem::replace(&mut lookup.worldgen, true)));
+    dispatch()
+}
+
 /// The mods whose parts on `state`'s block answer the worldgen hook `hook`, for a refused answer
 /// to name.
 pub fn worldgen_part_mods(hook: HookId, state: crate::BlockState) -> Vec<&'static str> {
@@ -383,8 +399,11 @@ pub(crate) fn try_parts(
     let Some(installed) = installed() else {
         return Ok(PartsRef::Shared(&NO_PARTS));
     };
-    let (game_parts, pre_world) =
-        GAME_PARTS.with_borrow(|lookup| (lookup.parts.clone(), lookup.pre_world));
+    let (game_parts, pre_world, worldgen) =
+        GAME_PARTS.with_borrow(|lookup| (lookup.parts.clone(), lookup.pre_world, lookup.worldgen));
+    if worldgen {
+        return Ok(worldgen_parts());
+    }
     if let Some(parts) = game_parts {
         return Ok(PartsRef::Game(parts));
     }

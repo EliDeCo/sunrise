@@ -34,6 +34,7 @@ use crate::{
     dynamic_support::DynamicSupportWorld,
     fluid::{FluidKind, FluidState},
     heightmap::{HeightmapState, HeightmapType},
+    native_survival_hooks::{self, SurvivalAnswer},
     registry::BlockStateId,
 };
 use serde_json::Value;
@@ -766,6 +767,142 @@ impl crate::level::LevelAccess for ShapeLevel<'_, '_> {
     fn sky_light(&self, _: BlockPos) -> i32 {
         0
     }
+    fn before_can_survive(
+        &self,
+        _: &crate::level::Ticks,
+        _: Option<&crate::level::PreviewBlocks>,
+        pos: BlockPos,
+        state: BlockStateId,
+        survives: &mut Option<bool>,
+    ) -> bool {
+        take_answer(survives, || {
+            self.world.can_survive_answer(state, [pos.x, pos.y, pos.z])
+        })
+    }
+    fn before_can_sustain_plant(
+        &self,
+        _: &crate::level::Ticks,
+        _: Option<&crate::level::PreviewBlocks>,
+        state: BlockStateId,
+        ground: BlockStateId,
+        ground_pos: BlockPos,
+        sustains: &mut Option<bool>,
+    ) -> bool {
+        let at = [ground_pos.x, ground_pos.y, ground_pos.z];
+        take_answer(sustains, || {
+            self.world.can_sustain_plant_answer(state, ground, at)
+        })
+    }
+    fn before_may_place_on(
+        &self,
+        _: &crate::level::Ticks,
+        _: Option<&crate::level::PreviewBlocks>,
+        state: BlockStateId,
+        ground: BlockStateId,
+        ground_pos: BlockPos,
+        may: &mut Option<bool>,
+    ) -> bool {
+        let at = [ground_pos.x, ground_pos.y, ground_pos.z];
+        take_answer(may, || self.world.may_place_on_answer(state, ground, at))
+    }
+}
+/// Puts a Part's answer in `out`; true when a disabled mod's rule keeps only a present block.
+fn take_answer(out: &mut Option<bool>, ask: impl FnOnce() -> SurvivalAnswer) -> bool {
+    match ask() {
+        SurvivalAnswer::Unanswered => false,
+        SurvivalAnswer::Answer(answer) => {
+            *out = Some(answer);
+            false
+        }
+        SurvivalAnswer::Inert => true,
+    }
+}
+/// The survival Parts' questions about this region, on the worker that generates it.
+impl World<'_> {
+    fn can_survive_answer(&self, state: BlockStateId, position: [i32; 3]) -> SurvivalAnswer {
+        native_survival_hooks::listening().map_or(SurvivalAnswer::Unanswered, |hooks| {
+            (hooks.can_survive)(self, state, position)
+        })
+    }
+    fn can_sustain_plant_answer(
+        &self,
+        state: BlockStateId,
+        ground: BlockStateId,
+        ground_position: [i32; 3],
+    ) -> SurvivalAnswer {
+        native_survival_hooks::listening().map_or(SurvivalAnswer::Unanswered, |hooks| {
+            (hooks.can_sustain_plant)(self, state, ground, ground_position)
+        })
+    }
+    fn may_place_on_answer(
+        &self,
+        state: BlockStateId,
+        ground: BlockStateId,
+        ground_position: [i32; 3],
+    ) -> SurvivalAnswer {
+        native_survival_hooks::listening().map_or(SurvivalAnswer::Unanswered, |hooks| {
+            (hooks.may_place_on)(self, state, ground, ground_position)
+        })
+    }
+}
+/// The region as a survival Part reads it, with the bounds and the light of the rules themselves.
+impl native_survival_hooks::SurvivalRead for World<'_> {
+    fn registry(&self) -> &'static crate::registry::BlockRegistry {
+        self.decoration.bindings.registry()
+    }
+    fn level_key(&self) -> Option<sunrise_core::level_key::LevelKey> {
+        self.region.known_level_key()
+    }
+    fn block_state(&self, pos: [i32; 3]) -> Option<BlockStateId> {
+        self.read_block(pos).ok()
+    }
+    fn fluid_state(&self, pos: [i32; 3]) -> Option<FluidState> {
+        let state = self.read_block(pos).ok()?;
+        self.decoration.bindings.fluids.state(state)
+    }
+    fn fluid_in_tag(&self, tag: &str, fluid: FluidKind) -> bool {
+        self.decoration.bindings.fluids.tag_contains(tag, fluid)
+    }
+    fn is_loaded(&self, pos: [i32; 3]) -> bool {
+        (self.build.0..self.build.1).contains(&pos[1])
+            && self.in_dependency_region(ChunkPos::new(pos[0] >> 4, pos[2] >> 4))
+    }
+    fn build_height(&self) -> (i32, i32) {
+        self.build
+    }
+    fn face_sturdy(&self, pos: [i32; 3], face: Direction, support: SupportType) -> Option<bool> {
+        let state = self.read_block(pos).ok()?;
+        self.blocks?
+            .support
+            .is_face_sturdy(&mut NoBlockEntities, state, pos, face, support)
+            .ok()
+    }
+    fn collision_shape(&self, pos: [i32; 3]) -> Option<VoxelShape> {
+        let state = self.read_block(pos).ok()?;
+        self.blocks?
+            .collision
+            .collision_shape(&mut NoBlockEntities, state, pos)
+            .ok()
+    }
+}
+/// The dynamic shapes of a region, whose proto chunks hold no block entities to shape a block.
+struct NoBlockEntities;
+impl DynamicSupportWorld for NoBlockEntities {
+    type Error = std::convert::Infallible;
+    fn shulker_is_closed(&mut self, _: [i32; 3]) -> Result<Option<bool>, Self::Error> {
+        Ok(None)
+    }
+    fn moving_piston_shape(&mut self, _: [i32; 3]) -> Result<Option<VoxelShape>, Self::Error> {
+        Ok(None)
+    }
+}
+impl DynamicCollisionWorld for NoBlockEntities {
+    fn shulker_collision_state(
+        &mut self,
+        _: [i32; 3],
+    ) -> Result<Option<ShulkerCollisionState>, Self::Error> {
+        Ok(None)
+    }
 }
 impl World<'_> {
     /// `BlockState.updateShape` of the state at `pos` against `neighbor`.
@@ -1186,6 +1323,29 @@ impl SurvivalWorld for World<'_> {
     #[inline]
     fn block_state(&mut self, position: [i32; 3]) -> Result<BlockStateId, PlacementQueryError> {
         self.read_block(position).map_err(Into::into)
+    }
+    #[inline]
+    fn asks_parts(&mut self) -> bool {
+        native_survival_hooks::listening().is_some()
+    }
+    fn part_can_survive(&mut self, state: BlockStateId, position: [i32; 3]) -> SurvivalAnswer {
+        self.can_survive_answer(state, position)
+    }
+    fn part_can_sustain_plant(
+        &mut self,
+        state: BlockStateId,
+        ground: BlockStateId,
+        ground_position: [i32; 3],
+    ) -> SurvivalAnswer {
+        self.can_sustain_plant_answer(state, ground, ground_position)
+    }
+    fn part_may_place_on(
+        &mut self,
+        state: BlockStateId,
+        ground: BlockStateId,
+        ground_position: [i32; 3],
+    ) -> SurvivalAnswer {
+        self.may_place_on_answer(state, ground, ground_position)
     }
 }
 impl PlacementContext for World<'_> {
@@ -1922,6 +2082,9 @@ fn set_feature_bit(bits: &mut Vec<u64>, feature: FeatureIdentity) {
     }
     bits[word] |= 1 << (feature.0 % 64);
 }
+#[cfg(test)]
+mod survival_part_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
