@@ -41,18 +41,37 @@ impl crate::game::ServerGame<'_> {
         &self,
         lp: &crate::game::server_side::ServerTurn,
     ) -> Option<mod_api::EntityRef> {
-        let epoch = self
-            .common
-            .native_lifecycle
-            .epoch()
-            .unwrap_or(mod_api::WorldEpoch::new(0));
         let id = if self.server.players.actor_conn().is_some() {
             self.native_acting_entity(lp)
         } else {
             self.own_entity_id(lp) as u32
         };
-        mod_api::EntityId::new(id)
-            .map(|id| mod_api::EntityRef::new(epoch, id, mod_api::Incarnation::ENTITY))
+        if let Some(minted) = self.server_acting_body_entity(lp, id) {
+            return Some(minted);
+        }
+        if self.common.native_lifecycle.epoch().is_some() {
+            return None;
+        }
+        mod_api::EntityId::new(id).map(|id| {
+            mod_api::EntityRef::new(
+                mod_api::WorldEpoch::new(0),
+                id,
+                mod_api::Incarnation::ENTITY,
+            )
+        })
+    }
+
+    /// Snapshot the consuming player's live handle only when `effects` contains a native effect.
+    pub(in crate::game::server_side) fn consuming_player_entity_for(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        effects: &[ConsumeEffect],
+    ) -> Option<mod_api::EntityRef> {
+        effects
+            .iter()
+            .any(|effect| matches!(effect, ConsumeEffect::Native(_)))
+            .then(|| self.consuming_player_entity(lp))
+            .flatten()
     }
 
     /// `ServerPlayer.completeUsingItem`: the player's own client is told
@@ -255,7 +274,7 @@ impl crate::game::ServerGame<'_> {
             return true;
         }
         let Some((consumer, usage)) = mob_use else {
-            let user = self.consuming_player_entity(lp);
+            let user = self.consuming_player_entity_for(lp, effects);
             for effect in effects {
                 self.apply_consume_effect(lp, stack, effect, None, user);
             }

@@ -79,6 +79,7 @@ fn load_hooks_are_noops_before_install_and_use_first_callbacks_after() {
             assert_eq!(context.origin(), DataLoadOrigin::ClientPreload);
             components.insert("item".into(), Value::String(item.into()));
         },
+        loot_registry: || None,
     };
     assert!(native_load_hooks::install(hooks()).is_ok());
     assert!(
@@ -87,6 +88,7 @@ fn load_hooks_are_noops_before_install_and_use_first_callbacks_after() {
             loot_ability: |_, _, _, _| {},
             loot_table_load: |_, _, table| *table = json!("second"),
             modify_default_components: |_, _, components| components.clear(),
+            loot_registry: || None,
         })
         .is_err()
     );

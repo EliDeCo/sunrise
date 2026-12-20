@@ -21,6 +21,51 @@ use sunrise_gameplay_common::game::{
 };
 use sunrise_level::datapack::DataPack;
 
+/// A resource root whose `ruby` mod declares the item `ruby:gem` and one entity type `ruby:<name>` per `(name, json)`, their templates and thrown types registered for the process (bind the thrown keys once the game has resolved its registries).
+pub fn ruby_types_root(dir: &Path, types: &[(&str, &str)]) -> std::path::PathBuf {
+    use sunrise_mod_package::{Package, content::Content};
+    let path = dir.join("ruby.smod");
+    let manifest = "id = \"ruby\"\nname = \"Ruby\"\nversion = \"1.0\"\napi = \"0.2\"\nside = \"both\"\ncapabilities = [\"registries\"]\n";
+    let names: Vec<String> = types
+        .iter()
+        .map(|(name, _)| format!("data/ruby/sunrise/entity_type/{name}.json"))
+        .collect();
+    let mut files: Vec<(&str, &[u8])> = names
+        .iter()
+        .zip(types)
+        .map(|(file, (_, json))| (file.as_str(), json.as_bytes()))
+        .collect();
+    files.push((
+        "data/ruby/sunrise/item/gem.json",
+        br#"{"template":"minecraft:snowball"}"#,
+    ));
+    std::fs::write(&path, Package::write_files(manifest, &files).unwrap()).unwrap();
+    let package = Package::read(&path).unwrap();
+    let mods = [sunrise_sim::mod_content::ContentMod {
+        id: "ruby".into(),
+        content: Content::read(&path, &package.manifest).unwrap(),
+        jars: Vec::new(),
+    }];
+    let base = crate::prepared_test_root::prepared_root(&[
+        sunrise_core::prepared_test_support::SERVER_INPUTS,
+        sunrise_core::prepared_test_support::WORLDGEN_INPUTS,
+        &["gameplay-facts.json"],
+    ]);
+    let root =
+        sunrise_sim::mod_content::test_fixtures::resource_root_fixture(&base, dir, &mods, dir)
+            .unwrap();
+    let declared = sunrise_sim::mod_content::entity_types(&mods);
+    assert!(sunrise_sim::lan::track::register_templates(
+        declared.iter().map(|t| (t.id.clone(), t.template.clone()))
+    ));
+    assert!(sunrise_sim::projectiles::register_thrown_types(
+        declared
+            .iter()
+            .filter_map(|t| Some((t.id.clone(), t.item.clone()?, t.damage)))
+    ));
+    root
+}
+
 pub fn collect_all_entities(
     host: &dyn mod_api::Host,
     level: LevelRef,

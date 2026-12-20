@@ -123,6 +123,18 @@ impl crate::game::ServerGame<'_> {
         Some((id, guard_incarnation(guard)?))
     }
 
+    /// Live handle of the acting player's current body under `wire`, read from the turn's guard without a lease.
+    pub(in crate::game) fn server_acting_body_entity(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        wire: u32,
+    ) -> Option<EntityRef> {
+        let epoch = self.common.native_lifecycle.epoch()?;
+        let id = EntityId::new(wire)?;
+        let inc = guard_incarnation(self.server_acting_body(lp)?.guard)?;
+        Some(entity_ref(epoch, id, inc))
+    }
+
     /// The exact handle of whatever holds wire id `wire` now; minting only, never a resolve.
     pub(in crate::game) fn server_mint_entity(
         &self,

@@ -191,6 +191,7 @@ fn queried_ability_parts_grant_and_deny_isolated() {
                 loot_ability: dispatch_loot_ability,
                 loot_table_load: |_, _, _| {},
                 modify_default_components: |_, _, _| {},
+                loot_registry: || None,
             }
         )
         .is_ok()

@@ -115,6 +115,9 @@ mod clone_block_ticks_tests;
 #[path = "game/modding/consume_effect_dispatch_tests.rs"]
 mod consume_effect_dispatch_tests;
 #[cfg(test)]
+#[path = "game/modding/consume_effect_incarnation_tests.rs"]
+mod consume_effect_incarnation_tests;
+#[cfg(test)]
 #[path = "game/interface/contained_fluid_tests.rs"]
 mod contained_fluid_tests;
 #[cfg(test)]

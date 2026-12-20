@@ -112,7 +112,11 @@ pub struct ThrownType {
 }
 type ThrownDeclaration = (&'static str, &'static str, f32);
 /// the thrown types content mods declare, `(id, item, damage)`, in registry order.
-static THROWN_DECLARED: std::sync::OnceLock<Vec<ThrownDeclaration>> = std::sync::OnceLock::new();
+static THROWN_DECLARED: std::sync::OnceLock<DeclaredThrown> = std::sync::OnceLock::new();
+struct DeclaredThrown {
+    ordered: Vec<ThrownDeclaration>,
+    ids: crate::fast_hash::FxHashSet<&'static str>, // LOOKUP
+}
 /// the declared thrown types once their entity registry keys are bound.
 static THROWN_TYPES: std::sync::OnceLock<Vec<ThrownType>> = std::sync::OnceLock::new();
 /// Declares the content mods' thrown types `(id, item, damage)`, once per process (false when already declared).
@@ -121,20 +125,31 @@ pub fn register_thrown_types(types: impl IntoIterator<Item = (String, String, f3
         return false;
     }
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
-    let types = types
+    let ordered: Vec<ThrownDeclaration> = types
         .into_iter()
-        .map(|(id, item, damage)| (leak(id), leak(item), damage));
-    THROWN_DECLARED.set(types.collect()).is_ok()
+        .map(|(id, item, damage)| (leak(id), leak(item), damage))
+        .collect();
+    let ids = ordered.iter().map(|d| d.0).collect(); // LOOKUP
+    THROWN_DECLARED.set(DeclaredThrown { ordered, ids }).is_ok()
 }
 /// The declared thrown type ids in registry order, bound or not (the reload warning compares them).
 pub fn declared_thrown_ids() -> impl Iterator<Item = &'static str> {
-    THROWN_DECLARED.get().into_iter().flatten().map(|d| d.0)
+    THROWN_DECLARED
+        .get()
+        .into_iter()
+        .flat_map(|d| &d.ordered)
+        .map(|d| d.0)
+}
+pub fn is_declared_thrown_id(id: &str) -> bool {
+    THROWN_DECLARED.get().is_some_and(|d| d.ids.contains(id))
 }
 /// Binds every declared thrown type to its entity registry key; a missing slot is a load error naming the type.
 pub fn bind_thrown_type_keys(
     key: impl Fn(&str) -> Option<mod_api::EntityTypeKey>,
 ) -> Result<(), Vec<String>> {
-    let declared = THROWN_DECLARED.get().map_or(&[][..], Vec::as_slice);
+    let declared = THROWN_DECLARED
+        .get()
+        .map_or(&[][..], |d| d.ordered.as_slice());
     if declared.is_empty() || THROWN_TYPES.get().is_some() {
         return Ok(());
     }

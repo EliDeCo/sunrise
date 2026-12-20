@@ -117,6 +117,7 @@ fn default_components_reader_baseline() -> client::Result<()> {
                     CALLS.fetch_add(1, Ordering::Relaxed);
                 }
             },
+            loot_registry: || None,
         })
         .is_ok()
     );
