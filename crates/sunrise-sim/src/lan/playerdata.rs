@@ -183,9 +183,13 @@ pub fn keeps_backup(file: &Path) -> bool {
     dat_name(file).ends_with(".dat")
 }
 
-/// Forces a file (through a writable handle, which Windows `FlushFileBuffers` needs) and its folder, so a backup found in place is on the disk before its input goes.
+/// Forces a file and its folder through fresh handles, so a backup found in place is on the disk before its input goes.
+/// Windows `FlushFileBuffers` requires write access on the handle; other platforms keep a read-only handle so a read-only backup still syncs.
 pub fn force_file(file: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
     sunrise_world::region::sync_file(file)?;
+    #[cfg(not(windows))]
+    std::fs::File::open(file)?.sync_all()?;
     sunrise_world::region::sync_parent(file)
 }
 
@@ -1775,6 +1779,19 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::NotFound
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_file_syncs_a_read_only_file_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("world_clocks.dat_old");
+        std::fs::write(&file, b"backup").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        force_file(&file).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 
     mod departure_order_tests {
