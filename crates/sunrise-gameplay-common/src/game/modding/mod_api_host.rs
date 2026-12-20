@@ -1672,6 +1672,14 @@ impl<'a: 'b, 'b, T: std::ops::DerefMut<Target = Ticks>> mod_api::LevelWriteHost
     fn level_event(&mut self, id: i32, pos: [i32; 3], data: i32) -> bool {
         self.level.native_level_event(id, pos, data)
     }
+
+    fn is_valid_bonemeal_target(&mut self, pos: [i32; 3]) -> bool {
+        self.level.native_bonemeal_valid(pos)
+    }
+
+    fn perform_bonemeal(&mut self, pos: [i32; 3]) -> bool {
+        self.level.native_bonemeal_perform(&mut self.ticks, pos)
+    }
 }
 
 super::native_tags::impl_tags!(

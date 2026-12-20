@@ -2403,6 +2403,14 @@ pub trait LevelWriteHost: LevelTicksHost + LevelRandomHost {
     fn level_event(&mut self, _id: i32, _pos: [i32; 3], _data: i32) -> bool {
         unimplemented!("LevelWriteHost::level_event")
     }
+    /// `BonemealableBlock.isValidBonemealTarget` at `pos`, a mod's `is_valid_bonemeal_target` answer first; false for an unloaded position or a block that takes no bone meal. Changes nothing.
+    fn is_valid_bonemeal_target(&mut self, _pos: [i32; 3]) -> bool {
+        unimplemented!("LevelWriteHost::is_valid_bonemeal_target")
+    }
+    /// `performBonemeal` at `pos` with no validity check, `isBonemealSuccess` roll or level event 1505 (ask `is_valid_bonemeal_target` first). A block subscribing both bonemeal Parts grows through `perform_bonemeal`, any other through its template. True when a grower ran; false with none or only disabled/panicked ones, off an authoritative server, for an unloaded position, when re-entering a position already growing or nesting too deep, and inside a transaction.
+    fn perform_bonemeal(&mut self, _pos: [i32; 3]) -> bool {
+        unimplemented!("LevelWriteHost::perform_bonemeal")
+    }
 }
 
 /// Search parameters for `LevelRef::find_nearest_structure`.

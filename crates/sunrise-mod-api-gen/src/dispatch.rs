@@ -882,6 +882,7 @@ pub(super) fn emit<'a>(
             dispatch_params.push("panicked: &mut bool".into());
         }
         let returns_slot = name == "is_shearable";
+        let reports_run = name == "perform_bonemeal";
         let sets_registrar_owner = matches!(name, "register_goals" | "register_behaviors");
         if single_part_slot {
             dispatch_params.push("__part_slot: (usize, usize)".into());
@@ -2008,6 +2009,8 @@ pub(super) fn emit<'a>(
             "return None;"
         } else if single_part_slot {
             "return Ok(());"
+        } else if reports_run {
+            "return false;"
         } else {
             "return;"
         };
@@ -2262,6 +2265,10 @@ pub(super) fn emit<'a>(
                         format!(
                             "let mut {refused} = false; for ({listener_id}, {part_item}) in super::entered_parts(HookId::{hook_id}, {part_list}, \"{name}\") {{ {part_call} {refused} |= !{event}.allowed; }} {event}.allowed &= !{refused};"
                         )
+                    } else if reports_run {
+                        format!(
+                            "let mut __ran = false; for ({listener_id}, {part_item}) in super::entered_parts(HookId::{hook_id}, {part_list}, \"{name}\") {{ {part_call} __ran = true; }}",
+                        )
                     } else {
                         format!(
                             "for ({listener_id}, {part_item}) in super::entered_parts(HookId::{hook_id}, {part_list}, \"{name}\") {{ {part_call} }}",
@@ -2290,6 +2297,8 @@ pub(super) fn emit<'a>(
             " -> Option<(usize, usize)>"
         } else if single_part_slot {
             " -> Result<(), ()>"
+        } else if reports_run {
+            " -> bool"
         } else {
             ""
         };
@@ -2368,8 +2377,9 @@ pub(super) fn emit<'a>(
             } else {
                 ""
             };
+            let tail = if reports_run { " __ran" } else { "" };
             dispatch.push_str(&format!(
-                "{lints}#[doc(hidden)] pub fn dispatch_{name}({dispatch_signature}){dispatch_return} {{ {unpack}{early_return}\n{body} }}\n"
+                "{lints}#[doc(hidden)] pub fn dispatch_{name}({dispatch_signature}){dispatch_return} {{ {unpack}{early_return}\n{body}{tail} }}\n"
             ));
             if let Some(part_kind) = hook.part {
                 if is_render {
