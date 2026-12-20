@@ -474,6 +474,34 @@ class LoopbackApiTests(unittest.TestCase):
                 gate.github_api_get(f"repos/{REPO}/pulls/{PR}/reviews", token="tok",
                                     api_url="http://127.0.0.1:9", timeout=2)
 
+    def test_schedule_event_enforces_gate_on_protected_branches(self):
+        srv_empty = self.start_server(lambda _p, _u: (200, [("Content-Type", "application/json")], b"[]"))
+        srv_ok = self.start_server(lambda _p, _u: (
+            200, [("Content-Type", "application/json")], json.dumps([review(OWNER_1, "owner1", "APPROVED")]).encode()))
+        diff = self._write_diff(DIFF_BREAKING)
+        for branch in ("dev/26.3", "nightly/26.3", "release/26.3"):
+            with self.subTest(branch=branch):
+                code, text = gate.enforce_branch_mod_api_gate(
+                    event="schedule", base_ref=branch, pr_number="77", pr_head_sha=HEAD_SHA,
+                    merge_head_sha=HEAD_SHA, base_sha=BASE_SHA, repository=REPO, token="tok",
+                    diff_path=diff, git_text=self._council_git, api_url=srv_empty.url,
+                )
+                self.assertEqual(code, 1, text)
+                self.assertIn("no org-owner approval", text)
+                code, text = gate.enforce_branch_mod_api_gate(
+                    event="schedule", base_ref=branch, pr_number="77", pr_head_sha=HEAD_SHA,
+                    merge_head_sha=HEAD_SHA, base_sha=BASE_SHA, repository=REPO, token="tok",
+                    diff_path=diff, git_text=self._council_git, api_url=srv_ok.url,
+                )
+                self.assertEqual(code, 0, text)
+                self.assertIn("allowed", text)
+        code, text = gate.enforce_branch_mod_api_gate(
+            event="schedule", base_ref="main", pr_number="77", pr_head_sha=HEAD_SHA,
+            merge_head_sha=HEAD_SHA, base_sha=BASE_SHA, repository=REPO, token="tok",
+            diff_path=diff, git_text=self._council_git, api_url=srv_empty.url,
+        )
+        self.assertEqual(code, 0, text)
+
 
 class SurfaceReportIntegrationTests(unittest.TestCase):
     def start_api(self, reviews, calls_out=None, status=200):

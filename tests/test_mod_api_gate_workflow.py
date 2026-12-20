@@ -251,6 +251,12 @@ class ModApiGateCliTests(unittest.TestCase):
                 "head": {"sha": head_sha, "repo": {"full_name": "fork/sunrise"}}}
 
     @staticmethod
+    def pr_listing(num: int, *, base_ref="dev/26.3", head_sha="2" * 40, state="open"):
+        return {"number": num, "state": state,
+                "base": {"ref": base_ref, "repo": {"full_name": REPO, "id": REPO_ID}},
+                "head": {"sha": head_sha}}
+
+    @staticmethod
     def json_resp(obj, status=200, headers=()):
         return status, [("Content-Type", "application/json"), *headers], json.dumps(obj).encode("utf-8")
 
@@ -259,10 +265,13 @@ class ModApiGateCliTests(unittest.TestCase):
         self.assertIsNone(cli.discover_prs(event="workflow_dispatch", repository=REPO, token="t", pr="0")[0])
 
         seen_dl_auth = []
-        valid_zip = _zip_bytes({"pr-number.json": b'{"pr": 42}\n'})
+        valid_zip = _zip_bytes({"trigger.json": b'{"pr": 42}\n'})
+        push_zip = _zip_bytes({"trigger.json": b'{"push_ref": "refs/heads/dev/26.3"}\n'})
 
-        def artifact_server(artifacts, zip_bytes=valid_zip):
+        def artifact_server(artifacts, zip_bytes=valid_zip, pulls_by_branch=()):
             def handler(_m, path, headers, _b, base_url):
+                if path == f"/repos/{REPO}":
+                    return self.json_resp({"id": REPO_ID, "full_name": REPO})
                 if path.startswith(f"/repos/{REPO}/actions/runs/555/artifacts"):
                     return self.json_resp({"artifacts": artifacts})
                 if path.endswith("/zip"):
@@ -270,6 +279,8 @@ class ModApiGateCliTests(unittest.TestCase):
                 if path == "/blob/art.zip":
                     seen_dl_auth.append(headers.get("Authorization"))
                     return 200, [("Content-Type", "application/zip")], zip_bytes
+                if path.startswith(f"/repos/{REPO}/pulls?"):
+                    return self.json_resp(list(pulls_by_branch))
                 return 404, [], b"{}"
             return self.start_http(handler)
 
@@ -282,13 +293,20 @@ class ModApiGateCliTests(unittest.TestCase):
         srv_empty = artifact_server([])
         self.assertEqual(cli.discover_prs(event="workflow_run", repository=REPO, token="secret",
                                           api_url=srv_empty.url, run_id="555", event_prs_json="[]"), ([], ""))
+        push_art = {**art, "size_in_bytes": len(push_zip)}
+        branch_prs = [self.pr_listing(10), self.pr_listing(42)]
+        srv_art_push = artifact_server([push_art], push_zip, branch_prs)
+        self.assertEqual(cli.discover_prs(event="workflow_run", repository=REPO, token="secret",
+                                          api_url=srv_art_push.url, run_id="555", event_prs_json="[]"),
+                         (["10", "42"], ""))
         bad_cases = (
             ("wrong run id", [{**art, "workflow_run": {"id": 999}}], valid_zip),
             ("expired", [{**art, "expired": True}], valid_zip),
             ("oversized metadata", [{**art, "size_in_bytes": cli.MAX_TRIGGER_ARCHIVE_BYTES + 1}], valid_zip),
-            ("oversized archive", [art], _zip_bytes({"pr-number.json": b" " * (cli.MAX_TRIGGER_ARCHIVE_BYTES + 5)})),
-            ("path traversal", [art], _zip_bytes({"../pr-number.json": b'{"pr": 42}'})),
-            ("duplicate key", [art], _zip_bytes({"pr-number.json": b'{"pr": 42, "pr": 43}'})),
+            ("oversized archive", [art], _zip_bytes({"trigger.json": b" " * (cli.MAX_TRIGGER_ARCHIVE_BYTES + 5)})),
+            ("path traversal", [art], _zip_bytes({"../trigger.json": b'{"pr": 42}'})),
+            ("duplicate key", [art], _zip_bytes({"trigger.json": b'{"pr": 42, "pr": 43}'})),
+            ("invalid push_ref", [{**art, "size_in_bytes": 40}], _zip_bytes({"trigger.json": b'{"push_ref": "refs/heads/main"}'})),
         )
         for label, artifacts, payload in bad_cases:
             with self.subTest(label=label):
@@ -301,21 +319,74 @@ class ModApiGateCliTests(unittest.TestCase):
             if path == f"/repos/{REPO}":
                 return self.json_resp({"id": REPO_ID, "full_name": REPO})
             if "page=2" in path:
-                return self.json_resp([{"number": 10, "state": "open"}])
+                return self.json_resp([self.pr_listing(10)])
             if f"/repos/{REPO}/pulls?" in path:
                 link = f'<{base_url}/repos/{REPO}/pulls?state=open&base=dev%2F26.3&per_page=100&page=2>; rel="next"'
-                return self.json_resp([{"number": 42, "state": "open"}], headers=[("Link", link)])
+                return self.json_resp([self.pr_listing(42)], headers=[("Link", link)])
             return 404, [], b"{}"
 
         srv_push = self.start_http(push_handler)
         self.assertEqual(cli.discover_prs(event="push", repository=REPO, token="tok",
                                           api_url=srv_push.url, push_ref="refs/heads/dev/26.3"), (["10", "42"], ""))
 
+    def test_discover_schedule_failed_trigger_and_fail_closed_cap(self):
+        sha_hit, sha_other, sha_miss = "a" * 40, "b" * 40, "c" * 40
+        open_prs = [
+            self.pr_listing(11, base_ref="dev/26.3", head_sha=sha_hit),
+            self.pr_listing(12, base_ref="nightly/26.3", head_sha=sha_other),
+            self.pr_listing(13, base_ref="release/26.3", head_sha=sha_other),
+            self.pr_listing(14, base_ref="main", head_sha=sha_hit),
+        ]
+        push_zip = _zip_bytes({"trigger.json": b'{"push_ref": "refs/heads/dev/26.3"}\n'})
+        art = {"id": 99, "name": "mod-api-gate-pr", "expired": False,
+               "size_in_bytes": len(push_zip), "workflow_run": {"id": 555}}
+
+        def handler(_m, path, _h, _b, base_url):
+            if path == f"/repos/{REPO}":
+                return self.json_resp({"id": REPO_ID, "full_name": REPO})
+            if path.startswith(f"/repos/{REPO}/actions/runs/555/artifacts"):
+                return self.json_resp({"artifacts": [art]})
+            if path.endswith("/zip"):
+                return 302, [("Location", f"{base_url}/blob/art.zip")], b""
+            if path == "/blob/art.zip":
+                return 200, [("Content-Type", "application/zip")], push_zip
+            if f"base=dev%2F26.3" in path:
+                return self.json_resp([self.pr_listing(1), self.pr_listing(2), self.pr_listing(3)])
+            if path.startswith(f"/repos/{REPO}/pulls?"):
+                return self.json_resp(open_prs)
+            return 404, [], b"{}"
+
+        srv = self.start_http(handler)
+        self.assertEqual(cli.discover_prs(event="schedule", repository=REPO, token="tok", api_url=srv.url),
+                         (["11", "12", "13"], ""))
+        self.assertEqual(cli.discover_prs(event="workflow_run", repository=REPO, token="tok", api_url=srv.url,
+                                          run_id="555", event_prs_json="[]", run_conclusion="failure",
+                                          run_head_sha=sha_hit), (["11"], ""))
+        self.assertEqual(cli.discover_prs(event="workflow_run", repository=REPO, token="tok", api_url=srv.url,
+                                          run_id="555", event_prs_json="[]", run_conclusion="failure",
+                                          run_head_sha=sha_miss), (["11", "12", "13"], ""))
+        cap_cases = (
+            ("schedule", dict(event="schedule")),
+            ("push", dict(event="push", push_ref="refs/heads/dev/26.3")),
+            ("workflow_run event_prs", dict(event="workflow_run", run_id="555",
+                                            event_prs_json='[{"number":1},{"number":2},{"number":3}]')),
+            ("workflow_run trigger push_ref", dict(event="workflow_run", run_id="555", event_prs_json="[]")),
+            ("workflow_run failure fallback", dict(event="workflow_run", run_id="555", event_prs_json="[]",
+                                                   run_conclusion="failure", run_head_sha=sha_miss)),
+        )
+        for label, kwargs in cap_cases:
+            with self.subTest(label=label):
+                prs, err = cli.discover_prs(repository=REPO, token="tok", api_url=srv.url, max_prs=2, **kwargs)
+                self.assertIsNone(prs)
+                self.assertIn("exceeding cap 2", err)
+
     def test_resolve_pr_invalidate_pending_main_and_conflict(self):
         base_sha, head_sha, merge_sha = "1" * 40, "2" * 40, "3" * 40
         posted = []
 
-        def make_srv(pr_data, live_base=base_sha):
+        def make_srv(pr_data, live_base=base_sha, branch="dev/26.3"):
+            enc_branch = branch.replace("/", "%2F")
+
             def handler(method, path, _h, body, _u):
                 if method == "POST" and path == f"/repos/{REPO}/statuses/{head_sha}":
                     posted.append(json.loads(body))
@@ -324,8 +395,8 @@ class ModApiGateCliTests(unittest.TestCase):
                     return self.json_resp(pr_data)
                 if path == f"/repos/{REPO}/git/commits/{merge_sha}":
                     return self.json_resp({"sha": merge_sha, "parents": [{"sha": base_sha}, {"sha": head_sha}]})
-                if path == f"/repos/{REPO}/git/ref/heads/dev%2F26.3":
-                    return self.json_resp({"ref": "refs/heads/dev/26.3", "object": {"type": "commit", "sha": live_base}})
+                if path == f"/repos/{REPO}/git/ref/heads/{enc_branch}":
+                    return self.json_resp({"ref": f"refs/heads/{branch}", "object": {"type": "commit", "sha": live_base}})
                 return 404, [], b"{}"
             return self.start_http(handler)
 
@@ -336,7 +407,15 @@ class ModApiGateCliTests(unittest.TestCase):
                              "--invalidate-pending", "--target-url", "https://github.com/run/1"])
         self.assertEqual(code, 0, out.getvalue())
         self.assertIn("active=true", out.getvalue())
-        self.assertEqual([(p["context"], p["state"]) for p in posted], [("mod-api-gate", "pending")])
+        self.assertEqual([(p["context"], p["state"]) for p in posted], [("mod-api-gate/dev/26.3", "pending")])
+
+        for branch in ("release/26.3", "nightly/26.3"):
+            posted.clear()
+            srv_br = make_srv(self.pr_obj(base_ref=branch), branch=branch)
+            outputs, err = cli.resolve_pr_live(repository=REPO, pr_number=PR, token="tok",
+                                               api_url=srv_br.url, invalidate_pending=True)
+            self.assertEqual((err, outputs["active"]), ("", "true"))
+            self.assertEqual([(p["context"], p["state"]) for p in posted], [(f"mod-api-gate/{branch}", "pending")])
 
         posted.clear()
         srv_main = make_srv(self.pr_obj(base_ref="main"))
@@ -350,7 +429,8 @@ class ModApiGateCliTests(unittest.TestCase):
                              "--invalidate-pending"])
         self.assertEqual(code, 1)
         self.assertIn("conflicts with live base", err_out.getvalue())
-        self.assertEqual([p["state"] for p in posted], ["pending", "failure"])
+        self.assertEqual([(p["context"], p["state"]) for p in posted],
+                         [("mod-api-gate/dev/26.3", "pending"), ("mod-api-gate/dev/26.3", "failure")])
 
     def test_publish_status_revocation_retargeting_and_base_move(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -367,6 +447,8 @@ class ModApiGateCliTests(unittest.TestCase):
                 if path == f"/repos/{REPO}/pulls/{PR}":
                     return self.json_resp(self.pr_obj(base_ref=state["base_ref"], base_sha=base_sha,
                                                       head_sha=head_sha, merge_sha=merge_sha))
+                if path.startswith(f"/repos/{REPO}/pulls?"):
+                    return self.json_resp([self.pr_listing(int(PR), base_ref=state["base_ref"], head_sha=head_sha)])
                 if path == f"/repos/{REPO}/git/commits/{merge_sha}":
                     return self.json_resp({"sha": merge_sha, "parents": [{"sha": base_sha}, {"sha": head_sha}]})
                 if path == f"/repos/{REPO}/git/ref/heads/dev%2F26.3":
@@ -383,11 +465,13 @@ class ModApiGateCliTests(unittest.TestCase):
                 target_url="https://github.com/run/2", token="tok", git_text=git, api_url=srv.url)
 
             self.assertEqual(pub()[0], 0)
-            self.assertEqual(state["posted"][-1]["state"], "success")
+            self.assertEqual((state["posted"][-1]["context"], state["posted"][-1]["state"]),
+                             ("mod-api-gate/dev/26.3", "success"))
             # Fork review dismissed -> invalidate-pending -> publish-status refuses success.
             state["reviews"] = [review(OWNER_1, "owner1", "DISMISSED", head_sha)]
             cli.resolve_pr_live(repository=REPO, pr_number=PR, token="tok", api_url=srv.url, invalidate_pending=True)
-            self.assertEqual(state["posted"][-1]["state"], "pending")
+            self.assertEqual((state["posted"][-1]["context"], state["posted"][-1]["state"]),
+                             ("mod-api-gate/dev/26.3", "pending"))
             self.assertEqual(pub()[0], 1)
             self.assertEqual(state["posted"][-1]["state"], "failure")
             # Retargeting mid-run -> failure.
@@ -404,6 +488,77 @@ class ModApiGateCliTests(unittest.TestCase):
             state["reviews"].append(review(OWNER_2, "owner2", "CHANGES_REQUESTED", head_sha))
             self.assertEqual(pub()[0], 1)
             self.assertEqual(state["posted"][-1]["state"], "failure")
+
+    def test_publish_status_target_bound_contexts_and_sibling_prs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base_sha, head_sha, git = init_council_repo(root)
+            merge_sha = "3" * 40
+            posted, review_calls = [], []
+            reviews_by_pr = {"77": [review(OWNER_1, "owner1", "APPROVED", head_sha)], "78": []}
+            prs_by_num = {
+                "77": self.pr_obj(base_ref="dev/26.3", base_sha=base_sha, head_sha=head_sha, merge_sha=merge_sha),
+                "78": self.pr_obj(base_ref="dev/26.3", base_sha=base_sha, head_sha=head_sha, merge_sha=merge_sha),
+            }
+            listings = [self.pr_listing(77, base_ref="dev/26.3", head_sha=head_sha),
+                        self.pr_listing(78, base_ref="dev/26.3", head_sha=head_sha)]
+
+            def handler(method, path, _h, body, _u):
+                if method == "POST" and path == f"/repos/{REPO}/statuses/{head_sha}":
+                    posted.append(json.loads(body))
+                    return self.json_resp({}, status=201)
+                for num, obj in prs_by_num.items():
+                    if path == f"/repos/{REPO}/pulls/{num}":
+                        return self.json_resp(obj)
+                    if path.startswith(f"/repos/{REPO}/pulls/{num}/reviews"):
+                        review_calls.append(num)
+                        return self.json_resp(reviews_by_pr[num])
+                if path.startswith(f"/repos/{REPO}/pulls?"):
+                    return self.json_resp(listings)
+                if path == f"/repos/{REPO}/git/commits/{merge_sha}":
+                    return self.json_resp({"sha": merge_sha, "parents": [{"sha": base_sha}, {"sha": head_sha}]})
+                if path.startswith(f"/repos/{REPO}/git/ref/heads/"):
+                    ref_name = path.removeprefix(f"/repos/{REPO}/git/ref/heads/").replace("%2F", "/")
+                    return self.json_resp({"ref": f"refs/heads/{ref_name}", "object": {"type": "commit", "sha": base_sha}})
+                return 404, [], b"{}"
+
+            srv = self.start_http(handler)
+            pub = lambda pr_num, branch, verdict="breaking": cli.publish_status(
+                repository=REPO, pr_number=pr_num, repo_id=REPO_ID, base_ref=branch, base_sha=base_sha,
+                head_sha=head_sha, surface_result="success", gate_result="success", verdict=verdict,
+                target_url="https://github.com/run/3", token="tok", git_text=git, api_url=srv.url)
+
+            # Shared (head_sha, dev/26.3) breaking: sibling #78 unapproved downgrades #77.
+            code, out = pub("77", "dev/26.3", "breaking")
+            self.assertEqual(code, 1, out)
+            self.assertEqual((posted[-1]["context"], posted[-1]["state"]), ("mod-api-gate/dev/26.3", "failure"))
+            self.assertIn("sibling PR #78", posted[-1]["description"])
+
+            # Both #77 and #78 approved -> success on mod-api-gate/dev/26.3.
+            reviews_by_pr["78"] = [review(OWNER_2, "owner2", "APPROVED", head_sha)]
+            code, out = pub("77", "dev/26.3", "breaking")
+            self.assertEqual(code, 0, out)
+            self.assertEqual((posted[-1]["context"], posted[-1]["state"]), ("mod-api-gate/dev/26.3", "success"))
+
+            # Additive with sibling #78 open -> verifies metadata with zero review API calls.
+            review_calls.clear()
+            code, out = pub("77", "dev/26.3", "additive")
+            self.assertEqual((code, review_calls), (0, []))
+            self.assertEqual((posted[-1]["context"], posted[-1]["state"]), ("mod-api-gate/dev/26.3", "success"))
+
+            # Same head_sha targeting different branches gets independent contexts.
+            prs_by_num["78"] = self.pr_obj(base_ref="release/26.3", base_sha=base_sha, head_sha=head_sha, merge_sha=merge_sha)
+            for pr_num, branch in (("77", "dev/26.3"), ("78", "release/26.3")):
+                listings[:] = [self.pr_listing(int(pr_num), base_ref=branch, head_sha=head_sha)]
+                self.assertEqual(pub(pr_num, branch, "breaking")[0], 0)
+            prs_by_num["78"] = self.pr_obj(base_ref="nightly/26.3", base_sha=base_sha, head_sha=head_sha, merge_sha=merge_sha)
+            listings[:] = [self.pr_listing(78, base_ref="nightly/26.3", head_sha=head_sha)]
+            self.assertEqual(pub("78", "nightly/26.3", "additive")[0], 0)
+            self.assertEqual([(p["context"], p["state"]) for p in posted[-3:]], [
+                ("mod-api-gate/dev/26.3", "success"),
+                ("mod-api-gate/release/26.3", "success"),
+                ("mod-api-gate/nightly/26.3", "success"),
+            ])
 
     def test_check_cli_enforces_digest_and_approval(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -442,6 +597,7 @@ class ModApiGateWorkflowContractTests(unittest.TestCase):
 
     def test_trigger_workflow_is_minimal_and_has_no_concurrency_or_checkout(self):
         doc = self._load("mod-api-gate-trigger.yml")
+        self.assertEqual(doc["on"]["push"]["branches"], ["dev/*", "nightly/*", "release/*"])
         self.assertIn("edited", doc["on"]["pull_request"]["types"])
         self.assertEqual(doc["on"]["pull_request_review"]["types"], ["submitted", "dismissed"])
         self.assertNotIn("concurrency", doc)
@@ -451,15 +607,35 @@ class ModApiGateWorkflowContractTests(unittest.TestCase):
         self.assertIn("github.event.changes.base != null", signal["if"])
         self.assertEqual(signal["runs-on"], "ubuntu-latest")
         self.assertFalse(any(s.get("uses", "").startswith("actions/checkout") for s in signal["steps"]))
+        upload = next(s for s in signal["steps"] if s.get("uses", "").startswith("actions/upload-artifact"))
+        self.assertEqual(upload["with"]["name"], "mod-api-gate-pr")
+        self.assertEqual(upload["with"]["path"], "trigger.json")
 
     def test_orchestrator_workflow_only_uses_trusted_default_branch_events(self):
         doc = self._load("mod-api-gate.yml")
-        self.assertEqual(set(doc["on"]), {"workflow_run", "push", "workflow_dispatch"})
+        self.assertEqual(set(doc["on"]), {"workflow_run", "schedule", "workflow_dispatch"})
+        self.assertNotIn("push", doc["on"])
         self.assertEqual(doc["on"]["workflow_run"]["workflows"], ["mod-api-gate-trigger"])
-        self.assertEqual(doc["on"]["push"]["branches"], ["dev/*", "nightly/*", "release/*"])
-        evaluate = doc["jobs"]["evaluate"]
+        self.assertTrue(doc["on"]["schedule"])
+        default_guard = "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+        discover, evaluate = doc["jobs"]["discover"], doc["jobs"]["evaluate"]
+        self.assertIn(default_guard, discover["if"])
+        self.assertNotIn("conclusion == 'success'", discover["if"])
+        run_cmd = next(s["run"] for s in discover["steps"] if "mod_api_gate_cli.py" in s.get("run", ""))
+        self.assertIn("--run-conclusion", run_cmd)
+        self.assertIn("--run-head-sha", run_cmd)
+        self.assertIn(default_guard, evaluate["if"])
         self.assertEqual(evaluate["uses"], "./.github/workflows/mod-api-gate-pr.yml")
         self.assertEqual(evaluate["strategy"]["matrix"]["pr"], "${{ fromJson(needs.discover.outputs.prs) }}")
+
+    def test_no_release_env_or_sunny_app_across_mod_api_gate_workflows(self):
+        for name in ("mod-api-gate-trigger.yml", "mod-api-gate.yml", "mod-api-gate-pr.yml"):
+            with self.subTest(workflow=name):
+                raw = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+                self.assertNotIn("SUNNY_APP", raw)
+                doc = self._load(name)
+                for job in doc["jobs"].values():
+                    self.assertNotEqual(job.get("environment"), "release")
 
     def test_reusable_pr_workflow_enforces_privilege_and_checkout_boundaries(self):
         doc = self._load("mod-api-gate-pr.yml")
