@@ -14,7 +14,7 @@ from unittest import mock
 from tests.git_fixture import git_in
 from tests.os_support import BASH, needs_runner_shell
 from tests.test_ci_concurrency import ROOT
-from tests.test_release_branches import MAIN, NIGHTLY, RELEASE, repository, run_gate
+from tests.test_release_branches import MAIN, NIGHTLY, RELEASE, repository
 from tools import sunrise_mod_binstall
 from tools.ci import daily_summary as summary, parity_verdict
 from tools.ci import vendored_yaml
@@ -967,13 +967,26 @@ class DailyWorkflowTests(unittest.TestCase):
 
     def test_only_main_without_dry_run_writes(self):
         jobs = self.workflow["jobs"]
-        step = jobs["resolve"]["steps"][-1]
-        # Exactly main or release/26.3, dispatched in this repository, decide it (release_train.py authorize).
+        resolve_steps = jobs["resolve"]["steps"]
+        step = resolve_steps[-1]
+        auth_step = resolve_steps[-2]
+        # Exactly main, release/<mc>, or nightly/<mc> with its cutover branch decide it (release_train.py authorize).
+        self.assertEqual(auth_step["id"], "auth")
+        self.assertIn("authorize --publish-kind daily", auth_step["run"])
         self.assertEqual(step["env"]["DRY_RUN"], "${{ steps.auth.outputs.dry_run }}")
-        self.assertIn("authorize --publish-kind daily", jobs["resolve"]["steps"][-2]["run"])
+        self.assertEqual(step["env"]["TARGET"], "${{ steps.auth.outputs.target }}")
+        self.assertEqual(step["env"]["AUTH_BRANCH"], "${{ steps.auth.outputs.branch }}")
+        self.assertEqual(jobs["resolve"]["outputs"]["target"], "${{ steps.auth.outputs.target }}")
+        self.assertEqual(jobs["resolve"]["outputs"]["nightly_branch"], "${{ steps.auth.outputs.nightly_branch }}")
         # A writing run takes only a commit of its branch: an unmerged commit is never tagged, signed or published.
         self.assertIn('git merge-base --is-ancestor "$sha" "refs/remotes/origin/$branch"', step["run"])
+        self.assertIn('git show "$sha:crates/sunrise-core/src/version.rs"', step["run"])
         self.assertEqual(jobs["summary"]["steps"][-1]["env"]["DRY_RUN"], "${{ needs.resolve.outputs.dry_run }}")
+        self.assertEqual(jobs["nightly-branch"]["needs"], ["resolve", "green"])
+        self.assertEqual(jobs["nightly-branch"]["if"],
+                         "!cancelled() && needs.green.result == 'success' && needs.resolve.outputs.branch == 'main'")
+        self.assertIn("release_train.assert_commit_version", jobs["nightly-branch"]["steps"][1]["run"])
+        self.assertEqual(jobs["nightly"]["needs"], ["resolve", "green", "nightly-branch"])
         self.assertEqual(jobs["nightly"]["if"],
                          "!cancelled() && needs.green.result == 'success' && needs.resolve.outputs.branch == 'main'"
                          " && needs.nightly-branch.result == 'success'")
@@ -1103,7 +1116,9 @@ class DailyWorkflowTests(unittest.TestCase):
         self.assertEqual(jobs["sign"]["steps"][0]["with"]["sparse-checkout"], "tools/ci/sign_release.sh")
         on_main_check = jobs["sign"]["steps"][1]
         self.assertEqual(on_main_check["if"], f"${{{{ {on_main} }}}}")
+        self.assertEqual(on_main_check["env"]["TARGET"], "${{ needs.authorize.outputs.target }}")
         self.assertIn('git merge-base --is-ancestor "$COMMIT" "refs/remotes/origin/$GITHUB_REF_NAME"', on_main_check["run"])
+        self.assertIn('git show "$COMMIT:crates/sunrise-core/src/version.rs"', on_main_check["run"])
         # The jobs that read the legs' output cannot write; the legs' artifacts only, not an earlier attempt's own.
         for job in ("index", "sign"):
             self.assertEqual(jobs[job]["permissions"], {"contents": "read"}, job)
@@ -1113,7 +1128,11 @@ class DailyWorkflowTests(unittest.TestCase):
         self.assertNotIn("environment", jobs["publish"])
         publish = {step.get("name"): step for step in jobs["publish"]["steps"]}
         self.assertEqual(jobs["publish"]["env"]["PUBLISH"], "${{ needs.authorize.outputs.publish }}")
+        self.assertEqual(jobs["authorize"]["outputs"]["target"], "${{ steps.authorize.outputs.target }}")
+        self.assertEqual(jobs["authorize"]["outputs"]["branch"], "${{ steps.authorize.outputs.branch }}")
+        self.assertIn("crates/sunrise-core/src/version.rs", jobs["authorize"]["steps"][0]["with"]["sparse-checkout"])
         self.assertEqual(jobs["authorize"]["steps"][-1]["env"]["DRY_INPUT"], "${{ !inputs.publish }}")
+        self.assertIn("authorize --publish-kind sdk", jobs["authorize"]["steps"][-1]["run"])
         self.assertEqual(publish["Release sdk-<sha>"]["if"], "env.PUBLISH == 'true'")
         order = [step.get("name") for step in jobs["publish"]["steps"]]
         self.assertLess(order.index("The signature, checked as the launcher checks it"), order.index("Release sdk-<sha>"))
@@ -1121,7 +1140,8 @@ class DailyWorkflowTests(unittest.TestCase):
         hand = yaml.load((ROOT / ".github/workflows/prebuilt-game.yml").read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(
             hand["jobs"]["publish"]["with"]["publish"],
-            "${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/26.3' }}",
+            "${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') "
+            "|| startsWith(github.ref, 'refs/heads/nightly/') || startsWith(github.ref, 'refs/heads/release/') }}",
         )
 
     def test_the_windows_report_is_uploaded_even_on_failure_and_downloaded_by_the_summary(self):
@@ -1162,27 +1182,45 @@ class DailyWorkflowTests(unittest.TestCase):
         self.assertEqual(jobs["resolve"]["outputs"]["parity_required"], "${{ steps.commit.outputs.parity_required }}")
         self.assertIn("needs.resolve.outputs.parity_required == 'true'", jobs["parity"]["if"])
 
+    def versioned_repository(self, folder, version_id="26.3"):
+        git, commits = repository(folder, version=version_id)
+        clone = Path(folder, "clone")
+        tools_dir = clone / "tools"
+        tools_dir.mkdir(exist_ok=True)
+        (tools_dir / "release_train.py").write_bytes((ROOT / "tools/release_train.py").read_bytes())
+        return git, commits
+
     def resolve_commit(self, folder, ref, source, commit, *, dry_input="false", scheduled="false", break_glass="false"):
         steps = self.workflow["jobs"]["resolve"]["steps"]
-        auth = run_gate(steps[-2]["run"], DRY_INPUT=dry_input, GITHUB_REF=ref)
+        clone = Path(folder, "clone")
+        auth_out = Path(folder, "auth_out")
+        auth_out.write_text("")
+        auth_env = {**os.environ, "DRY_INPUT": dry_input, "GITHUB_REF": ref,
+                    "GITHUB_REPOSITORY": "sunrise-org/sunrise", "GITHUB_EVENT_NAME": "workflow_dispatch",
+                    "GITHUB_OUTPUT": str(auth_out), "GIT_ALLOW_PROTOCOL": "file"}
+        auth_result = subprocess.run([BASH, "-e", "-c", steps[-2]["run"]], cwd=clone, env=auth_env,
+                                     capture_output=True, text=True)
+        self.assertEqual(auth_result.returncode, 0, auth_result.stdout + auth_result.stderr)
+        auth = dict(line.split("=", 1) for line in auth_out.read_text().splitlines())
         out = Path(folder, "out")
         out.write_text("")
-        env = {**os.environ, "COMMIT": commit, "DRY_RUN": auth["dry_run"], "SCHEDULED": scheduled,
-               "BREAK_GLASS": break_glass, "GITHUB_SHA": source, "GITHUB_REF": ref, "GITHUB_OUTPUT": str(out),
+        env = {**os.environ, "COMMIT": commit, "DRY_RUN": auth["dry_run"], "TARGET": auth["target"],
+               "AUTH_BRANCH": auth["branch"], "SCHEDULED": scheduled, "BREAK_GLASS": break_glass,
+               "GITHUB_SHA": source, "GITHUB_REF": ref, "GITHUB_OUTPUT": str(out),
                "GITHUB_STEP_SUMMARY": str(Path(folder, "summary")), "GIT_ALLOW_PROTOCOL": "file"}
-        result = subprocess.run([BASH, "-e", "-c", steps[-1]["run"]], cwd=Path(folder, "clone"), env=env,
+        result = subprocess.run([BASH, "-e", "-c", steps[-1]["run"]], cwd=clone, env=env,
                                 capture_output=True, text=True)
         return result, out.read_text()
 
     @needs_runner_shell
     def test_every_writing_run_requires_parity_and_only_a_dry_run_leaves_it_out(self):
         with tempfile.TemporaryDirectory() as folder:
-            git, (older, source, later) = repository(folder)
-            git("push", "-q", "origin", f"{later}:{RELEASE}")
+            git, (older, source, later) = self.versioned_repository(folder, "26.3")
+            git("push", "-q", "origin", f"{later}:{RELEASE}", f"{later}:{NIGHTLY}")
             for ref, dispatch, tested, dry_input, writes in (
                     (MAIN, later, later, "false", True), (MAIN, later, older, "false", True),
                     (RELEASE, later, later, "false", True), (RELEASE, later, older, "false", True),
-                    (MAIN, source, later, "true", False), (NIGHTLY, later, later, "false", False),
+                    (MAIN, source, later, "true", False), (NIGHTLY, later, later, "false", True),
                     ("refs/heads/topic", later, later, "false", False)):
                 with self.subTest(ref=ref, dispatch=dispatch, tested=tested, dry_input=dry_input):
                     result, out = self.resolve_commit(folder, ref, dispatch, tested[:12], dry_input=dry_input)
@@ -1193,10 +1231,31 @@ class DailyWorkflowTests(unittest.TestCase):
                                       "branch": ref.removeprefix("refs/heads/") if writes else ""})
 
     @needs_runner_shell
+    def test_dynamic_release_branches_and_absent_cutover_refusal(self):
+        for version in ("26.4", "26.4.1"):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as folder:
+                git, (_, _, later) = self.versioned_repository(folder, version)
+                release_ref = f"refs/heads/release/{version}"
+                git("push", "-q", "origin", f"{later}:{release_ref}")
+                result, out = self.resolve_commit(folder, release_ref, later, later[:12])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(dict(line.split("=", 1) for line in out.splitlines()),
+                                 {"commit": later, "skip": "false", "dry_run": "false",
+                                  "parity_required": "true", "branch": f"release/{version}"})
+        # VERSION_ID = 26.4 with no nightly/26.4 on origin downgrades main to a dry run.
+        with tempfile.TemporaryDirectory() as folder:
+            _, (_, _, later) = self.versioned_repository(folder, "26.4")
+            result, out = self.resolve_commit(folder, MAIN, later, later[:12])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(dict(line.split("=", 1) for line in out.splitlines()),
+                             {"commit": later, "skip": "false", "dry_run": "true",
+                              "parity_required": "false", "branch": ""})
+
+    @needs_runner_shell
     def test_writing_resolution_refuses_commits_outside_the_dispatch_graph(self):
         with tempfile.TemporaryDirectory() as folder:
-            git, (_, source, later) = repository(folder)
-            git("push", "-q", "origin", f"{later}:{RELEASE}")
+            git, (_, source, later) = self.versioned_repository(folder, "26.3")
+            git("push", "-q", "origin", f"{later}:{RELEASE}", f"{later}:{NIGHTLY}")
             # The checkout and both live branches contain the later commit; the immutable dispatch SHA does not.
             # Neither --seen nor break-glass-legs can run here: these helpers aren't in the scratch checkout.
             for ref, scheduled, break_glass in ((MAIN, "true", "false"), (RELEASE, "false", "true")):
@@ -1211,7 +1270,7 @@ class DailyWorkflowTests(unittest.TestCase):
     @needs_runner_shell
     def test_writing_resolution_still_requires_the_live_branch(self):
         with tempfile.TemporaryDirectory() as folder:
-            git, (older, tested, source) = repository(folder)
+            git, (older, tested, source) = self.versioned_repository(folder, "26.3")
             git("push", "-q", "origin", f"{source}:{RELEASE}")
             # The clone and the dispatch still contain tested, but the refreshed branch does not.
             git_in(Path(folder, "origin"))("update-ref", RELEASE, older)
@@ -1219,6 +1278,25 @@ class DailyWorkflowTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(f"::error::{tested} is not on release/26.3", result.stdout)
             self.assertEqual(out, "")
+
+    def test_writing_prefix_and_green_tag_for_target(self):
+        for ref, expected in (
+                ("refs/heads/main", "Daily: "),
+                ("refs/heads/release/26.3", "Daily (release/26.3): "),
+                ("refs/heads/release/26.4", "Daily (release/26.4): "),
+                ("refs/heads/release/26.4.1", "Daily (release/26.4.1): "),
+                ("refs/heads/nightly/26.3", "Daily (nightly/26.3): "),
+                ("refs/heads/release/026.3", None),
+                ("refs/heads/release/26.4.1.2", None),
+                ("refs/heads/topic", None)):
+            with self.subTest(ref=ref):
+                self.assertEqual(summary.writing_prefix(ref), expected)
+        for target, expected in (
+                ("26.3", "daily-green"),
+                ("26.4", "daily-green-26.4"),
+                ("26.4.1", "daily-green-26.4.1")):
+            with self.subTest(target=target):
+                self.assertEqual(summary.green_tag_for(target), expected)
 
     def test_every_leg_is_a_called_workflow_with_the_commit(self):
         # The summary's needs are the legs it judges (daily_summary.daily_legs): each a called workflow given

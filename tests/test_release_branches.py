@@ -2,6 +2,7 @@
 run, the stable tags and their order, and the commits the nightly and stable builds take."""
 import io
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -25,8 +26,15 @@ REPO, DISPATCH = "sunrise-org/sunrise", "workflow_dispatch"
 WORKFLOWS = ROOT / ".github/workflows"
 
 
-def repository(folder):
-    """A bare origin and a clone of it with three commits on main, the clone's origin/main at the newest."""
+def write_version_rs(repo, version="26.3"):
+    path = Path(repo, train.VERSION_RS)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'pub const VERSION_ID: &str = "{version}";\n', encoding="utf-8")
+    return path
+
+
+def repository(folder, version="26.3"):
+    """A bare origin and a clone with three commits on main declaring `version` in version.rs."""
     origin, clone = Path(folder, "origin"), Path(folder, "clone")
     setup_git = git_in(folder)
     setup_git("init", "-q", "--bare", "-b", "main", str(origin))
@@ -34,6 +42,8 @@ def repository(folder):
     git = git_in(clone)
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.invalid")
+    write_version_rs(clone, version)
+    git("add", train.VERSION_RS)
     commits = []
     for n in range(3):
         git("commit", "-q", "--allow-empty", "-m", str(n))
@@ -47,14 +57,27 @@ def workflow(name):
     return yaml.load((WORKFLOWS / name).read_text(), Loader=yaml.BaseLoader)
 
 
-def run_gate(script, **env):
+def run_gate(script, cwd=ROOT, **env):
     """A workflow's authorize step, run as Actions runs it: the outputs it writes."""
     with tempfile.TemporaryDirectory() as folder:
         out = Path(folder, "out")
         values = {**os.environ, "GITHUB_OUTPUT": str(out), "GITHUB_REPOSITORY": REPO, "GITHUB_EVENT_NAME": DISPATCH,
                   **env}
-        subprocess.run([BASH, "-e", "-c", script], cwd=ROOT, env=values, check=True, capture_output=True)
+        subprocess.run([BASH, "-e", "-c", script], cwd=cwd, env=values, check=True, capture_output=True)
         return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+
+def cutover_repo(folder, version="26.4", branches=("dev/26.3", "nightly/26.3", "release/26.3")):
+    """Clone targeting `version` whose origin has only `branches` (no `*/26.4` cutover branches)."""
+    git, commits = repository(folder, version=version)
+    for branch in branches:
+        git("push", "-q", "origin", f"{commits[0]}:refs/heads/{branch}")
+    clone = Path(folder, "clone")
+    tools_dir = clone / "tools"
+    tools_dir.mkdir(exist_ok=True)
+    (tools_dir / "__init__.py").write_text("", encoding="utf-8")
+    shutil.copy2(ROOT / "tools/release_train.py", tools_dir / "release_train.py")
+    return clone, git, commits
 
 
 class RepositoryFixtureTests(unittest.TestCase):
@@ -117,13 +140,42 @@ class StableTagTests(unittest.TestCase):
             with self.assertRaises(SystemExit, msg=(channel, build)):
                 release_file.facts(read, channel, "2026-11-20", "a" * 40, build)
 
+    def test_mc_version_grammar_matches_release_file_and_rejects_malformed(self):
+        self.assertEqual(train.MC_VERSION, release_file.MC_VERSION)
+        for valid in ("26.3", "26.4", "26.4.1"):
+            self.assertRegex(valid, train.MC_VERSION_RE)
+            self.assertEqual(train.resolve_ref_target(f"refs/heads/release/{valid}", target=valid), (f"release/{valid}", valid))
+        for bad in ("026.3", "26.04", "26.4.01", "26.4.1.2", ""):
+            with self.subTest(bad=bad):
+                self.assertIsNone(train.MC_VERSION_RE.fullmatch(bad))
+                with self.assertRaises(SystemExit):
+                    train._parse_version_id(f'pub const VERSION_ID: &str = "{bad}";\n', "version.rs")
+        for ref in ("refs/heads/dev/26.3", "refs/heads/nightly/26.3", "refs/heads/release/26.3"):
+            with self.subTest(mismatch_ref=ref), self.assertRaisesRegex(SystemExit, "does not match"):
+                train.resolve_ref_target(ref, target="26.4")
+
+    def test_versioned_26_3_tags_toggle_and_newer_lines_always_versioned(self):
+        for flag in ("", "0", "false"):
+            with mock.patch.dict(os.environ, {"VERSIONED_26_3_TAGS": flag}):
+                self.assertFalse(train.use_versioned_tags("26.3"))
+                self.assertEqual(train.channel_tag("nightly", "26.3"), "nightly")
+                self.assertEqual(train.daily_green_tag("26.3"), "daily-green")
+                for newer in ("26.4", "26.4.1"):
+                    self.assertTrue(train.use_versioned_tags(newer))
+                    self.assertEqual(train.channel_tag("nightly", newer), f"nightly-{newer}")
+                    self.assertEqual(train.daily_green_tag(newer), f"daily-green-{newer}")
+        with mock.patch.dict(os.environ, {"VERSIONED_26_3_TAGS": "1"}):
+            self.assertTrue(train.use_versioned_tags("26.3"))
+            self.assertEqual(train.channel_tag("nightly", "26.3"), "nightly-26.3")
+            self.assertEqual(train.channel_tag("dev", "26.3"), "dev-26.3")
+
 
 class AuthorizeTests(unittest.TestCase):
     KINDS = ("daily", "nightly", "dev", "stable", "sdk")
 
     def test_only_exact_refs_of_this_repository_dispatched_for_real_publish(self):
         for ref, kinds in ((MAIN, {"daily", "nightly", "dev", "sdk"}), (DEV, {"dev", "sdk"}),
-                           (NIGHTLY, {"nightly"}), (RELEASE, {"daily", "stable", "sdk"})):
+                           (NIGHTLY, {"nightly", "daily", "sdk"}), (RELEASE, {"daily", "stable", "sdk"})):
             for kind in self.KINDS:
                 self.assertEqual(train.authorized(kind, "false", ref, REPO, DISPATCH), kind in kinds, (ref, kind))
         # Actions' == and contains() ignore case; a branch named Main is another branch, and never publishes.
@@ -174,7 +226,8 @@ class AuthorizeTests(unittest.TestCase):
                                               ("refs/pull/3768/merge", "false", DISPATCH, False)):
                 with self.subTest(step=step_id, kind=kind, ref=case, dry=dry, event=event):
                     out = run_gate(step["run"], KIND=kind, DRY_INPUT=dry, GITHUB_REF=case, GITHUB_EVENT_NAME=event)
-                    self.assertEqual(out, {"publish": str(publish).lower(), "dry_run": str(not publish).lower()})
+                    self.assertEqual((out["publish"], out["dry_run"]), (str(publish).lower(), str(not publish).lower()))
+                    self.assertEqual(out["target"], "26.3")
 
     def test_every_key_environment_and_promotion_reads_the_gate_never_the_ref(self):
         def leaves(node, key=None):
@@ -261,6 +314,7 @@ class DailyEvidenceTests(unittest.TestCase):
         self.git, self.commits = repository(folder)
         self.sha = self.commits[1]
         self.git("push", "-q", "origin", f"{self.sha}:{RELEASE}")
+        self.git("push", "-q", "origin", f"{self.sha}:{NIGHTLY}")
         self.enterContext(mock.patch.object(train, "ROOT", Path(folder, "clone")))
         self.enterContext(mock.patch.object(train, "REPO", REPO))
 
@@ -270,11 +324,11 @@ class DailyEvidenceTests(unittest.TestCase):
 
     def test_only_a_real_daily_run_counts(self):
         sha = self.sha
-        for branch in ("main", train.RELEASE_BRANCH):
+        for branch in ("main", "release/26.3", "nightly/26.3"):
             run = daily_run(1, sha, branch=branch)
             self.assertEqual(self.passed((run, daily_jobs(run, sha))), run["html_url"])
         for change in ({"title": f"daily {sha} (dry run)"}, {"branch": "Main"}, {"branch": "topic"},
-                       {"branch": "nightly/26.3"}, {"event": "push"}, {"path": ".github/workflows/other.yml"},
+                       {"branch": "dev/26.3"}, {"event": "push"}, {"path": ".github/workflows/other.yml"},
                        {"repository": "someone/sunrise"}):
             run = daily_run(2, sha, **change)
             with self.subTest(change=change):
@@ -320,14 +374,14 @@ class DailyEvidenceTests(unittest.TestCase):
         # Matching metadata isn't enough if the source isn't a commit on the claimed origin branch.
         self.git("tag", "-a", "annotated", "-m", "test", tip)
         tagged = self.git("rev-parse", "refs/tags/annotated")
-        for bad in (daily_run(1, sha, branch=train.RELEASE_BRANCH, head=tip), daily_run(1, sha, head="0" * 40),
+        for bad in (daily_run(1, sha, branch="release/26.3", head=tip), daily_run(1, sha, head="0" * 40),
                     daily_run(1, sha, head=tagged)):
             with self.subTest(bad=bad):
                 self.assertEqual(self.passed((bad, daily_jobs(bad, sha))), "")
         # A local tag cannot stand in for a missing origin branch, even if Git can resolve its name.
         self.git("update-ref", "-d", "refs/remotes/origin/release/26.3")
         self.git("tag", "refs/remotes/origin/release/26.3", sha)
-        missing_branch = daily_run(1, sha, branch=train.RELEASE_BRANCH)
+        missing_branch = daily_run(1, sha, branch="release/26.3")
         self.assertEqual(self.passed((missing_branch, daily_jobs(missing_branch, sha))), "")
 
     def test_stable_head_requires_proof_from_a_workflow_that_contains_it(self):
@@ -419,19 +473,23 @@ class NightlyBranchTests(unittest.TestCase):
                 git("tag", "daily-green", commits[2])
                 git("push", "-q", "origin", "daily-green")
                 with mock.patch.object(train, "daily_passed", side_effect=AssertionError("not consulted")):
-                    self.assertEqual(train.channel_head("nightly", ""), commits[2], "no branch yet: daily-green")
+                    with self.assertRaisesRegex(SystemExit, "nightly/26.3 does not exist on origin"):
+                        train.channel_head("nightly", "")
                 git("push", "-q", "origin", f"{commits[1]}:refs/heads/nightly/26.3")
+                git("fetch", "-q", "origin")
                 with mock.patch.object(train, "daily_passed", return_value="url") as passed:
                     self.assertEqual(train.channel_head("nightly", ""), commits[1], "the branch's head, not daily-green")
-                passed.assert_called_once_with(commits[1], this_run="")
+                passed.assert_called_once_with(commits[1], this_run="", target="26.3")
                 with mock.patch.object(train, "daily_passed", return_value="url") as passed:
                     self.assertEqual(train.channel_head("nightly", "", daily_run="12/1"), commits[1])
-                passed.assert_called_once_with(commits[1], this_run="12/1")
+                passed.assert_called_once_with(commits[1], this_run="12/1", target="26.3")
                 with mock.patch.object(train, "daily_passed", return_value=""):
                     with self.assertRaisesRegex(SystemExit, "has no completed real daily run"):
                         train.channel_head("nightly", "")
                 with mock.patch.object(train, "daily_passed", return_value="url"):
                     with self.assertRaisesRegex(SystemExit, "is not the head of nightly/26.3"):
+                        train.channel_head("nightly", commits[0])
+                    with self.assertRaisesRegex(SystemExit, "is not on nightly/26.3"):
                         train.channel_head("nightly", commits[2])
                     self.assertEqual(train.channel_head("nightly", commits[0], "owner 2026-11-20: why"), commits[0],
                                      "the owner's grant still names its commit")
@@ -486,9 +544,9 @@ class NightlyBranchTests(unittest.TestCase):
         self.assertEqual(job["permissions"]["contents"], "read")
         script = job["steps"][0]["run"]
         self.assertIn("compare/${nightly_sha}...${HEAD_SHA}", script)
-        nightly_sha, head_sha = "1" * 40, "2" * 40
+        nightly_sha, head_sha, main_sha = "1" * 40, "2" * 40, "3" * 40
         cases = (
-            ("no_branch", "", "", head_sha, "", "main"),
+            ("no_branch", "", "", head_sha, "", None),
             ("no_exception", f"{nightly_sha}\trefs/heads/nightly/26.3", "", head_sha, "", "nightly/26.3"),
             ("unicode_ws", f"{nightly_sha}\trefs/heads/nightly/26.3", "\u00a0\u2003", head_sha, "", "nightly/26.3"),
             ("same_sha", f"{nightly_sha}\trefs/heads/nightly/26.3", "owner: ok", nightly_sha, "", "nightly/26.3"),
@@ -503,14 +561,23 @@ class NightlyBranchTests(unittest.TestCase):
             bin_dir = Path(folder, "bin")
             bin_dir.mkdir()
             git_stub = bin_dir / "git"
-            git_stub.write_text("#!/bin/sh\nprintf '%s\\n' \"$STUB_REFS\"\n")
+            git_stub.write_text(
+                "#!/bin/sh\n"
+                "case \"$3\" in\n"
+                "  refs/heads/main) printf '%s\\trefs/heads/main\\n' \"$STUB_MAIN_SHA\" ;;\n"
+                "  *) printf '%s\\n' \"$STUB_REFS\" ;;\n"
+                "esac\n"
+            )
             git_stub.chmod(0o755)
             gh_stub = bin_dir / "gh"
             gh_stub.write_text(
                 "#!/bin/sh\n"
                 "if [ \"$1\" = api ]; then\n"
-                "  echo called > \"$STUB_API\"\n"
-                "  printf '%s\\n' \"$STUB_STATUS\"\n"
+                "  case \"$*\" in\n"
+                "    *version.rs*) printf 'pub const VERSION_ID: &str = \"26.3\";\\n' ;;\n"
+                "    *compare/$STUB_MAIN_SHA...*) printf 'behind\\n' ;;\n"
+                "    *) echo called > \"$STUB_API\"; printf '%s\\n' \"$STUB_STATUS\" ;;\n"
+                "  esac\n"
                 "  exit 0\n"
                 "fi\n"
                 "printf '%s\\n' \"$@\" > \"$STUB_ARGS\"\n"
@@ -527,9 +594,13 @@ class NightlyBranchTests(unittest.TestCase):
                         "GITHUB_REPOSITORY": REPO,
                         "GITHUB_STEP_SUMMARY": str(summary_file),
                         "HEAD_SHA": sha,
+                        "TARGET": "26.3",
+                        "NIGHTLY_BRANCH": "nightly/26.3",
+                        "FORCE": "false",
                         "URGENT": "false",
                         "EXCEPTION": exc,
                         "DAILY_RUN": "",
+                        "STUB_MAIN_SHA": main_sha,
                         "STUB_REFS": refs,
                         "STUB_STATUS": status,
                         "STUB_API": str(api_file),
@@ -548,12 +619,88 @@ class NightlyBranchTests(unittest.TestCase):
                             self.assertFalse(api_file.exists())
 
 
+class AbsentCutoverBranchTests(unittest.TestCase):
+    def test_release_yml_fails_closed_without_26_4_branches(self):
+        with tempfile.TemporaryDirectory() as folder:
+            clone, _, commits = cutover_repo(folder)
+            mode = next(s for s in workflow("release.yml")["jobs"]["decide"]["steps"] if s.get("id") == "mode")
+            for kind in ("nightly", "dev"):
+                out = run_gate(mode["run"], cwd=clone, KIND=kind, DRY_INPUT="false", GITHUB_REF=MAIN, RELEASES_PAUSED="")
+                self.assertEqual((out["publish"], out["dry_run"], out["target"]), ("false", "true", "26.4"))
+            bin_dir = Path(folder, "bin")
+            bin_dir.mkdir()
+            (bin_dir / "git").write_text("#!/bin/sh\nprintf '%s\\trefs/heads/nightly/26.3\\n' \"$STUB_SHA\"\n")
+            (bin_dir / "git").chmod(0o755)
+            called = Path(folder, "gh.called")
+            (bin_dir / "gh").write_text("#!/bin/sh\necho called > \"$STUB_CALLED\"\nexit 99\n")
+            (bin_dir / "gh").chmod(0o755)
+            base_env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "GITHUB_REPOSITORY": REPO,
+                        "GITHUB_STEP_SUMMARY": str(Path(folder, "s")), "HEAD_SHA": commits[-1],
+                        "STUB_SHA": commits[0], "STUB_CALLED": str(called), "RELEASES_PAUSED": ""}
+            nightly_run = workflow("release.yml")["jobs"]["nightly"]["steps"][0]["run"]
+            r_nightly = subprocess.run([BASH, "-e", "-c", nightly_run], cwd=clone, capture_output=True, text=True,
+                                       env={**base_env, "TARGET": "26.4", "NIGHTLY_BRANCH": "nightly/26.4",
+                                            "FORCE": "false", "URGENT": "false", "EXCEPTION": "", "DAILY_RUN": ""})
+            self.assertNotEqual(r_nightly.returncode, 0)
+            self.assertFalse(called.exists())
+            dev_run = workflow("release.yml")["jobs"]["dev"]["steps"][0]["run"]
+            r_dev = subprocess.run([BASH, "-e", "-c", dev_run], cwd=clone, capture_output=True, text=True,
+                                   env={**base_env, "BRANCH": "main", "DEV_BRANCH": "dev/26.4", "TAG": "dev-26.4",
+                                        "DRY_RUN": "false", "PUBLISH": "true"})
+            self.assertNotEqual(r_dev.returncode, 0)
+            self.assertFalse(called.exists())
+
+    def test_daily_yml_fails_closed_without_26_4_branches(self):
+        with tempfile.TemporaryDirectory() as folder:
+            clone, _, commits = cutover_repo(folder)
+            auth = next(s for s in workflow("daily.yml")["jobs"]["resolve"]["steps"] if s.get("id") == "auth")
+            out = run_gate(auth["run"], cwd=clone, DRY_INPUT="false", GITHUB_REF=MAIN, RELEASES_PAUSED="")
+            self.assertEqual((out["publish"], out["dry_run"], out["target"]), ("false", "true", "26.4"))
+            branch_step = next(s for s in workflow("daily.yml")["jobs"]["nightly-branch"]["steps"] if s.get("id") == "branch")
+            r = subprocess.run([BASH, "-e", "-c", branch_step["run"]], cwd=clone, capture_output=True, text=True,
+                               env={**os.environ, "NIGHTLY_BRANCH": "nightly/26.4", "TARGET": "26.4", "COMMIT": commits[-1]})
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("nightly/26.4 does not exist on origin", r.stdout + r.stderr)
+
+    def test_sdk_publish_and_prebuilt_game_fail_closed_without_26_4_branches(self):
+        with tempfile.TemporaryDirectory() as folder:
+            clone, _, _ = cutover_repo(folder)
+            auth = next(s for s in workflow("sdk-publish.yml")["jobs"]["authorize"]["steps"] if s.get("id") == "authorize")
+            for ref in (MAIN, "refs/heads/dev/26.4", "refs/heads/release/26.4"):
+                with self.subTest(ref=ref):
+                    out = run_gate(auth["run"], cwd=clone, DRY_INPUT="false", GITHUB_REF=ref, RELEASES_PAUSED="")
+                    self.assertEqual((out["publish"], out["dry_run"], out["target"]), ("false", "true", "26.4"))
+        prebuilt = workflow("prebuilt-game.yml")["jobs"]
+        self.assertEqual(prebuilt["build"]["uses"], "./.github/workflows/prebuilt-game-build.yml")
+        self.assertEqual(prebuilt["publish"]["uses"], "./.github/workflows/sdk-publish.yml")
+
+    def test_nightly_build_and_promote_dev_fail_closed_without_26_4_branches(self):
+        with tempfile.TemporaryDirectory() as folder:
+            clone, _, commits = cutover_repo(folder)
+            mode = next(s for s in workflow("nightly-build.yml")["jobs"]["pick"]["steps"] if s.get("id") == "mode")
+            for kind, ref in (("nightly", MAIN), ("dev", MAIN), ("stable", "refs/heads/release/26.4")):
+                with self.subTest(kind=kind, ref=ref):
+                    out = run_gate(mode["run"], cwd=clone, KIND=kind, DRY_INPUT="false", GITHUB_REF=ref, RELEASES_PAUSED="")
+                    self.assertEqual((out["publish"], out["dry_run"], out["target"]), ("false", "true", "26.4"))
+            with mock.patch.object(train, "ROOT", clone):
+                with self.assertRaisesRegex(SystemExit, "nightly/26.4 does not exist on origin"):
+                    train.channel_head("nightly")
+                with self.assertRaisesRegex(SystemExit, "release/26.4 does not exist"):
+                    train.release_head(commits[-1])
+            for ref in (MAIN, "refs/heads/dev/26.4"):
+                r = subprocess.run(["python3", "tools/release_train.py", "authorize", "--publish-kind", "dev",
+                                    "--dry-run", "false", "--require-publish"], cwd=clone, capture_output=True, text=True,
+                                   env={**os.environ, "GITHUB_REF": ref, "GITHUB_REPOSITORY": REPO,
+                                        "GITHUB_EVENT_NAME": DISPATCH, "RELEASES_PAUSED": ""})
+                self.assertNotEqual(r.returncode, 0, ref)
+
+
 class StableHeadTests(unittest.TestCase):
     def test_a_real_release_takes_only_the_approved_head_of_an_existing_branch_with_its_daily(self):
         with tempfile.TemporaryDirectory() as folder:
             git, commits = repository(folder)
             with mock.patch.object(train, "ROOT", Path(folder, "clone")), \
-                    mock.patch.object(train, "daily_passed", side_effect=lambda sha: "url" if sha == commits[1] else ""):
+                    mock.patch.object(train, "daily_passed", side_effect=lambda sha, **_: "url" if sha == commits[1] else ""):
                 for named in ("", "main", commits[1][:9], commits[1].upper()):
                     with self.assertRaisesRegex(SystemExit, "names the full 40-character commit approved"):
                         train.release_head(named)
@@ -704,7 +851,7 @@ class ReserveStableTagTests(unittest.TestCase):
                 mock.patch("sys.stdout", new_callable=io.StringIO):
             nightly.reserve_stable_tag(self.SHA, tag)
         release_head.assert_called_once_with(self.SHA, daily=True)
-        resolved.assert_called_once_with(tag, verify=True)
+        resolved.assert_called_once_with(tag, verify=True, target="26.3")
         return calls
 
     def test_the_tag_is_created_at_the_approved_commit_in_one_write(self):

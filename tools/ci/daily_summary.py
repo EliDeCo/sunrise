@@ -34,8 +34,8 @@ write, completes what is missing). `daily_summary.py --seen SHA` prints a comple
 same way: not `success` files or comments on `Daily: JOB did not complete`, naming its failed steps; `success` closes
 it. The parity leg holds global green but not sdk_green. It files one issue per failing harness, with the pull
 requests merged since the last green daily as suspects, and closes issues only on complete coverage.
-Only a run on refs/heads/main or the release branch with DRY_RUN=false writes; otherwise it prints what it would do to
-the job summary. The release branch's issues are titled apart (WRITING_REFS) and it never moves the tag.
+Only a run on refs/heads/main or a release/nightly branch with DRY_RUN=false writes; otherwise it prints what it would do to
+the job summary. Those branch runs title their issues apart (writing_prefix) and never move the tag.
 Lookups come first and fail the job on any API error (a rate limit included), so a failed lookup never files
 duplicates.
 
@@ -54,14 +54,37 @@ import urllib.request
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2]))
+from tools import release_file  # noqa: E402
 from tools.ci import ignored_shards  # noqa: E402
 
 TAG = "daily-green"
 LABEL = "bug"
 PREFIX = "Daily: "
-# The refs whose real runs write, and the title prefix of their issues: the release line's daily runs (a break-glass
-# release's follow-up among them) file and close their own issues, apart from main's. Only main moves `daily-green`.
-WRITING_REFS = {"refs/heads/main": PREFIX, "refs/heads/release/26.3": "Daily (release/26.3): "}
+# Refs whose real runs write and their issue prefix; only main moves its line's green tag.
+WRITING_REF_RE = re.compile(rf"refs/heads/((?:release|nightly)/{release_file.MC_VERSION})", re.ASCII)
+
+
+def writing_prefix(ref: str | None) -> str | None:
+    if ref == "refs/heads/main":
+        return PREFIX
+    if isinstance(ref, str) and (matched := WRITING_REF_RE.fullmatch(ref)):
+        return f"Daily ({matched.group(1)}): "
+    return None
+
+
+def current_game_version(root: Path | None = None) -> str:
+    version_path = (root or Path(__file__).resolve().parents[2]) / release_file.VERSION_RS
+    if not version_path.is_file():
+        return release_file.LEGACY_GAME_LINE
+    version_id = release_file.constant(version_path.read_text(encoding="utf-8"), "VERSION_ID")
+    if not re.fullmatch(release_file.MC_VERSION, version_id, re.ASCII):
+        raise ValueError(f"{release_file.VERSION_RS} VERSION_ID is invalid: {version_id!r}")
+    return version_id
+
+
+def green_tag_for(target: str | None = None) -> str:
+    version = current_game_version() if target is None else target
+    return TAG if version == release_file.LEGACY_GAME_LINE else f"{TAG}-{version}"
 UNFINISHED = " did not complete"
 DISCLOSURE = "> 🤖 Filed by Aria's agent swarm, Dyna, not by Aria."
 # The daily's legs are the jobs its summary needs (RESULTS), each a called workflow: daily_legs().
@@ -449,9 +472,10 @@ def legs_green(legs, jobs, results, tests, unfinished):
             and not any(entry[0].split(" / ", 1)[0] in legs for entry in unfinished))
 
 
-def suspects(commit, git):
-    """The pull requests merged since the last green daily (`daily-green..commit`), or None with no green daily yet."""
-    previous_green = git("rev-parse", "--verify", "--quiet", f"refs/tags/{TAG}^{{commit}}")
+def suspects(commit, git, tag=None):
+    """The pull requests merged since the last green daily (`<tag>..commit`), or None with no green daily yet."""
+    tag = tag or green_tag_for()
+    previous_green = git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}")
     if previous_green is None:
         return None
     log = git("log", "--merges", "--format=%s", f"{previous_green}..{commit}") or ""
@@ -539,12 +563,13 @@ def test_suspect_line(item, previous, commit, git):
             f"that changed {where}: {listed}.")
 
 
-def suspect_line(numbers, commit):
+def suspect_line(numbers, commit, tag=None):
+    tag = tag or green_tag_for()
     if numbers is None:
         return f"Suspects: no daily run has been green yet, so every merge before `{commit[:9]}` is a suspect."
     if not numbers:
-        return f"Suspects: no pull request merged between `{TAG}` and `{commit[:9]}` (a direct push or an older break)."
-    return f"Suspects, merged since the last green daily (`{TAG}`..`{commit[:9]}`): " + ", ".join(f"#{n}" for n in numbers)
+        return f"Suspects: no pull request merged between `{tag}` and `{commit[:9]}` (a direct push or an older break)."
+    return f"Suspects, merged since the last green daily (`{tag}`..`{commit[:9]}`): " + ", ".join(f"#{n}" for n in numbers)
 
 
 def test_title(item, prefix=PREFIX):
@@ -578,13 +603,14 @@ def leg_detail(leg, conclusion, steps, reason):
 
 
 def plan(commit, run_url, tests, unfinished, passed, green_legs, green, open_issues, numbers, fixes=None, lines=None,
-         prefix=PREFIX):
+         prefix=PREFIX, tag=None):
     """Every write this run makes, in order: ("tag", sha) / ("create", title, body) / ("comment", number, title, body)
     / ("close", number, title, body). `fixes` (fixes_after) holds the closed issues whose fix this commit predates;
     `lines` a failing test's own suspects line by title (test_suspect_line), else every red gets `numbers`' line.
-    `prefix` titles the issues (WRITING_REFS); only main's (PREFIX) green moves the tag."""
+    `prefix` titles the issues (writing_prefix); only main's (PREFIX) green moves the tag."""
     fixes = fixes or {}
     lines = lines or {}
+    tag = tag or green_tag_for()
     actions = []
     if green and prefix == PREFIX:
         actions.append(("tag", commit))
@@ -596,7 +622,7 @@ def plan(commit, run_url, tests, unfinished, passed, green_legs, green, open_iss
         if title in filed:
             continue
         filed.add(title)
-        line = lines.get(title) or suspect_line(numbers, commit)
+        line = lines.get(title) or suspect_line(numbers, commit, tag=tag)
         if title in open_issues:
             actions.append(("comment", open_issues[title], title,
                             f"🤖 Agent: {red_marks(run_url)[1]} on `{commit[:9]}`.\n\n{text}\n\n{line}\n"))
@@ -628,7 +654,8 @@ def plan(commit, run_url, tests, unfinished, passed, green_legs, green, open_iss
     return actions
 
 
-def render(actions, writes):
+def render(actions, writes, tag=None):
+    tag = tag or green_tag_for()
     lead = "## Daily summary" + ("" if writes else " (dry run: nothing written)")
     lines = [lead, ""]
     if any(action[0] == "tag" for action in actions):
@@ -638,7 +665,7 @@ def render(actions, writes):
     for action in actions:
         verb = {"tag": "Move", "create": "File", "comment": "Comment on", "close": "Close"}[action[0]]
         if action[0] == "tag":
-            lines.append(f"- {verb} `{TAG}` to `{action[1]}`")
+            lines.append(f"- {verb} `{tag}` to `{action[1]}`")
         elif action[0] == "create":
             lines += [f"- {verb} **{action[1]}**", "", "  " + action[2].strip().replace("\n", "\n  "), ""]
         else:
@@ -663,14 +690,15 @@ def already_said(number, marks, call):
     return any(mark in text for mark in marks for text in texts)
 
 
-def apply(actions, call, run_url):
+def apply(actions, call, run_url, tag=None):
+    tag = tag or green_tag_for()
     for action in actions:
         if action[0] == "tag":
             # Force-update the one tag; create it the first time.
-            if any(ref["ref"] == f"refs/tags/{TAG}" for ref in call("GET", f"git/matching-refs/tags/{TAG}")):
-                call("PATCH", f"git/refs/tags/{TAG}", {"sha": action[1], "force": True})
+            if any(ref["ref"] == f"refs/tags/{tag}" for ref in call("GET", f"git/matching-refs/tags/{tag}")):
+                call("PATCH", f"git/refs/tags/{tag}", {"sha": action[1], "force": True})
             else:
-                call("POST", "git/refs", {"ref": f"refs/tags/{TAG}", "sha": action[1]})
+                call("POST", "git/refs", {"ref": f"refs/tags/{tag}", "sha": action[1]})
         elif action[0] == "create":
             call("POST", "issues", {"title": action[1], "body": action[2], "labels": [LABEL]})
         elif action[0] == "comment":
@@ -692,10 +720,12 @@ def main(call=api, run_git=git, query=graphql):
     commit = env["COMMIT"]
     needs = json.loads(env["RESULTS"])
     selected = needs.get("resolve", {}).get("outputs", {}).get("legs")
-    # Only main and the release branch write, whatever the input says: another branch's run is always a dry run. A
-    # break-glass run (daily.yml `break_glass`, its legs selected) files and closes no issue either.
-    prefix = WRITING_REFS.get(env.get("GITHUB_REF"), PREFIX)
-    writes = env.get("GITHUB_REF") in WRITING_REFS and env.get("DRY_RUN") == "false" and not selected
+    # Only main and release/nightly branches write, whatever the input says: another branch's run is always a dry run.
+    # A break-glass run (daily.yml `break_glass`, its legs selected) files and closes no issue either.
+    resolved = writing_prefix(env.get("GITHUB_REF"))
+    prefix = resolved or PREFIX
+    writes = resolved is not None and env.get("DRY_RUN") == "false" and not selected
+    tag = green_tag_for()
     run_url = f"{env.get('GITHUB_SERVER_URL', 'https://github.com')}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}"
     reports_dir = Path(env["REPORTS"])
     reports = [json.loads(path.read_text()) for path in sorted(reports_dir.glob("*/*.json")) if path.name != "parity.json"]
@@ -722,7 +752,7 @@ def main(call=api, run_git=git, query=graphql):
                    for issue in pages(call, f"issues?state=open&labels={LABEL}")
                    if "pull_request" not in issue and issue["title"].startswith(prefix)}
     # Resolve the prior green before planning or applying any writes, including the tag move.
-    numbers = suspects(commit, run_git) if tests or unfinished else []
+    numbers = suspects(commit, run_git, tag=tag) if tests or unfinished else []
     reds = {test_title(item, prefix) for item in tests} | {leg_title(leg, prefix) for leg, *_ in unfinished}
     fixes = fixes_after(commit, reds - open_issues.keys(), call, query, run_git)
     other_tests = [item for item in tests if item["kind"] not in (PARITY, SDK_CHECK)]
@@ -730,9 +760,9 @@ def main(call=api, run_git=git, query=graphql):
     lines = {test_title(item, prefix): line for item in other_tests
              if (line := test_suspect_line(item, previous, commit, run_git))}
     actions = plan(commit, run_url, tests, unfinished, passed, green_legs, green, open_issues, numbers, fixes, lines,
-                   prefix)
+                   prefix, tag=tag)
     sdk_green = legs_green(SDK_LEGS, jobs, results, tests, unfinished)
-    text = render(actions, writes) + (
+    text = render(actions, writes, tag=tag) + (
         f"\nSDK legs ({', '.join(SDK_LEGS)}): {'green' if sdk_green else 'not green'}; "
         f"sdk-publish {'publishes' if sdk_green else 'does not publish'} sdk-<sha> on a writing run.\n")
     skipped = set()
@@ -757,7 +787,7 @@ def main(call=api, run_git=git, query=graphql):
             out.write(f"green={str(green).lower()}\n")
             out.write(f"sdk_green={str(sdk_green).lower()}\n")
     if writes:
-        apply(actions, call, run_url)
+        apply(actions, call, run_url, tag=tag)
     return 0
 
 
@@ -765,8 +795,10 @@ def after(name, result, call=api, run_git=git, query=graphql):
     """Reports the job `name` that ran after the summary, which concluded `result` (`needs.<name>.result`): one
     issue for it while it fails, closed by its next success. Writes only where the summary would."""
     env = os.environ
-    prefix = WRITING_REFS.get(env.get("GITHUB_REF"), PREFIX)
-    writes = env.get("GITHUB_REF") in WRITING_REFS and env.get("DRY_RUN") == "false" and env.get("PARTIAL") != "true"
+    resolved = writing_prefix(env.get("GITHUB_REF"))
+    prefix = resolved or PREFIX
+    writes = resolved is not None and env.get("DRY_RUN") == "false" and env.get("PARTIAL") != "true"
+    tag = green_tag_for()
     run_url = f"{env.get('GITHUB_SERVER_URL', 'https://github.com')}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}"
     commit = env["COMMIT"]
     open_issues = {issue["title"]: issue["number"]
@@ -781,8 +813,8 @@ def after(name, result, call=api, run_git=git, query=graphql):
         unfinished = [(name, result, steps, "nothing was published, so no Nightly follows")]
         fixes = fixes_after(commit, {leg_title(name, prefix)} - open_issues.keys(), call, query, run_git)
         actions = plan(commit, run_url, [], unfinished, set(), set(), False, open_issues,
-                       suspects(commit, run_git), fixes, prefix=prefix)
-    text = render(actions, writes)
+                       suspects(commit, run_git, tag=tag), fixes, prefix=prefix, tag=tag)
+    text = render(actions, writes, tag=tag)
     print(text)
     if env.get("GITHUB_STEP_SUMMARY"):
         with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:

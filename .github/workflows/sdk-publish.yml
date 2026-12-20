@@ -1,22 +1,5 @@
 name: sdk publish
-# The mod SDK's one publish step (docs/release-flow.md "Mod SDK"; design: /box/shared/sdk-lead/design.md §3): the
-# release `sdk-<sha>` from the packing legs of prebuilt-game-build.yml in the caller's run (their `sdk-leg-*`
-# artifacts). Only `publish` may write; the jobs that read the legs' output have `contents: read`. Called by the daily run
-# after a green summary (daily.yml, sdk-publish), by a Dev build beside its game legs (nightly-build.yml kind dev) and
-# by prebuilt-game.yml's hand dispatch.
-# - `index` (no secrets): gathers every leg's assets once, after checking that each copy of the build data and the
-#   surface is the same (tools/prebuilt_game.py gather), compares the surface with the SDK published before it on
-#   this commit's history (sunrise-stage surface-diff), adds the API source the Linux leg built and checked
-#   (tools/sdk_api_source.py, artifact sdk-api-source), and writes
-#   sdk.json over every asset (prebuilt_game.py index).
-# - `sign` is the only job with the release key, and only on main or release/26.3 with `publish` set (the `release` environment):
-#   it checks out nothing but tools/ci/sign_release.sh, which hashes the assets and signs SHA256SUMS for the tag
-#   `sdk-<sha>`, so the signature never passes for a game release (sunrise-release-sign: sdk_digest), and refuses a
-#   commit that is not on its branch. Any other run signs with a throwaway key.
-# - `publish` checks the signature as the launcher does (tools/ci/nightly.py verify-sums) and that the release holds
-#   exactly the assets a Nightly needs (tools/ci/nightly.py sdk-assets), then creates `sdk-<sha>`: only on main or
-#   release/26.3 with `publish` set. Any other branch's run, or a dry run, publishes nothing. With `draft` (a Dev
-#   build) the release is a draft: nothing public changes until promote-dev.yml makes it public.
+# Signs and publishes sdk-<sha> from prebuilt-game-build.yml leg artifacts on authorized release branches.
 on:
   workflow_call:
     inputs:
@@ -25,7 +8,7 @@ on:
         type: string
         required: true
       publish:
-        description: Sign with the release key and create sdk-<sha> (on main or release/26.3 only); otherwise a throwaway key, nothing published
+        description: Sign with the release key and create sdk-<sha> on an authorized branch; otherwise sign with a throwaway key and publish nothing
         type: boolean
         default: false
       draft:
@@ -59,22 +42,23 @@ jobs:
     outputs:
       publish: ${{ steps.authorize.outputs.publish == 'true' && (inputs.draft || vars.RELEASES_PAUSED != '1') && 'true' || 'false' }}
       paused: ${{ steps.authorize.outputs.publish == 'true' && !inputs.draft && vars.RELEASES_PAUSED == '1' && 'true' || 'false' }}
-      branch: ${{ steps.ref.outputs.branch }}
+      branch: ${{ steps.authorize.outputs.branch }}
+      target: ${{ steps.authorize.outputs.target }}
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: tools/release_train.py
+          sparse-checkout: |
+            tools/release_train.py
+            crates/sunrise-core/src/version.rs
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - id: ref
-        run: |
-          if [ "$GITHUB_REF" = refs/heads/main ]; then echo "branch=main"; else echo "branch="; fi >> "$GITHUB_OUTPUT"
       - id: authorize
         env:
           DRY_INPUT: ${{ !inputs.publish }}
         run: python3 tools/release_train.py authorize --publish-kind sdk --dry-run "$DRY_INPUT"
 
   index:
+    needs: authorize
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -82,8 +66,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # The history, to find the SDK published before this one on it: its commits and trees, without the older
-          # files' contents, which Git fetches if a step reads one (the change notes `git archive` takes).
+          # History without file blobs; git archive fetches change notes on demand.
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -94,11 +77,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ steps.rust.outputs.version }}
-      # As the legs' caches: main's runs save it, every branch restores it.
+      # Scoped per Minecraft target and saved only on authorized branches.
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: sdk-publish
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: sdk-publish-${{ needs.authorize.outputs.target }}
+          save-if: ${{ needs.authorize.outputs.branch != '' }}
       # Each leg's assets in a folder of its own (sdk-leg-<leg>), so a file two legs both made is seen, not
       # overwritten. Only the legs' artifacts: never this workflow's own from an earlier attempt.
       - uses: actions/download-artifact@v4
@@ -199,8 +182,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-    # The key's only job, and only for a publishing run on main or release/26.3: sign_release.sh hashes the assets and signs with the
-    # runner's OpenSSL, never running what the legs built.
+    # Only job with the release signing key; signs assets via OpenSSL without executing leg outputs.
     environment: ${{ needs.authorize.outputs.publish == 'true' && 'release' || '' }}
     steps:
       - uses: actions/checkout@v4
@@ -211,13 +193,18 @@ jobs:
           # The history without its files' contents: enough for the check below.
           fetch-depth: 0
           filter: blob:none
-      # Where the key is: whatever the caller says, the real key signs only a commit of the branch it runs on.
+      # Real signing requires the commit on this branch with version.rs matching the authorized target.
       - name: The commit is on its branch
         if: ${{ needs.authorize.outputs.publish == 'true' }}
+        env:
+          TARGET: ${{ needs.authorize.outputs.target }}
         run: |
           git fetch -q --no-tags --filter=blob:none origin "+refs/heads/$GITHUB_REF_NAME:refs/remotes/origin/$GITHUB_REF_NAME"
           git merge-base --is-ancestor "$COMMIT" "refs/remotes/origin/$GITHUB_REF_NAME" \
             || { echo "::error::$COMMIT is not on $GITHUB_REF_NAME: its SDK is not signed"; exit 1; }
+          src=$(git show "$COMMIT:crates/sunrise-core/src/version.rs") \
+            || { echo "::error::refused: could not read $COMMIT:crates/sunrise-core/src/version.rs"; exit 1; }
+          python3 -c 'import re, sys; sha, expected = sys.argv[1], sys.argv[2]; m = re.search("^pub const VERSION_ID: [^=]+= \"([^\"]+)\";$", sys.stdin.read(), re.M); actual = m.group(1) if m else ""; sys.exit(0 if expected and actual == expected else f"::error::refused: commit {sha} targets Minecraft {actual!r}, expected {expected!r}")' "$COMMIT" "$TARGET" <<< "$src"
       - uses: actions/download-artifact@v4
         with:
           name: sdk-release
@@ -249,6 +236,10 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write  # the sdk-<sha> release
+    concurrency:
+      group: sdk-release-write-${{ inputs.commit }}
+      cancel-in-progress: false
+      queue: max
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}

@@ -94,6 +94,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.commit || github.sha }}
+      - name: Read game version
+        id: game-version
+        run: python3 -c 'import json; print("version=" + json.load(open("research-lock.json"))["minecraft"]["version"])' >> "$GITHUB_OUTPUT"
       - name: Choose build parallelism
         run: echo "CARGO_BUILD_JOBS=$(python3 tools/ci/cargo_jobs.py --job-mib 4096)" | tee -a "$GITHUB_ENV"
       - name: Self-hosted image headers or rootless fallback
@@ -131,7 +134,7 @@ jobs:
           trap 'rm -rf "$scratch"' EXIT
           command -v valgrind > /dev/null || echo "::warning::no valgrind on this runner: instructions and allocations are not measured"
           python3 tools/hot_paths.py measure --game "$target/release/sunrise-hot-paths-game" \
-            --resources "$PWD/.local/sunrise-client/26.3" --work "$scratch" \
+            --resources "$PWD/.local/sunrise-client/${{ steps.game-version.outputs.version }}" --work "$scratch" \
             --commit "$(git rev-parse HEAD)" --host dyna-medium --run "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" \
             --out "$RUNNER_TEMP/hot-paths.json" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4

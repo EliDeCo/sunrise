@@ -65,11 +65,24 @@ sys.path.insert(0, str(ROOT))
 from tools import release_train as train
 from tools.ci import nightly_set as ns
 
-DATED = re.compile(r"^nightly-(\d{4}-\d{2}-\d{2})$")
-TITLE_DATE = re.compile(r"Nightly (\d{4}-\d{2}-\d{2})")
+_MC = train.MC_VERSION
+DATED = re.compile(rf"^nightly-(?:({_MC})-)?(\d{{4}}-\d{{2}}-\d{{2}})$", re.ASCII)
+TITLE_DATE = re.compile(rf"Nightly (?:({_MC}) )?(\d{{4}}-\d{{2}}-\d{{2}})", re.ASCII)
 SOURCE_TAG = "nightly-source/"
 # Load from the trusted workflow checkout before pick() switches to a possibly older green tree.
 SUNRISE_PLAYERS = Path(__file__).with_name("nightly-players.md").read_text().strip()
+
+
+def _active_target(ref: str | None = None, *, commit: str | None = None) -> str:
+    actual = train.version_id(commit)
+    active_ref = os.environ.get("GITHUB_REF", "") if ref is None else ref
+    parsed = train.parse_branch_ref(active_ref)
+    if parsed is not None and parsed[0] != "main" and parsed[1] != actual:
+        raise SystemExit(
+            f"::error::refused: ref {active_ref!r} targets Minecraft {parsed[1]}, "
+            f"but {train.VERSION_RS} declares {actual}"
+        )
+    return actual
 
 
 @dataclass
@@ -116,17 +129,19 @@ def source_line(today: str, sha: str) -> str:
 
 
 def notes(today: str, chosen: Ref, main: Ref, picked: list[dict], left_out: list[str], merged: list[dict],
-          issues: list[str]) -> str:
+          issues: list[str], *, target: str | None = None, versioned: bool | None = None) -> str:
     """A nightly's notes: what reached main since the previous nightly (New, Fixed, as a release's notes), then the
     reviewers' picks, the known issues and the thanks."""
     shown = [pr for pr in merged if pr["paths"] and "skip-release" not in pr["labels"]]
     new = [pr for pr in shown if "feature" in pr["labels"]]
     fixed = [pr for pr in shown if "feature" not in pr["labels"]]
-    built = f"main ({main.sha[:7]})" + (f" with {len(picked)} pull requests merged in" if picked else "")
+    built = f"{main.name} ({main.sha[:7]})" + (f" with {len(picked)} pull requests merged in" if picked else "")
+    headline = (f"Nightly {today} · {chosen.sha[:7]}" if target is None and versioned is None
+                else train.build_title("nightly", today, chosen.sha, target=target, versioned=versioned))
     # The banner first: people who land on the Nightly ran its game zip for the launcher (a player, 2026-10-30).
     fork = train.REPO == "sunrise-org/sunrise"
     parts = [SUNRISE_PLAYERS if fork else train.PLAYERS,
-             f"Nightly {today} · {chosen.sha[:7]}: {built}, built from `{chosen.name}` ({chosen.sha}).",
+             f"{headline}: {built}, built from `{chosen.name}` ({chosen.sha}).",
              source_line(today, chosen.sha)]
     if not fork:
         parts.append(PLAYERS)
@@ -192,10 +207,15 @@ def stop(repo: str, issue: str, text: str) -> None:
     sys.exit(1)
 
 
-def build_set(main: Ref, prs: list[dict], left_out: list[str], today: str, force: bool, dry_run: bool) -> None:
-    """main + the set, merged with git only (nightly_set.assemble), pushed as nightly/build-<date>-<n>."""
+def build_set(main: Ref, prs: list[dict], left_out: list[str], today: str, force: bool, dry_run: bool,
+              *, target: str | None = None, branch: str | None = None) -> None:
+    """main + the set, merged with git only (nightly_set.assemble), pushed as nightly/build-[<mc>-]<date>-<n>."""
     repo, issue = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("NIGHTLY_ISSUE", "")
     token, event = os.environ.get("GH_TOKEN", ""), os.environ.get("GITHUB_EVENT_NAME", "")
+    actual = _active_target() if target is None else train._resolve_target(target)
+    versioned = train.use_versioned_tags(actual)
+    rolling_tag = train.channel_tag("nightly", actual, versioned=versioned)
+    active_branch = branch or main.name
     patterns = ns.guarded_patterns(Path(ns.CODEOWNERS).read_text() if Path(ns.CODEOWNERS).exists() else "")
     gone = set(ns.fetch_heads([(e["number"], e["head"]) for e in prs]))
     kept = []
@@ -214,7 +234,7 @@ def build_set(main: Ref, prs: list[dict], left_out: list[str], today: str, force
         stop(repo, asked_in, f"the build stopped: {c.text()}")
     if repo == "sunrise-org/sunrise" and sha != main.sha:
         stop(repo, issue, f"the build stopped: final source {sha} is not the gate-checked main commit.")
-    previous = git("ls-remote", "--tags", "origin", "refs/tags/nightly").split("\t")[0] or None
+    previous = git("ls-remote", "--tags", "origin", f"refs/tags/{rolling_tag}").split("\t")[0] or None
     build = force or previous != sha
     # A game build is never published without its SDK, published first on the same commit (owner, 2026-11-17).
     sdk = repo != "sunrise-org/sunrise" or sdk_ready(sha)
@@ -234,17 +254,18 @@ def build_set(main: Ref, prs: list[dict], left_out: list[str], today: str, force
             # The workflow cleans this isolated ref even if pick fails after pushing it.
             name = f"nightly/dry-run-{run}-{attempt}"
         else:
-            done = ns.builds_today(today)
+            done = ns.builds_today(today, target=actual) if versioned else ns.builds_today(today)
             if len(done) >= ns.MAX_BUILDS_PER_DAY and event != "schedule" and os.environ.get("NIGHTLY_URGENT") != "true":
                 stop(repo, issue, f"{len(done)} Nightly builds today already, the most a day takes: the next scheduled "
                                   "one (20:17 UTC) builds the set.")
-            name = ns.next_build(today, done)
+            name = ns.next_build(today, done, target=actual) if versioned else ns.next_build(today, done)
         if not ns.push(sha, name, token):
             stop(repo, issue, f"could not push {name}")
-        record = {"ref": name, "sha": sha, "main": main.sha, "at": dt.datetime.now(dt.timezone.utc).isoformat(
-            timespec="seconds"), "event": event, "dry_run": dry_run, "run": os.environ.get("GITHUB_RUN_ID", ""),
-            "prs": [{k: e[k] for k in ("number", "head", "title", "author", "asked_by")} for e in kept],
-            "left_out": left_out}
+        record = {"ref": name, "sha": sha, "main": main.sha, "target": actual, "tag": rolling_tag,
+                  "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "event": event,
+                  "dry_run": dry_run, "run": os.environ.get("GITHUB_RUN_ID", ""),
+                  "prs": [{k: e[k] for k in ("number", "head", "title", "author", "asked_by")} for e in kept],
+                  "left_out": left_out}
         if not dry_run:
             ns.update_state(lambda st, builds: (st, builds + json.dumps(record) + "\n", f"build {name}"), token)
     chosen = Ref(name, sha, dt.datetime.now(dt.timezone.utc))
@@ -254,9 +275,15 @@ def build_set(main: Ref, prs: list[dict], left_out: list[str], today: str, force
         older = [c for c in remote_refs(f"refs/tags/{SOURCE_TAG}*").values() if c != sha and is_ancestor(c, sha)]
         previous = max(older, key=lambda c: int(git("rev-list", "--count", c)), default=None)
     with open("nightly-notes.md", "w") as f:
-        f.write(notes(today, chosen, main, kept, left_out, merged_since(previous, main.sha), train.known_issues()))
-    output(build=str(build).lower(), sha=sha, short=sha[:7], source=name, date=today, version=f"nightly-{today}",
-           nightly=f"{today} {sha[:7]}", source_tag=source_tag(today, sha), sdk=str(sdk).lower())
+        f.write(notes(today, chosen, main, kept, left_out, merged_since(previous, main.sha), train.known_issues(),
+                      target=actual, versioned=versioned))
+    build_id = train.build_tag("nightly", today, sha, target=actual, versioned=versioned)
+    title = train.build_title("nightly", today, sha, target=actual, versioned=versioned)
+    version_label = train.build_version_label("nightly", today, target=actual, versioned=versioned)
+    nightly_label = train.build_nightly_label(today, sha, target=actual, versioned=versioned)
+    output(build=str(build).lower(), sha=sha, short=sha[:7], source=name, date=today, version=version_label,
+           nightly=nightly_label, source_tag=source_tag(today, sha), sdk=str(sdk).lower(), tag=rolling_tag,
+           sign_for=rolling_tag, also_for=build_id, title=title, target=actual, branch=active_branch)
     print(f"{'build' if build else 'skip (unchanged since the last nightly)'}: {name} {sha}, main {main.sha[:7]}"
           + "".join(f" + #{e['number']}" for e in kept))
 
@@ -617,7 +644,8 @@ def download_release_by_id(release_id: int, dest: Path, patterns: tuple[str, ...
     return release
 
 
-def _parse_recovery_bundle(raw: bytes, release_id: int, tag: str, *, require_v2_sig: bool = False) -> dict[str, bytes]:
+def _parse_recovery_bundle(raw: bytes, release_id: int, tag: str, *, require_v2_sig: bool = False,
+                           require_sdk_index: bool = True) -> dict[str, bytes]:
     """Validate and decode a `sunrise-attach-recovery.json` payload."""
     try:
         doc = json.loads(raw)
@@ -639,7 +667,11 @@ def _parse_recovery_bundle(raw: bytes, release_id: int, tag: str, *, require_v2_
     unexpected = sorted(set(files_map) - RECOVERY_META_FILES)
     if unexpected:
         raise SystemExit(f"::error::recovery bundle contains disallowed files: {', '.join(unexpected)}")
-    required = {"SHA256SUMS", "SHA256SUMS.sig"} | ({"SHA256SUMS.v2.sig"} if require_v2_sig else set())
+    required = (
+        {"SHA256SUMS", "SHA256SUMS.sig"}
+        | ({SDK_INDEX} if require_sdk_index else set())
+        | ({"SHA256SUMS.v2.sig"} if require_v2_sig else set())
+    )
     missing = sorted(required - set(files_map))
     if missing:
         raise SystemExit(f"::error::recovery bundle missing required files: {', '.join(missing)}")
@@ -852,7 +884,8 @@ def recover_release_dir(folder: Path, release_id: int, tag: str, *, sign_for: st
         raw_bundle = recovery_path.read_bytes()
     except OSError as error:
         raise SystemExit(f"::error::invalid recovery bundle {ATTACH_RECOVERY_ASSET}: {error}")
-    decoded = _parse_recovery_bundle(raw_bundle, release_id, tag, require_v2_sig=bool(also_for))
+    # recover_release_dir cryptographically verifies SHA256SUMS (including sdk.json on disk or in the bundle).
+    decoded = _parse_recovery_bundle(raw_bundle, release_id, tag, require_v2_sig=bool(also_for), require_sdk_index=False)
 
     with tempfile.TemporaryDirectory() as directory:
         staged = Path(directory)
@@ -1177,24 +1210,29 @@ def require_sdk(sha: str, drafts: bool = False, allow_without_macos: bool | None
             published_index(sha, allow_without_macos=allow_without_macos)
 
 
-def green_base(repo: str, issue: str) -> Ref:
-    """NIGHTLY_BASE, else a green main commit (the dyna-checks gate on Sunrise, the green daily tag elsewhere)."""
+def green_base(repo: str, issue: str, *, target: str | None = None, branch: str | None = None) -> Ref:
+    """NIGHTLY_BASE, else a green base commit (channel_head on Sunrise, daily-green elsewhere)."""
     explicit = os.environ.get("NIGHTLY_BASE", "").strip()
+    exception = os.environ.get("NIGHTLY_EXCEPTION", "").strip()
+    daily_run = os.environ.get("NIGHTLY_DAILY_RUN", "").strip()
     if repo == "sunrise-org/sunrise":
-        sha = train.channel_head("nightly", explicit, os.environ.get("NIGHTLY_EXCEPTION", "").strip(),
-                                 os.environ.get("NIGHTLY_DAILY_RUN", "").strip())
+        if branch is None and target is None:
+            sha = train.channel_head("nightly", explicit, exception, daily_run)
+        else:
+            sha = train.channel_head("nightly", explicit, exception, daily_run, branch=branch, target=target)
     else:
-        sha = explicit or train.daily_green_commit()
+        sha = explicit or train.daily_green_commit(target)
         if not sha:
             stop(repo, issue, "the build stopped: no fully green daily run yet.")
-        if not is_ancestor(sha, "refs/remotes/origin/main"):
-            stop(repo, issue, f"the build stopped: {sha[:9]} is not on main.")
+        check_branch = branch or "main"
+        if not is_ancestor(sha, f"refs/remotes/origin/{check_branch}"):
+            stop(repo, issue, f"the build stopped: {sha[:9]} is not on {check_branch}.")
         sha = git("rev-parse", sha)
-    return Ref("main", sha, dt.datetime.fromisoformat(git("show", "-s", "--format=%cI", sha)))
+    return Ref(branch or "main", sha, dt.datetime.fromisoformat(git("show", "-s", "--format=%cI", sha)))
 
 
 def require_ref(kind: str) -> None:
-    """A real run publishes `kind` only from a ref that may (release_train.PUBLISHES); a dry run from any."""
+    """A real run publishes `kind` only from a ref that may; a dry run from any."""
     if os.environ.get("DRY_RUN") != "true":
         train.require_ref(os.environ.get("GITHUB_REF", ""), kind)
 
@@ -1209,20 +1247,26 @@ def pick(force: bool) -> None:
         if not dry_run:
             stop(repo, issue, "the build stopped: RELEASES_PAUSED is set (pass force=true to override for Nightly).")
         print("::warning::RELEASES_PAUSED is set: a real non-forced Nightly would stop here")
+    actual = _active_target()
+    versioned = train.use_versioned_tags(actual)
+    rolling_tag = train.channel_tag("nightly", actual, versioned=versioned)
+    parsed_ref = train.parse_branch_ref(os.environ.get("GITHUB_REF", ""))
+    branch = f"{parsed_ref[0]}/{parsed_ref[1]}" if parsed_ref and parsed_ref[0] == "nightly" else "main"
     refs = ["+refs/heads/main:refs/remotes/origin/main"]
-    # A new repository has no Nightly yet. Only fetch the tag when the remote advertises it;
-    # main's fetch and every network error still fail normally.
-    if git("ls-remote", "--tags", "origin", "refs/tags/nightly").strip():
-        refs.append("+refs/tags/nightly:refs/tags/nightly")
+    if branch != "main":
+        refs.append(f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+    if git("ls-remote", "--tags", "origin", f"refs/tags/{rolling_tag}").strip():
+        refs.append(f"+refs/tags/{rolling_tag}:refs/tags/{rolling_tag}")
     git("fetch", "--quiet", "origin", *refs)
     today = dt.datetime.now(dt.timezone.utc).date().isoformat()
-    main = green_base(repo, issue)
+    main = (green_base(repo, issue) if branch == "main" and actual == train.LEGACY_GAME_LINE
+            else green_base(repo, issue, target=actual, branch=branch))
     if repo == "sunrise-org/sunrise":
         if os.environ.get("NIGHTLY_PRS", "").strip():
             stop(repo, issue, "Sunrise Nightlies require a gate-checked main commit, not PR picks")
-        return build_set(main, [], [], today, force, dry_run)
+        return build_set(main, [], [], today, force, dry_run, target=actual, branch=branch)
     if spec := os.environ.get("NIGHTLY_PRS", "").strip():  # a dry run's own set; the saved one stays
-        return build_set(main, requested(spec, ns.lookup(repo)), [], today, force, dry_run)
+        return build_set(main, requested(spec, ns.lookup(repo)), [], today, force, dry_run, target=actual, branch=branch)
     state, _, _ = ns.load_state()
     prs, left_out = state.get("prs", []), []
     if prs and os.environ.get("GITHUB_EVENT_NAME") == "schedule" and not dry_run:
@@ -1236,45 +1280,46 @@ def pick(force: bool) -> None:
                 return None
             return {**st, "prs": kept}, builds, "the scheduled nightly drops the merged, closed and refused"
         prs = ns.update_state(fresh, token).get("prs", [])
-    build_set(main, prs, left_out, today, force, dry_run)
+    build_set(main, prs, left_out, today, force, dry_run, target=actual, branch=branch)
 
 
 def pick_dev() -> None:
-    """A Dev build (release.yml kind dev, docs/release-flow.md "Dev"): a commit of main or dev/<target> that
-    recognizes the Dev version prefix and passed the gate. It builds alone: no picks, build branch, nightly-state
-    record or daily cap. Its SDK is built and published in the same run (nightly-build.yml `sdk`), before its game
-    is signed. If dev-<date>-<short> already has a release, skip it (a tag is never replaced)."""
+    """A Dev build on main or dev/<target>, emitted as legacy or versioned dev-[<mc>-]<date>-<short>."""
     require_ref("dev")
-    branch = train.dev_branch(os.environ.get("GITHUB_REF", ""))
+    actual = _active_target()
+    versioned = train.use_versioned_tags(actual)
+    branch = train.dev_branch(os.environ.get("GITHUB_REF", ""), target=actual)
     git("fetch", "--quiet", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
     dry_run = os.environ.get("DRY_RUN") == "true"
     sha = train.channel_head("dev", os.environ.get("NIGHTLY_BASE", "").strip(), branch=branch)
     today = dt.datetime.now(dt.timezone.utc).date().isoformat()
-    tag = train.build_tag("dev", today, sha)
+    tag = train.build_tag("dev", today, sha, target=actual, versioned=versioned)
+    sign_for = train.channel_tag("dev", actual, versioned=versioned)
+    title = train.build_title("dev", today, sha, target=actual, versioned=versioned)
+    version_label = train.build_version_label("dev", today, target=actual, versioned=versioned)
+    nightly_label = train.build_nightly_label(today, sha, target=actual, versioned=versioned)
     # A tag is never replaced: skip a published build of the same commit on the same day (a dry run still builds).
     build = dry_run or not gh("release", "view", tag, "--json", "tagName", check=False)
     with open("nightly-notes.md", "w") as f:
-        f.write(f"Dev {today} · {sha[:7]}: {branch} at {sha}, built to test it after merge.\n\n"
+        f.write(f"{title}: {branch} at {sha}, built to test it after merge.\n\n"
                 "Starting with Sunrise Launcher 1.1.3, install Dev builds by exact tag "
                 f"(`sunrise-launcher install {tag}`); until then, download and verify the release assets by hand. "
                 f"Run `sunrise-release-sign verify --tag {tag} --signature SHA256SUMS.v2.sig <folder>`. "
                 f"The matching SDK is `sdk-{sha}`.\n\n{train.DISCLAIMER}\n")
-    output(build=str(build).lower(), sha=sha, short=sha[:7], source=branch, date=today, version=f"dev-{today}",
-           nightly=f"{today} {sha[:7]}", source_tag="", tag=tag)
+    output(build=str(build).lower(), sha=sha, short=sha[:7], source=branch, date=today, version=version_label,
+           nightly=nightly_label, source_tag="", tag=tag, sign_for=sign_for, also_for=tag, title=title,
+           target=actual, branch=branch)
     print(f"{'build' if build else f'skip ({tag} is already published)'}: {tag} {sha}")
 
 
 def pick_stable() -> None:
-    """A stable release (docs/release-flow.md "Release branches"): NIGHTLY_BASE, the full SHA approved in the
-    release-candidate check, which must be the release branch's head with a real daily run that passed every leg on
-    it (release_train.release_head), with its SDK published first, built alone and published as
-    `<target>-<RELEASE_VERSION>`, which a real run must name (26.3-0.1.0 first; a dry run defaults to the next patch).
-    RELEASES_PAUSED and an open release-blocker hold it, as they hold the Nightly; a dry run only warns, and takes any
-    NIGHTLY_BASE while the branch does not exist yet. The publish job checks it all again (reserve_stable_tag)."""
+    """A stable release on release/<target>, published as <target>-<semver>."""
     require_ref("stable")
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     if break_glass_present():
         stop(repo, "", "the release stopped: break-glass releases are disabled; run a full daily")
+    actual = _active_target()
+    rel_branch = train.release_branch_for(actual)
     git("fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main")
     dry_run = os.environ.get("DRY_RUN") == "true"
     held = (["RELEASES_PAUSED is set"] if os.environ.get("RELEASES_PAUSED") == "1" else []) + [
@@ -1296,11 +1341,9 @@ def pick_stable() -> None:
         stop(repo, "", "the release stopped: a real stable release names its version (`release_version`, 0.1.0 first), "
                        "as approved in the release-candidate check.")
     tags = train.origin_tags()
-    wanted = f"{train.TARGET}-{version}"
+    wanted = f"{actual}-{version}"
     own = wanted if version and tags.get(wanted) == sha else ""
-    tag = train.next_stable_tag(tags, version=version, own=own)
-    # The release it follows, the one parent every stable check compares with: an orphan stable tag above it stops a
-    # real release here, before anything is built or signed.
+    tag = train.next_stable_tag(tags, target=actual, version=version, own=own)
     if dry_run:
         try:
             parent = stable_parent(tag, verify=True)
@@ -1314,22 +1357,22 @@ def pick_stable() -> None:
             stop(repo, "", f"the release stopped: {wrong}.")
         print(f"::warning::a real release would stop here: {wrong}")
     today = dt.datetime.now(dt.timezone.utc).date().isoformat()
-    parts = [f"Sunrise {tag}: the stable release for Minecraft {train.TARGET}, commit {sha} of "
-             f"`{train.RELEASE_BRANCH}`. sunrise-source.tar.gz is its tree; native mods built for it pin that commit, "
+    parts = [f"Sunrise {tag}: the stable release for Minecraft {actual}, commit {sha} of "
+             f"`{rel_branch}`. sunrise-source.tar.gz is its tree; native mods built for it pin that commit, "
              f"and its SDK is the release sdk-{sha}."]
     if parent:
         picked = git("log", "--reverse", "--format=- %s", f"{parent.sha}..{sha}")
         parts.append(f"### Since {parent.tag}\n" + (picked or "No change since then."))
     else:
-        parts.append(f"The first stable release for Minecraft {train.TARGET}: what the Nightly of this commit holds.")
+        parts.append(f"The first stable release for Minecraft {actual}: what the Nightly of this commit holds.")
     if issues := train.known_issues():
         parts.append("### Known issues\n" + "\n".join(issues))
     parts.append(train.DISCLAIMER)
     with open("nightly-notes.md", "w") as f:
         f.write("\n\n".join(parts) + "\n")
-    output(build="true", sha=sha, short=sha[:7], source=train.RELEASE_BRANCH, date=today, version=tag, nightly="",
-           source_tag="", tag=tag, sdk=str(sdk).lower(),
-           parent_sha=parent.sha if parent else "", parent_tag=parent.tag if parent else "")
+    output(build="true", sha=sha, short=sha[:7], source=rel_branch, date=today, version=tag, nightly="",
+           source_tag="", tag=tag, sign_for=tag, also_for=tag, title="", target=actual, branch=rel_branch,
+           sdk=str(sdk).lower(), parent_sha=parent.sha if parent else "", parent_tag=parent.tag if parent else "")
     print(f"build: {tag} {sha}")
 
 
@@ -1337,23 +1380,21 @@ def pick_stable() -> None:
 RELEASE_FILE = "sunrise-release.json"
 
 
-def stable_parent(tag: str = "", verify: bool = True) -> train.Release | None:
-    """The newest published (not draft, not pre-release) stable release on the target before `tag`, or the newest
-    without one: the one parent every stable check compares with (stable-mod-api, the break-glass rules, the legs a
-    break-glass daily runs). Refuses while a stable tag above it, other than `tag`, has no published release (a
-    failed publish's reservation, or one pushed by hand): the next version would be judged against the wrong
-    release. Its commit is fetched, so a shallow checkout can diff against it. With `verify` (every caller but tests),
-    the commit its tag names must be the one its own signed sunrise-release.json names: a
-    tag moved since the release was published refuses."""
-    bound = train.stable_version(tag)[1] if tag else None
+def stable_parent(tag: str = "", verify: bool = True, *, target: str | None = None) -> train.Release | None:
+    """The newest published stable release on `target` before `tag`, or the newest without one."""
+    parsed_tag = train.stable_version(tag) if tag else None
+    if tag and not parsed_tag:
+        raise SystemExit(f"::error::refused: {tag} is not a valid stable tag")
+    actual = train._resolve_target(target) if target is not None else (parsed_tag[0] if parsed_tag else _active_target())
+    bound = parsed_tag[1] if parsed_tag else None
     published = {release["tag_name"]: release for release in published_releases() if not release["prerelease"]
-                 and (found := train.stable_version(release["tag_name"])) and found[0] == train.TARGET}
+                 and (found := train.stable_version(release["tag_name"])) and found[0] == actual}
     newest = max((name for name in published if bound is None or train.stable_version(name)[1] < bound),
                  key=train.stable_key, default=None)
     floor = train.stable_version(newest)[1] if newest else None
     tags = train.origin_tags()
     unpublished = sorted(name for name in tags if name != tag and name not in published
-                         and (found := train.stable_version(name)) and found[0] == train.TARGET
+                         and (found := train.stable_version(name)) and found[0] == actual
                          and (floor is None or found[1] > floor))
     if unpublished:
         raise SystemExit(f"::error::refused: {', '.join(unpublished)} {'is a tag' if len(unpublished) == 1 else 'are tags'} "
@@ -1373,19 +1414,20 @@ def stable_parent(tag: str = "", verify: bool = True) -> train.Release | None:
 
 
 def stable_step(tag: str, parent: train.Release | None) -> str:
-    """Why `tag` can't follow `parent` (the newest published stable release before it), or "": the first release is
-    0.1.0, a patch keeps the major and minor, a minor resets the patch, a major resets both."""
-    version = train.stable_version(tag)[1]
-    if parent and version <= train.stable_version(parent.tag)[1]:
-        return f"{tag} is not newer than {parent.tag}"
-    if not parent:
-        return "" if version == train.FIRST_STABLE else (
-            f"the first stable release on {train.TARGET} is {train.TARGET}-0.1.0, not {tag}")
-    major, minor, patch = train.stable_version(parent.tag)[1]
-    if version[:2] == (major, minor) or (version[0] == major and version[2] == 0) or version[1:] == (0, 0):
-        return ""
-    return (f"{tag} does not follow {parent.tag}: a patch keeps {major}.{minor}, a minor is {major}.N.0 and a major "
-            "N.0.0")
+    """Why `tag` can't follow `parent`, or "" when the semver step is valid for `tag`'s target."""
+    actual, version = train.stable_version(tag)
+    if parent:
+        parent_target, (major, minor, patch) = train.stable_version(parent.tag)
+        if parent_target != actual:
+            return f"{tag} does not match parent target {parent_target}"
+        if version <= (major, minor, patch):
+            return f"{tag} is not newer than {parent.tag}"
+        if version[:2] == (major, minor) or (version[0] == major and version[2] == 0) or version[1:] == (0, 0):
+            return ""
+        return (f"{tag} does not follow {parent.tag}: a patch keeps {major}.{minor}, a minor is {major}.N.0 and a major "
+                "N.0.0")
+    return "" if version == train.FIRST_STABLE else (
+        f"the first stable release on {actual} is {actual}-0.1.0, not {tag}")
 
 
 # The build-data header shared with sunrise_mod_surface::build_data.
@@ -1563,16 +1605,16 @@ def canonical_surface(surface: dict) -> dict:
             for key, value in surface.items()}
 
 
-def stable_mod_api(sha: str, tag: str, notes: Path) -> None:
-    """Compare to the latest published stable release (stable_parent, its tag checked against its signed release
-    file), not sdk.json's previous SDK or a reserved tag; judged by the parent's own sunrise-stage."""
+def stable_mod_api(sha: str, tag: str, notes: Path, *, target: str | None = None) -> None:
+    """Compare to the latest published stable release on `target`, judged by the parent's own sunrise-stage."""
     if break_glass_present():
         raise SystemExit("::error::refused: break-glass releases are disabled")
+    actual = train._resolve_target(target) if target is not None else _active_target()
     parsed = train.stable_version(tag)
-    if not parsed or parsed[0] != train.TARGET:
-        raise SystemExit(f"::error::refused: {tag} is not a stable tag on {train.TARGET}")
+    if not parsed or parsed[0] != actual:
+        raise SystemExit(f"::error::refused: {tag} is not a stable tag on {actual}")
     target, version = parsed
-    parent = stable_parent(tag, verify=True)
+    parent = stable_parent(tag, verify=True, target=actual)
     if wrong := stable_step(tag, parent):
         raise SystemExit(f"::error::refused: {wrong}")
     if parent is None:
@@ -1663,25 +1705,27 @@ def stable_mod_api(sha: str, tag: str, notes: Path) -> None:
     append_mixin_notes(notes, tag, old_tag, old_functions, new_functions)
 
 
-def reserve_stable_tag(sha: str, tag: str) -> None:
-    """Right before a stable release is created, a publish-only retry too: the approved commit is still the release
-    branch's head with its passed daily run (release_head), `tag` still comes next on its target, and the tag is
-    created at that commit in one write, which GitHub refuses when the tag exists. A tag found at another commit is
-    refused, never reused; one already at this commit (an earlier attempt's) is kept."""
-    train.require_ref(os.environ.get("GITHUB_REF", ""), "stable")
+def reserve_stable_tag(sha: str, tag: str, *, target: str | None = None) -> None:
+    """Right before a stable release is created, re-verify release head, parent, step and reserve `tag`."""
+    if target is not None:
+        train.require_ref(os.environ.get("GITHUB_REF", ""), "stable", target=target)
+    else:
+        train.require_ref(os.environ.get("GITHUB_REF", ""), "stable")
     if break_glass_present():
         raise SystemExit("::error::refused: break-glass releases are disabled")
     if os.environ.get("RELEASES_PAUSED") == "1":
         raise SystemExit("::error::refused: RELEASES_PAUSED=1 — cannot publish stable release while releases are paused")
+    actual = train._resolve_target(target) if target is not None else _active_target()
     found = train.stable_version(tag)
-    if not found or found[0] != train.TARGET:
-        raise SystemExit(f"::error::refused: {tag} is not a stable tag on {train.TARGET}")
-    if train.release_head(sha, daily=True) != sha:
+    if not found or found[0] != actual:
+        raise SystemExit(f"::error::refused: {tag} is not a stable tag on {actual}")
+    head = train.release_head(sha, daily=True, target=actual) if target is not None else train.release_head(sha, daily=True)
+    if head != sha:
         raise SystemExit(f"::error::refused: {sha} is no longer the approved release head")
     tags = train.origin_tags()
     # The parent the pick judged it against and its version step again; its surface was checked by the stable-mod-api
     # step just before this.
-    parent = stable_parent(tag, verify=True)
+    parent = stable_parent(tag, verify=True, target=actual)
     found = (parent.tag, parent.sha) if parent else ("", "")
     if found != (os.environ.get("PARENT_TAG", ""), os.environ.get("PARENT_SHA", "")):
         raise SystemExit(f"::error::refused: the parent release changed since the pick ({parent})")
@@ -1690,7 +1734,7 @@ def reserve_stable_tag(sha: str, tag: str) -> None:
     there = tags.get(tag)
     if there and there != sha:
         raise SystemExit(f"::error::refused: the tag {tag} already names {there}, not {sha}")
-    train.next_stable_tag(tags, version=tag.split("-", 1)[1], own=tag if there else "")
+    train.next_stable_tag(tags, target=actual, version=tag.split("-", 1)[1], own=tag if there else "")
     if there:
         print(f"`{tag}` already names {sha[:9]}")
         return
@@ -1703,76 +1747,114 @@ def reserve_stable_tag(sha: str, tag: str) -> None:
     print(f"tagged {sha[:9]} `{tag}`")
 
 
-def rotate() -> None:
-    """The current `nightly` becomes nightly-<its date>, so tonight's can take the tag."""
+def rotate(tag: str | None = None) -> None:
+    """Rotate rolling `tag` (`nightly` or `nightly-<mc>`) to `<tag>-<date>`, leaving other lines untouched."""
     if os.environ.get("RELEASES_PAUSED") == "1" and os.environ.get("FORCE") != "yes":
         raise SystemExit(
             "::error::refused: RELEASES_PAUSED=1 — cannot rotate/publish nightly while releases are paused "
             "(pass force=true to override)"
         )
-    current = gh("release", "view", "nightly", "--json", "name", check=False)
+    if tag is None:
+        rolling_tag = train.channel_tag("nightly", _active_target())
+    else:
+        if not train.NIGHTLY_ROLLING_RE.fullmatch(tag):
+            raise SystemExit(f"::error::refused: --tag must be nightly or nightly-<mc>, not {tag!r}")
+        rolling_tag = tag
+    current = gh("release", "view", rolling_tag, "--json", "name", check=False)
     if not current:
         return
     m = TITLE_DATE.search(json.loads(current)["name"])
-    dated = f"nightly-{m.group(1)}" if m else f"nightly-{dt.date.today() - dt.timedelta(days=1)}"
+    date_str = m.group(2) if m else str(dt.date.today() - dt.timedelta(days=1))
+    dated = f"{rolling_tag}-{date_str}"
     if gh("release", "view", dated, "--json", "tagName", check=False):
         gh("release", "delete", dated, "--cleanup-tag", "--yes")  # a second nightly the same day replaces the first
-    gh("release", "edit", "nightly", "--tag", dated)
-    gh("api", "-X", "DELETE", f"repos/{os.environ['GITHUB_REPOSITORY']}/git/refs/tags/nightly", check=False)
-    print(f"nightly -> {dated}")
+    gh("release", "edit", rolling_tag, "--tag", dated)
+    gh("api", "-X", "DELETE", f"repos/{os.environ['GITHUB_REPOSITORY']}/git/refs/tags/{rolling_tag}", check=False)
+    print(f"{rolling_tag} -> {dated}")
 
 
-def stale(tags: list[dict], today: dt.date, days: int) -> list[str]:
-    """The dated nightly pre-releases older than `days`: never a release, never `nightly` itself."""
+def stale(tags: list[dict], today: dt.date, days: int, *, tag: str | None = None) -> list[str]:
+    """Dated nightly pre-releases older than `days` for rolling `tag` (default legacy `nightly`), never other lines."""
+    if tag is not None:
+        matched_rolling = train.NIGHTLY_ROLLING_RE.fullmatch(tag)
+        if not matched_rolling:
+            raise SystemExit(f"::error::refused: --tag must be nightly or nightly-<mc>, not {tag!r}")
+        wanted_mc = matched_rolling.group(1)
+    else:
+        wanted_mc = None
     cutoff = today - dt.timedelta(days=days)
     return [r["tagName"] for r in tags if r["isPrerelease"] and (m := DATED.match(r["tagName"]))
-            and dt.date.fromisoformat(m.group(1)) < cutoff]
+            and m.group(1) == wanted_mc and dt.date.fromisoformat(m.group(2)) < cutoff]
 
 
-def prune(days: int) -> None:
+def prune(days: int, *, tag: str | None = None) -> None:
+    rolling_tag = train.channel_tag("nightly", _active_target()) if tag is None else tag
     tags = json.loads(gh("release", "list", "--limit", "200", "--json", "tagName,isPrerelease"))
-    for tag in stale(tags, dt.datetime.now(dt.timezone.utc).date(), days):
-        gh("release", "delete", tag, "--cleanup-tag", "--yes")
-        print(f"deleted {tag}")
+    for dated_tag in stale(tags, dt.datetime.now(dt.timezone.utc).date(), days, tag=rolling_tag):
+        gh("release", "delete", dated_tag, "--cleanup-tag", "--yes")
+        print(f"deleted {dated_tag}")
 
 
-DEV = re.compile(r"^dev-(\d{4}-\d{2}-\d{2})-[0-9a-f]{7,40}$")
+DEV = re.compile(rf"^dev-(?:({_MC})-)?(\d{{4}}-\d{{2}}-\d{{2}})-[0-9a-f]{{7,40}}$", re.ASCII)
 
 
-def stale_dev_builds(tags: list[dict], today: dt.date, days: int) -> list[str]:
-    """The Dev pre-releases older than `days`, never the newest one, never a draft (one not yet tested and promoted),
-    never anything not named dev-<date>-<short> (an sdk-<sha> SDK above all)."""
-    dev_builds = [r["tagName"] for r in tags
-                  if r["isPrerelease"] and not r.get("isDraft") and DEV.match(r["tagName"])]
-    if not dev_builds:
-        return []
-    newest = max(dev_builds, key=lambda tag: DEV.match(tag).group(1))
+def stale_dev_builds(tags: list[dict], today: dt.date, days: int, *, target: str | None = None) -> list[str]:
+    """Dev pre-releases older than `days`, keeping the newest published Dev independently per MC line."""
+    if target is not None and not train.MC_VERSION_RE.fullmatch(target):
+        raise SystemExit(f"::error::refused: --target must be a Minecraft version, not {target!r}")
+    by_line: dict[str, list[tuple[str, str]]] = {}
+    for r in tags:
+        if not r["isPrerelease"] or r.get("isDraft"):
+            continue
+        m = DEV.match(r["tagName"])
+        if not m:
+            continue
+        line = m.group(1) or train.LEGACY_GAME_LINE
+        if target is not None and line != target:
+            continue
+        by_line.setdefault(line, []).append((r["tagName"], m.group(2)))
     cutoff = today - dt.timedelta(days=days)
-    return [tag for tag in dev_builds
-            if tag != newest and dt.date.fromisoformat(DEV.match(tag).group(1)) < cutoff]
+    doomed: list[str] = []
+    for entries in by_line.values():
+        newest = max(entries, key=lambda item: item[1])[0]
+        for tag_name, date_str in entries:
+            if tag_name != newest and dt.date.fromisoformat(date_str) < cutoff:
+                doomed.append(tag_name)
+    return doomed
 
 
-def prune_dev(days: int) -> None:
+def prune_dev(days: int, *, target: str | None = None) -> None:
     tags = json.loads(gh("release", "list", "--limit", "200", "--json", "tagName,isPrerelease,isDraft"))
-    for tag in stale_dev_builds(tags, dt.datetime.now(dt.timezone.utc).date(), days):
+    for tag in stale_dev_builds(tags, dt.datetime.now(dt.timezone.utc).date(), days, target=target):
         gh("release", "delete", tag, "--cleanup-tag", "--yes")
         print(f"deleted {tag}")
 
 
-BUILD = re.compile(r"^nightly/build-(\d{4}-\d{2}-\d{2})-(\d+)$")
+BUILD = re.compile(rf"^nightly/build-(?:({_MC})-)?(\d{{4}}-\d{{2}}-\d{{2}})-(\d+)$", re.ASCII)
 
 
-def stale_builds(branches: dict[str, str], published: set[str], today: dt.date, days: int) -> list[str]:
-    """The nightly/build-<date>-<n> branches (name -> commit) to delete: older than `days`, never the newest build,
-    never one whose commit a published nightly release points to, never a branch not named like a build."""
-    builds = {name: sha for name, sha in branches.items() if BUILD.match(name)}
-    if not builds:
-        return []
-    order = lambda name: (BUILD.match(name).group(1), int(BUILD.match(name).group(2)))  # noqa: E731
-    newest = max(builds, key=order)
+def stale_builds(branches: dict[str, str], published: set[str], today: dt.date, days: int,
+                 *, target: str | None = None) -> list[str]:
+    """Build branches older than `days`, keeping the newest per MC line and any published nightly's commit."""
+    if target is not None and not train.MC_VERSION_RE.fullmatch(target):
+        raise SystemExit(f"::error::refused: --target must be a Minecraft version, not {target!r}")
+    by_line: dict[str, dict[str, tuple[str, str, int]]] = {}
+    for name, sha in branches.items():
+        m = BUILD.match(name)
+        if not m:
+            continue
+        line = m.group(1) or train.LEGACY_GAME_LINE
+        if target is not None and line != target:
+            continue
+        by_line.setdefault(line, {})[name] = (sha, m.group(2), int(m.group(3)))
     cutoff = today - dt.timedelta(days=days)
-    return sorted(name for name, sha in builds.items() if name != newest and sha not in published
-                  and dt.date.fromisoformat(BUILD.match(name).group(1)) < cutoff)
+    doomed: list[str] = []
+    for line_builds in by_line.values():
+        newest = max(line_builds, key=lambda name: (line_builds[name][1], line_builds[name][2]))
+        for name, (sha, date_str, _) in line_builds.items():
+            if name != newest and sha not in published and dt.date.fromisoformat(date_str) < cutoff:
+                doomed.append(name)
+    return sorted(doomed)
 
 
 def remote_refs(pattern: str) -> dict[str, str]:
@@ -1788,13 +1870,13 @@ def remote_refs(pattern: str) -> dict[str, str]:
     return refs
 
 
-def prune_builds(days: int) -> None:
-    """Deletes old nightly/build-* branches on origin through the API, one line per deletion (the run summary)."""
+def prune_builds(days: int, *, target: str | None = None) -> None:
+    """Deletes old nightly/build-* branches on origin, protecting commits of every rolling and dated nightly."""
     branches = remote_refs("refs/heads/nightly/build-*")
     tags = {name: sha for name, sha in remote_refs("refs/tags/nightly*").items()
-            if name == "nightly" or DATED.match(name)}
+            if train.NIGHTLY_ROLLING_RE.fullmatch(name) or DATED.match(name)}
     today = dt.datetime.now(dt.timezone.utc).date()
-    doomed = stale_builds(branches, set(tags.values()), today, days)
+    doomed = stale_builds(branches, set(tags.values()), today, days, target=target)
     for name in doomed:
         gh("api", "-X", "DELETE", f"repos/{os.environ['GITHUB_REPOSITORY']}/git/refs/heads/{name}")
         print(f"- deleted `{name}` ({branches[name][:7]})")
@@ -1821,7 +1903,8 @@ def main() -> None:
     picker = sub.add_parser("pick")
     picker.add_argument("--force", action="store_true")
     picker.add_argument("--kind", choices=["nightly", "dev", "stable"], default="nightly")
-    sub.add_parser("rotate")
+    rot = sub.add_parser("rotate")
+    rot.add_argument("--tag", default=None)
     require = sub.add_parser("require-sdk")
     require.add_argument("sha")
     require.add_argument("--draft", action="store_true", help="a draft sdk-<sha> counts (a Dev build's)")
@@ -1893,9 +1976,23 @@ def main() -> None:
     stable_api.add_argument("sha")
     stable_api.add_argument("tag")
     stable_api.add_argument("notes", type=Path)
-    sub.add_parser("prune").add_argument("--days", type=int, default=7)
-    sub.add_parser("prune-dev").add_argument("--days", type=int, default=7)
-    sub.add_parser("prune-builds").add_argument("--days", type=int, default=7)
+    prune_cmd = sub.add_parser("prune")
+    prune_cmd.add_argument("--days", type=int, default=7)
+    prune_cmd.add_argument("--tag", default=None)
+    prune_dev_cmd = sub.add_parser("prune-dev")
+    prune_dev_cmd.add_argument("--days", type=int, default=7)
+    prune_dev_cmd.add_argument("--target", default=None)
+    prune_builds_cmd = sub.add_parser("prune-builds")
+    prune_builds_cmd.add_argument("--days", type=int, default=7)
+    prune_builds_cmd.add_argument("--target", default=None)
+    parse_tag_cmd = sub.add_parser("parse-release-tag")
+    parse_tag_cmd.add_argument("--kind", required=True, choices=["dev", "nightly", "stable"])
+    parse_tag_cmd.add_argument("--tag", required=True)
+    parse_tag_cmd.add_argument("--target", default=None)
+    parse_tag_cmd.add_argument("--date", default="")
+    parse_tag_cmd.add_argument("--short", default="")
+    parse_tag_cmd.add_argument("--commit", default="")
+    parse_tag_cmd.add_argument("--version", default="")
     keep = sub.add_parser("keep-source")
     keep.add_argument("sha")
     keep.add_argument("date")
@@ -1972,15 +2069,24 @@ def main() -> None:
             stable_api.error("sha must be a full lowercase commit SHA")
         stable_mod_api(args.sha, args.tag, args.notes)
     elif args.cmd == "rotate":
-        rotate()
+        rotate(tag=args.tag)
     elif args.cmd == "prune-builds":
-        prune_builds(args.days)
+        prune_builds(args.days, target=args.target)
     elif args.cmd == "prune-dev":
-        prune_dev(args.days)
+        prune_dev(args.days, target=args.target)
+    elif args.cmd == "parse-release-tag":
+        parsed = train.parse_release_tag(
+            args.kind, args.tag, target=args.target, date=args.date,
+            short=args.short, commit=args.commit, version=args.version,
+        )
+        for key, value in parsed.items():
+            print(f"{key}={value}")
+        if os.environ.get("GITHUB_OUTPUT"):
+            output(**parsed)
     elif args.cmd == "keep-source":
         keep_source(args.sha, args.date)
     else:
-        prune(args.days)
+        prune(args.days, tag=args.tag)
 
 
 if __name__ == "__main__":

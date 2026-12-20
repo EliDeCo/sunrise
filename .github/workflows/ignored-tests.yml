@@ -89,6 +89,9 @@ jobs:
           persist-credentials: false
           # The daily run's commit; empty (this event's commit) on a dispatch of this workflow.
           ref: ${{ inputs.commit }}
+      - name: Read game version
+        id: game-version
+        run: python3 -c 'import json; print("version=" + json.load(open("research-lock.json"))["minecraft"]["version"])' >> "$GITHUB_OUTPUT"
       - name: Check Dyna dependencies (install fallback without root)
         run: bash tools/ci/dyna_ci_deps.sh
       - name: Install Rust toolchain
@@ -168,17 +171,17 @@ jobs:
         if: matrix.shard == 'sunrise-client-lib' || startsWith(matrix.shard, 'sunrise-client-lib#') || matrix.shard == 'sunrise-client' || startsWith(matrix.shard, 'sunrise-client#') || matrix.shard == 'sunrise-client-gameplay' || startsWith(matrix.shard, 'sunrise-client-gameplay#')
         run: |
           python3 tools/ci/with_xvfb.py python3 tools/test_glint_parity.py --record-only
-          echo "SUNRISE_ITEM_GLINT_WITNESS=$PWD/.local/witness/26.3/glint/witness.json" >> "$GITHUB_ENV"
+          echo "SUNRISE_ITEM_GLINT_WITNESS=$PWD/.local/witness/${{ steps.game-version.outputs.version }}/glint/witness.json" >> "$GITHUB_ENV"
       - name: Run the ignored tests that need prepared data
         env:
           SHARD: ${{ matrix.shard }}
           SUNRISE_TOOL_CHANNEL: ${{ matrix.shard == 'daily-rows' && 'mod-tool' || '' }}
           SUNRISE_DATA_LEG_TIMING: '1'
           # The mesher and section-visibility tests read the prepared data from their own variable.
-          SUNRISE_MESH_TEST_RESOURCES: ${{ github.workspace }}/.local/sunrise-client/26.3
+          SUNRISE_MESH_TEST_RESOURCES: ${{ github.workspace }}/.local/sunrise-client/${{ steps.game-version.outputs.version }}
           IGNORED_TESTS_PRIVATE_LOGS: ${{ runner.temp }}/ignored-tests-private
         run: |
-          export SUNRISE_TEST_RESOURCES="$PWD/.local/sunrise-client/26.3"
+          export SUNRISE_TEST_RESOURCES="$PWD/.local/sunrise-client/${{ steps.game-version.outputs.version }}"
           python3 tools/ci/with_xvfb.py python3 tools/ci/ignored_tests.py --report "$RUNNER_TEMP/daily-report.json" "$SHARD"
       # The public log withholds panic payloads (they can carry vanilla data); a failed run's full output is copied
       # into this host's keep, as parity.yml keeps a failed share's logs, with the same three-day retention.
