@@ -25,6 +25,7 @@ impl crate::game::ClientGame<'_> {
         // frame was drawn) lands before this frame's particles are drawn, paused or not.
         self.apply_mod_particle_clear();
         self.recipes_received_now(lp);
+        self.recipe_book_changed_now(lp);
     }
     /// The Sunrise hook layers (hidden with F1 by the caller).
     pub(in crate::game::client_side) fn draw_extras(
