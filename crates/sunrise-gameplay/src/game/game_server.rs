@@ -187,7 +187,7 @@ impl crate::game::ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
-        collect: Option<&mut Vec<ItemStack>>,
+        mut collect: Option<&mut Vec<ItemStack>>,
     ) -> Result<bool> {
         let [x, y, z] = pos;
         if !lp.common.lv.world.is_loaded_at(x, y, z)
@@ -302,7 +302,18 @@ impl crate::game::ServerGame<'_> {
             harvest,
             tool: held,
             broken_tool,
-        } = self.player_destroy_block_removal(lp, pos, state, &facts, filled_hive);
+            dropped_standing_loot,
+        } = self.player_destroy_block_removal(
+            lp,
+            pos,
+            state,
+            &facts,
+            filled_hive,
+            crate::game::server_side::player_destroy::StandingDrop {
+                collect: collect.as_deref_mut(),
+                experience: exp_to_drop,
+            },
+        );
         if !creative {
             if removed && harvest {
                 // Block.playerDestroy: the mined statistic, the exhaustion and the drops.
@@ -324,32 +335,42 @@ impl crate::game::ServerGame<'_> {
                         spill_common::source_snapshot(saved, name, lock.as_ref()),
                     );
                 }
-                let stacks = self.block_loot_at(lp, pos, state, held.as_ref());
                 let silk = held
                     .as_ref()
                     .is_some_and(|h| h.enchantment_level("minecraft:silk_touch") > 0);
-                // Block.dropResources: the item entities, then spawnAfterBreak's
-                // experience, with the mods' say between the two.
-                let breaker = Some(self.native_acting_id(lp));
-                let block_entity_data = live
-                    .as_ref()
-                    .and_then(|(_, data)| data.as_ref())
-                    .or(saved_data.as_ref());
-                let dropped = self.player_block_dropped(
-                    lp,
-                    (pos, state),
-                    (breaker, held.as_ref(), block_entity_data),
-                    (stacks, exp_to_drop),
-                );
-                let canceled = dropped.canceled;
-                if let Some(kept) = collect {
-                    kept.extend(dropped.items.into_iter().map(|item| item.stack));
-                    if dropped.experience > 0 {
-                        self.spawn_orbs(lp, pos.map(|v| f64::from(v) + 0.5), dropped.experience);
-                    }
+                // A double plant dropped at playerWillDestroy, before the tool wore.
+                let canceled = if dropped_standing_loot {
+                    false
                 } else {
-                    self.spawn_block_drops(lp, pos, dropped);
-                }
+                    let stacks = self.block_loot_at(lp, pos, state, held.as_ref());
+                    // Block.dropResources: the item entities, then spawnAfterBreak's
+                    // experience, with the mods' say between the two.
+                    let breaker = Some(self.native_acting_id(lp));
+                    let block_entity_data = live
+                        .as_ref()
+                        .and_then(|(_, data)| data.as_ref())
+                        .or(saved_data.as_ref());
+                    let dropped = self.player_block_dropped(
+                        lp,
+                        (pos, state),
+                        (breaker, held.as_ref(), block_entity_data),
+                        (stacks, exp_to_drop),
+                    );
+                    let canceled = dropped.canceled;
+                    if let Some(kept) = collect {
+                        kept.extend(dropped.items.into_iter().map(|item| item.stack));
+                        if dropped.experience > 0 {
+                            self.spawn_orbs(
+                                lp,
+                                pos.map(|v| f64::from(v) + 0.5),
+                                dropped.experience,
+                            );
+                        }
+                    } else {
+                        self.spawn_block_drops(lp, pos, dropped);
+                    }
+                    canceled
+                };
                 // BeehiveBlock.playerDestroy: silk touch keeps the bees in, so
                 // the trigger counts them; otherwise they are out already.
                 if let Some((hive, (honey, facing))) = hive {
