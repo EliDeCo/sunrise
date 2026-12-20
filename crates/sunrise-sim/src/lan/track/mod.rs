@@ -22,6 +22,6 @@ pub use pack::{
     player_has_dirty_data, player_pairing_snapshot,
 };
 pub use settings::{
-    General, clock_for_kind, kind_by_name, register_templates, settings_by_name, settings_for_kind,
-    templates,
+    General, clock_for_kind, has_template, kind_by_name, register_templates, settings_by_name,
+    settings_for_kind, templates,
 };

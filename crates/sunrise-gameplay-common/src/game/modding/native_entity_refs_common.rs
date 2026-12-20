@@ -65,12 +65,9 @@ pub fn store_family(kind: EntityTypeKey) -> Option<Family> {
         return Some(Family::General);
     }
     let id = mod_api::__private::entity_type_name(kind)?;
-    if sunrise_sim::projectiles::declared_thrown_ids().any(|thrown| thrown == id) {
+    if sunrise_sim::projectiles::is_declared_thrown_id(id) {
         Some(Family::Projectile)
-    } else if sunrise_sim::lan::track::templates()
-        .binary_search_by(|(declared, _)| (*declared).cmp(id))
-        .is_ok()
-    {
+    } else if sunrise_sim::lan::track::has_template(id) {
         Some(Family::Mob)
     } else {
         None
@@ -1484,31 +1481,27 @@ mod store_resolution_tests {
 
     const CASE: &str = "SUNRISE_STORE_RESOLUTION_CASE";
 
-    /// Entity-type registries are set once per process, so the child declares the mod types alone.
+    /// Entity-type registries are set once per process, so the body runs in a fresh child process.
     #[test]
+    #[ignore = "daily"]
     fn mod_entity_types_resolve_their_id_and_family() {
-        let name = concat!(
-            module_path!(),
-            "::mod_entity_types_resolve_in_a_fresh_process"
-        )
-        .split_once("::")
-        .unwrap()
-        .1;
-        let output = mod_api::testing::fresh_case_command(name, CASE, "resolve")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    #[test]
-    #[ignore = "run by its parent in a fresh process"]
-    fn mod_entity_types_resolve_in_a_fresh_process() {
         if std::env::var_os(CASE).is_none() {
+            let name = concat!(
+                module_path!(),
+                "::mod_entity_types_resolve_their_id_and_family"
+            )
+            .split_once("::")
+            .unwrap()
+            .1;
+            let output = mod_api::testing::fresh_case_command(name, CASE, "resolve")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             return;
         }
         mod_platform::__private::test_platform::install();

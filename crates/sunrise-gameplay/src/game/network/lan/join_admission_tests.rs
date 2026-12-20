@@ -1697,19 +1697,30 @@ fn a_template_mod_mob_and_a_mod_thrown_projectile_are_paired_under_their_own_typ
             let (hound, bolt) = (mob_of(lp, key("ruby:hound")), mob_of(lp, key("ruby:bolt")));
             let seen = deliver(game, lp, &rx);
             assert!(tracked(lp, hound) && tracked(lp, bolt), "{seen:?}");
+            let sync = game.server.lan.as_ref().unwrap().hub.sync().clone();
             let vanilla = vt::VANILLA_NAMES.len() as i32;
-            let mut wire = Vec::new();
-            for id in [hound, bolt] {
+            let hound_wire = sync.id("minecraft:entity_type", "ruby:hound").unwrap();
+            let bolt_wire = sync.id("minecraft:entity_type", "ruby:bolt").unwrap();
+            assert!(
+                hound_wire >= vanilla && bolt_wire >= vanilla,
+                "mod types are past vanilla's {vanilla}: hound={hound_wire}, bolt={bolt_wire}"
+            );
+            assert_ne!(
+                hound_wire, bolt_wire,
+                "each mod type has its own registry id"
+            );
+            for (id, expected, name) in [
+                (hound, hound_wire, "ruby:hound"),
+                (bolt, bolt_wire, "ruby:bolt"),
+            ] {
                 let Some(Seen::Add { kind, .. }) = pair_of(&seen, id).first().cloned() else {
                     unreachable!("pair_of starts at the add")
                 };
-                assert!(
-                    kind >= vanilla,
-                    "{id} is a mod type past vanilla's {vanilla}: {kind}"
+                assert_eq!(
+                    kind, expected,
+                    "{name} ({id}) replicates under its own registry id"
                 );
-                wire.push(kind);
             }
-            assert_ne!(wire[0], wire[1], "each mod type has its own registry id");
         });
     });
 }

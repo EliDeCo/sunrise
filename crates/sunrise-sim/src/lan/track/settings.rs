@@ -1,9 +1,23 @@
 use super::lifecycle::TrackClock;
+use crate::fast_hash::FxHashMap;
 use crate::store::classes_generated::{KINDS, kind_spec};
 use mod_api::EntityTypeKey;
 use std::sync::OnceLock;
 
-static TEMPLATES: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
+struct RegisteredTemplates {
+    sorted: Vec<(&'static str, &'static str)>,
+    kinds: FxHashMap<&'static str, Option<EntityTypeKey>>, // LOOKUP
+}
+
+static TEMPLATES: OnceLock<RegisteredTemplates> = OnceLock::new();
+static VANILLA_KINDS: OnceLock<FxHashMap<&'static str, EntityTypeKey>> = OnceLock::new(); // LOOKUP
+
+fn vanilla_kind_by_name(kind: &str) -> Option<EntityTypeKey> {
+    VANILLA_KINDS
+        .get_or_init(|| KINDS.iter().map(|spec| (spec.id, spec.kind)).collect())
+        .get(kind)
+        .copied()
+}
 
 // Registers content-mod entity type templates once per process.
 pub fn register_templates(types: impl IntoIterator<Item = (String, String)>) -> bool {
@@ -11,24 +25,28 @@ pub fn register_templates(types: impl IntoIterator<Item = (String, String)>) -> 
         return false;
     }
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
-    let mut types: Vec<_> = types
+    let mut sorted: Vec<_> = types
         .into_iter()
         .map(|(id, template)| (leak(id), leak(template)))
         .collect();
-    types.sort_unstable();
-    TEMPLATES.set(types).is_ok()
+    sorted.sort_unstable();
+    let kinds = sorted
+        .iter()
+        .map(|&(id, base)| (id, vanilla_kind_by_name(base)))
+        .collect(); // LOOKUP
+    TEMPLATES.set(RegisteredTemplates { sorted, kinds }).is_ok()
 }
 
 pub fn templates() -> &'static [(&'static str, &'static str)] {
-    TEMPLATES.get().map_or(&[], Vec::as_slice)
+    TEMPLATES.get().map_or(&[], |t| t.sorted.as_slice())
 }
 
-#[cold]
-#[inline(never)]
-fn template(kind: &str) -> Option<&'static str> {
-    let types = templates();
-    let i = types.binary_search_by(|t| t.0.cmp(kind)).ok()?;
-    Some(types[i].1)
+pub fn has_template(kind: &str) -> bool {
+    TEMPLATES.get().is_some_and(|t| t.kinds.contains_key(kind))
+}
+
+fn template_kind(kind: &str) -> Option<EntityTypeKey> {
+    TEMPLATES.get()?.kinds.get(kind).copied().flatten()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +71,7 @@ impl From<&mod_api::__private::GeneralEntityTypeDeclaration> for General {
 pub fn settings_for_kind(kind: EntityTypeKey) -> (u8, u32, bool) {
     let spec = kind_spec(kind).or_else(|| {
         mod_api::__private::entity_type_name(kind)
-            .and_then(kind_by_name)
+            .and_then(template_kind)
             .and_then(kind_spec)
     });
     spec.map_or((5, 3, true), |spec| {
@@ -76,18 +94,7 @@ pub fn clock_for_kind(kind: EntityTypeKey) -> TrackClock {
 }
 
 pub fn kind_by_name(kind: &str) -> Option<EntityTypeKey> {
-    KINDS
-        .iter()
-        .find(|spec| spec.id == kind)
-        .map(|spec| spec.kind)
-        .or_else(|| {
-            template(kind).and_then(|base| {
-                KINDS
-                    .iter()
-                    .find(|spec| spec.id == base)
-                    .map(|spec| spec.kind)
-            })
-        })
+    vanilla_kind_by_name(kind).or_else(|| template_kind(kind))
 }
 
 pub fn settings_by_name(kind: &str) -> (u8, u32, bool) {
@@ -99,33 +106,13 @@ mod tests {
     use super::*;
     use mod_api::__private::entity_types as vt;
 
-    const CASE: &str = "SUNRISE_TEMPLATE_SETTINGS_CASE";
-
-    /// Entity-type registries are set once per process, so the child declares the mod types alone.
+    /// Entity-type registries are set once per process, so the body runs in a fresh child process.
     #[test]
+    #[ignore = "daily"]
     fn a_mod_type_tracks_with_its_templates_settings() {
-        let name = concat!(
-            module_path!(),
-            "::a_mod_type_tracks_with_its_templates_settings_in_a_fresh_process"
-        )
-        .split_once("::")
-        .unwrap()
-        .1;
-        let output = mod_api::testing::fresh_case_command(name, CASE, "settings")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    #[test]
-    #[ignore = "run by its parent in a fresh process"]
-    fn a_mod_type_tracks_with_its_templates_settings_in_a_fresh_process() {
-        if std::env::var_os(CASE).is_none() {
+        if !crate::fresh_process::in_fresh_test_process(
+            "lan::track::settings::tests::a_mod_type_tracks_with_its_templates_settings",
+        ) {
             return;
         }
         mod_api::__private::resolve_entity_types(
