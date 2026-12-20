@@ -19,8 +19,10 @@ use sunrise_world::loot::{
 };
 use sunrise_world::rows::{RegistryRows, RowRegistry, TagMembership};
 
-fn codecs() -> Codecs {
-    let (functions, conditions) = mod_api::__private::loot_type_declarations();
+fn codecs_from(
+    functions: Vec<(String, Arc<dyn ModLootFunctionCodec>)>,
+    conditions: Vec<(String, Arc<dyn ModLootConditionCodec>)>,
+) -> Codecs {
     Codecs {
         functions: functions
             .into_iter()
@@ -39,9 +41,27 @@ fn codecs() -> Codecs {
     }
 }
 
+fn codecs() -> Codecs {
+    let (functions, conditions) = mod_api::__private::loot_type_declarations();
+    codecs_from(functions, conditions)
+}
+
 /// The same codec table for a K-P1 `LootGeneration::bind`, whose rules run over loot facts and the selected stream.
 pub fn registry() -> Arc<dyn LootRegistry> {
     Arc::new(codecs())
+}
+
+/// Returns `None` when no non-vanilla mod loot codecs are registered, avoiding map and `Arc` allocations.
+pub fn optional_registry() -> Option<Arc<dyn LootRegistry>> {
+    let (functions, conditions) = mod_api::__private::loot_type_declarations();
+    if functions.is_empty() && conditions.is_empty() {
+        return None;
+    }
+    let codecs = codecs_from(functions, conditions);
+    if codecs.functions.is_empty() && codecs.conditions.is_empty() {
+        return None;
+    }
+    Some(Arc::new(codecs))
 }
 
 struct Codecs {

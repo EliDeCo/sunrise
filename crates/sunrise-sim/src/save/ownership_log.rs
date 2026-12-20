@@ -3922,6 +3922,73 @@ mod tests {
     }
 
     #[test]
+    fn an_unchanged_dat_republished_keeps_its_backup_and_retires() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut world = WorldOwnership::open(dir.path()).unwrap();
+        let path = dir.path().join("data/minecraft/world_clocks.dat");
+        let file = world.layout().data_file(&path).unwrap();
+        for round in 0..4 {
+            let published = world.publisher().publish_file(&file, Some(b"clocks"), None);
+            assert!(
+                matches!(published.outcome, WriteOutcome::Durable { .. }),
+                "publication {round}: {:?}",
+                published.outcome
+            );
+            assert!(world.publisher().drain().is_empty(), "publication {round}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"clocks");
+        assert_eq!(
+            fs::read(playerdata::dat_old_path(&path)).unwrap(),
+            b"clocks"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_dat_republished_with_a_read_only_backup_retires() {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestoreMode(std::path::PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut world = WorldOwnership::open(dir.path()).unwrap();
+        let path = dir.path().join("data/minecraft/world_clocks.dat");
+        let file = world.layout().data_file(&path).unwrap();
+        for round in 0..2 {
+            let published = world.publisher().publish_file(&file, Some(b"clocks"), None);
+            assert!(
+                matches!(published.outcome, WriteOutcome::Durable { .. }),
+                "publication {round}: {:?}",
+                published.outcome
+            );
+            assert!(world.publisher().drain().is_empty(), "publication {round}");
+        }
+        let backup = playerdata::dat_old_path(&path);
+        assert_eq!(fs::read(&backup).unwrap(), b"clocks");
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o444)).unwrap();
+        let _restore = RestoreMode(backup.clone());
+        if fs::OpenOptions::new().write(true).open(&backup).is_ok() {
+            return;
+        }
+        playerdata::force_file(&backup).unwrap();
+        for round in 2..4 {
+            let published = world.publisher().publish_file(&file, Some(b"clocks"), None);
+            assert!(
+                matches!(published.outcome, WriteOutcome::Durable { .. }),
+                "publication {round}: {:?}",
+                published.outcome
+            );
+            assert!(world.publisher().drain().is_empty(), "publication {round}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"clocks");
+        assert_eq!(fs::read(&backup).unwrap(), b"clocks");
+    }
+
+    #[test]
     fn compaction_waits_for_the_log_repair() {
         let dir = tempfile::tempdir().unwrap();
         let (mut log, _) = OwnershipLog::open(&dir.path().join("ownership.log")).unwrap();

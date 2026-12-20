@@ -357,7 +357,14 @@ pub fn shared_tables(root: &Path, overlay: &PackOverlay) -> io::Result<Arc<LootT
         return Ok(tables);
     }
     let tables = load_resources::load_ordered_kind(root, overlay, "loot_table")?;
-    refuse(refused_entries("loot table", &tables, validate_loot_table))?;
+    let registry = std::cell::OnceCell::new();
+    refuse(refused_entries("loot table", &tables, |value| {
+        component_validation::validate_loot_table_with(
+            value,
+            &registry,
+            &crate::native_load_hooks::loot_registry,
+        )
+    }))?;
     let tables: LootTables = tables.into_iter().collect();
     let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     // Another thread may have loaded the same tables meanwhile: keep one.
@@ -516,7 +523,14 @@ impl LootData {
         let slot_sources = types::load_files(root, overlay, "slot_source", |bytes| {
             serde_json::from_slice(bytes)
         })?;
-        let mut refused = refused_entries("item modifier", &modifiers, validate_item_modifier);
+        let registry = std::cell::OnceCell::new();
+        let mut refused = refused_entries("item modifier", &modifiers, |value| {
+            component_validation::validate_item_modifier_with(
+                value,
+                &registry,
+                &crate::native_load_hooks::loot_registry,
+            )
+        });
         refused.extend(refused_entries(
             "predicate",
             &predicates,
@@ -638,10 +652,16 @@ impl LootData {
     /// Each table after the native hooks, refused when it no longer validates.
     fn apply_native_edits(&mut self, context: &LoadContext) -> io::Result<()> {
         let mut edited = Vec::with_capacity(self.tables.len());
+        let registry = std::cell::OnceCell::new();
         for id in self.tables.ids() {
             let mut table = self.tables[id].clone();
             native_loot_table_load(context, id, &mut table);
-            validate_loot_table(&table).map_err(|reason| {
+            component_validation::validate_loot_table_with(
+                &table,
+                &registry,
+                &crate::native_load_hooks::loot_registry,
+            )
+            .map_err(|reason| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("native loot_table {id} (type loot_table): {reason}"),

@@ -877,6 +877,7 @@ pub struct Items {
 struct CatalogSources {
     rows: [FxHashMap<String, u32>; 4], // LOOKUP
     block_tags: FxHashSet<String>,     // LOOKUP
+    registry: Option<Arc<dyn sunrise_world::loot::bind::LootRegistry>>,
 }
 
 impl CatalogSources {
@@ -907,6 +908,7 @@ impl CatalogSources {
         Self {
             rows,
             block_tags: items.block_tags.keys().cloned().collect(), // ORDER-FREE: collected into a set
+            registry: sunrise_world::native_load_hooks::loot_registry(),
         }
     }
 }
@@ -960,7 +962,7 @@ impl sunrise_world::loot::bind::GenerationSources for CatalogSources {
     }
 
     fn registered(&self) -> Option<&dyn sunrise_world::loot::bind::LootRegistry> {
-        None
+        self.registry.as_deref()
     }
 }
 

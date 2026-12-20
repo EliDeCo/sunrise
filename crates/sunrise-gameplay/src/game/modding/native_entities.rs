@@ -900,3 +900,74 @@ mod departure_order_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod mod_mob_join_tests {
+    use super::*;
+    use crate::game::native_entity_refs::tests::{
+        prepare_entity_ticking_neighborhood, ruby_types_root, run_fresh_cases, with_game_at,
+    };
+    use sunrise_gameplay_common::game::SideGame as _;
+    use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
+
+    const CASE: &str = "SUNRISE_MOD_MOB_JOIN_CASE";
+    const HOUND: &str = "ruby:hound";
+
+    /// A mod mob declared by a template has no vanilla table row; summoning it joins it under its own type id.
+    #[test]
+    #[ignore = "daily"]
+    fn a_template_declared_mod_mob_summons_and_joins() {
+        if run_fresh_cases(
+            concat!(
+                module_path!(),
+                "::a_template_declared_mod_mob_summons_and_joins"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+            CASE,
+            &["hound"],
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = ruby_types_root(
+            dir.path(),
+            &[("hound", r#"{"template":"minecraft:villager"}"#)],
+        );
+        with_game_at(root, |game| {
+            game.with_turn(|game, lp| {
+                prepare_entity_ticking_neighborhood(
+                    game,
+                    lp,
+                    sunrise_core::position::ChunkPos::new(0, 0),
+                );
+                let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                let hound = level
+                    .summon(&mut game.at(lp), HOUND, [1.5, 70.0, 1.5], Compound::new())
+                    .unwrap()
+                    .expect("the hound joins the level");
+                let kind = mod_api::__private::resolved_entity_type_key(HOUND).unwrap();
+                let (key, _) = lp
+                    .common
+                    .lv
+                    .bodies
+                    .mobs
+                    .iter()
+                    .find(|&(key, _)| {
+                        lp.common
+                            .lv
+                            .store
+                            .base(key)
+                            .is_some_and(|base| base.id == hound.id())
+                    })
+                    .expect("the hound is a resident mob");
+                assert_eq!(lp.common.lv.store.base(key).unwrap().kind, kind);
+                assert_eq!(
+                    game.key_kind_and_position(lp, key).map(|(id, _)| id),
+                    Some(HOUND)
+                );
+            })
+        });
+    }
+}

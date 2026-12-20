@@ -74,9 +74,10 @@ impl ServerGame<'_> {
         };
         let _ = p.set_health(1.0, false);
         // `DeathProtection.applyEffects` reads the component from the accepted copy.
-        let user = self.consuming_player_entity(lp);
-        for effect in self.death_effects(&protector) {
-            self.apply_consume_effect(lp, &protector, &effect, None, user);
+        let effects = self.death_effects(&protector);
+        let user = self.consuming_player_entity_for(lp, &effects);
+        for effect in &effects {
+            self.apply_consume_effect(lp, &protector, effect, None, user);
         }
         if self.server.players.actor_conn().is_some()
             && let Some(host) = &self.server.lan

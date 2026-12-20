@@ -24,6 +24,7 @@ use sunrise_game_data::tags::TagGeneration;
 use sunrise_gameplay_common::game::advancements_common::TagSources;
 use sunrise_gameplay_common::game::global_loot_modifiers::root_caps_with;
 use sunrise_gameplay_common::game::location_world::{LevelLocation, LocationRefs};
+use sunrise_gameplay_common::game::loot_types;
 use sunrise_gameplay_common::game::scoreboard_common::ScoreState;
 use sunrise_gameplay_common::game::weather::loot_weather;
 use sunrise_gameplay_common::game::{CommonGame, CommonLevel, Dim, WorldTables};
@@ -169,11 +170,11 @@ fn row_tag_exists(tags: &TagGeneration, registry: RowRegistry, tag: &Identifier)
     matches!(tags.tag_members(registry, tag), TagMembership::Members(_))
 }
 
-/// `GenerationSources` over one tag generation and the loaded registries, with the mods' loot codecs when the caller binds rules that name them.
+/// `GenerationSources` over one tag generation and the loaded registries; the mods' loot codecs are read from the installed mods when a bind first asks.
 pub(in crate::game) struct ServerGenerationSources<'a> {
     tags: &'a TagGeneration,
     registries: LoadedRegistries,
-    registry: Option<&'a dyn LootRegistry>,
+    registry: OnceLock<Option<Arc<dyn LootRegistry>>>,
 }
 
 pub(in crate::game) fn generation_sources<'a>(
@@ -183,16 +184,7 @@ pub(in crate::game) fn generation_sources<'a>(
     ServerGenerationSources {
         tags,
         registries: LoadedRegistries::of(items),
-        registry: None,
-    }
-}
-
-impl<'a> ServerGenerationSources<'a> {
-    #[must_use]
-    #[allow(dead_code)]
-    pub(in crate::game) fn with_registry(mut self, registry: &'a dyn LootRegistry) -> Self {
-        self.registry = Some(registry);
-        self
+        registry: OnceLock::new(),
     }
 }
 
@@ -252,6 +244,8 @@ impl GenerationSources for ServerGenerationSources<'_> {
 
     fn registered(&self) -> Option<&dyn LootRegistry> {
         self.registry
+            .get_or_init(loot_types::optional_registry)
+            .as_deref()
     }
 }
 
@@ -259,6 +253,7 @@ impl GenerationSources for ServerGenerationSources<'_> {
 pub(in crate::game) struct OwnedGenerationSources {
     tags: Arc<TagGeneration>,
     registries: LoadedRegistries,
+    registry: OnceLock<Option<Arc<dyn LootRegistry>>>,
 }
 
 pub(in crate::game) fn owned_generation_sources(
@@ -268,6 +263,7 @@ pub(in crate::game) fn owned_generation_sources(
     Arc::new(OwnedGenerationSources {
         tags,
         registries: LoadedRegistries::of(items),
+        registry: OnceLock::new(),
     })
 }
 
@@ -293,7 +289,9 @@ impl GenerationSources for OwnedGenerationSources {
     }
 
     fn registered(&self) -> Option<&dyn LootRegistry> {
-        None
+        self.registry
+            .get_or_init(loot_types::optional_registry)
+            .as_deref()
     }
 }
 
