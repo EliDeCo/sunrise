@@ -404,7 +404,7 @@ pub fn build_with_conditions(
     conditions.check_errors()?;
     for (file, bundle, id, text) in accepted_worldgen {
         let entries = worldgen.entry(bundle).or_default();
-        match Addition::read(bundle, &text).map_err(|e| format!("{file}: {e}"))? {
+        match addition(bundle, &text).map_err(|e| format!("{file}: {e}"))? {
             Some(addition) => additions.entry(bundle).or_default().push(addition),
             None => entries.push((id, text)),
         }

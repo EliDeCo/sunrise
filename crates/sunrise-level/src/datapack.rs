@@ -1737,6 +1737,9 @@ pub fn worldgen_overrides_over(
                         *not_read.entry(format!("{layer}: {kind}")).or_default() += 1
                     }
                     PackFile::Unreadable => warnings.push(format!("{layer}: {file}: unreadable")),
+                    PackFile::Malformed(error) => {
+                        warnings.push(format!("{layer}: {file}: {error}"))
+                    }
                 }
             }
         }

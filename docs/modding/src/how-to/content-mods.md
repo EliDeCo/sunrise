@@ -1651,7 +1651,9 @@ A mod adds to structure sets, template pools and processor lists that are not it
 mod's houses) with a set, pool or processor list file in its own namespace holding `sunrise:add_to`, a key vanilla data
 never has. Its entries are appended to each set, pool or list named, after every mod's own files, by
 `sunrise:priority` (lower first, 1000 when it has none), then in mod and file order; the file is no set, pool or list
-itself. A name nobody defines is skipped.
+itself. A name nobody defines is skipped. A native mod's `data_pack_files` contribution (`worldgen/template_pool/…`,
+`worldgen/processor_list/…`) holding the key adds the same way, after every mod's own additions and by priority among
+the contributions, instead of replacing the pool or list it names; a malformed one is skipped with a warning.
 
 ```json
 { "sunrise:add_to": "minecraft:villages",

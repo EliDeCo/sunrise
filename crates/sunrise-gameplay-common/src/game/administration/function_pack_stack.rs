@@ -85,7 +85,7 @@ impl PackStack {
             );
         }
         layers.push(DataPack::from_source(
-            "mod_files".into(),
+            sunrise_world::worldgen::overrides::CONTRIBUTED_PACK.into(),
             sunrise_assets::resource_source::ResourceSource::indexed(files),
         ));
         layers.extend(self.enabled_packs().cloned());
