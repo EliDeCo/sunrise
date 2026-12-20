@@ -568,6 +568,10 @@ fn repin(dir: &Path, fetch: FetchSdk, requested: &str, sunrise: &str) -> Result<
         doc["native"]["game"].as_value_mut().expect("native game"),
         game,
     );
+    // A written top-level `game` must keep agreeing with `[native] game`.
+    if let Some(written) = doc.get_mut("game").and_then(|item| item.as_value_mut()) {
+        internals::set_string(written, game);
+    }
     // Every check passes before anything is written.
     let text = doc.to_string();
     Manifest::parse(&text)?;
@@ -736,10 +740,29 @@ impl PackageOutput {
 }
 
 /// The manifest text a package carries: the project's with derived `api` and `capabilities`
-/// defaults, and, for a native build, the mixins revision selected by that build.
+/// defaults, the top-level `game` line the game checks before it reads the package, and, for a
+/// native build, the mixins revision selected by that build.
 fn completed_manifest(text: &str, mixins: Option<&str>) -> Result<String, String> {
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{MANIFEST}: {e}"))?;
+    // A native mod is built for the game of its pinned SDK (`[native] game`, validated to agree
+    // with a written `game`); a content mod, for the game this tool is built from.
+    let line = doc
+        .get("native")
+        .and_then(|native| native.get("game"))
+        .and_then(|game| game.as_str())
+        .unwrap_or(sunrise_mod_package::sdk::GAME)
+        .to_owned();
+    if let Some(written) = doc.get("game").and_then(|game| game.as_str())
+        && written != line
+    {
+        return Err(format!(
+            "{MANIFEST}: game = {written:?}, but this build is for game {line}; delete the line, the tool writes it"
+        ));
+    }
     let root = doc.as_table_mut();
+    if !root.contains_key("game") {
+        root.insert("game", toml_edit::value(line));
+    }
     if !root.contains_key("api") {
         root.insert("api", toml_edit::value(sunrise_mod_package::manifest::API));
     }
@@ -1218,6 +1241,27 @@ mod tests {
         assert_eq!(std::fs::read(path.join(MANIFEST)).unwrap(), before);
     }
 
+    #[test]
+    fn pin_refreshes_a_written_top_level_game_and_keeps_its_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("greeter");
+        new(&template_args(&path, "native"), &offline).unwrap();
+        let manifest = path.join(MANIFEST);
+        let line = sunrise_mod_package::sdk::GAME;
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, format!("game = '{line}' # the line\n{text}")).unwrap();
+        let newer = "89abcdef0123456789abcdef0123456789abcdef";
+        repin(&path, &offline_for_game("26.2"), newer, newer).unwrap();
+        let written = std::fs::read_to_string(&manifest).unwrap();
+        assert!(
+            written.starts_with("game = \"26.2\" # the line\n"),
+            "{written}"
+        );
+        let package = Package::read(&path).unwrap();
+        assert_eq!(package.manifest.game.as_deref(), Some("26.2"));
+        assert_eq!(package.manifest.native.unwrap().game, "26.2");
+    }
+
     fn build_in(root: &Path) -> Result<PathBuf, String> {
         super::build_in(root, &Package::read(root)?.manifest)
     }
@@ -1368,6 +1412,18 @@ mod tests {
         let smod = build_in(&path).unwrap();
         assert_eq!(smod, path.join("target/sunrise-mod/gems.smod"));
         let package = Package::read(&smod).unwrap();
+        // A content package carries the game line it was built for, which the game checks first.
+        assert_eq!(
+            package.manifest.game.as_deref(),
+            Some(sunrise_mod_package::sdk::GAME)
+        );
+        let packed = Package::entry(&smod, MANIFEST, 1 << 20).unwrap().unwrap();
+        let packed = String::from_utf8(packed).unwrap();
+        assert!(
+            packed.contains(&format!("game = \"{}\"", sunrise_mod_package::sdk::GAME)),
+            "{packed}"
+        );
+        assert!(Package::read_for_game(&smod).is_ok());
         let content = Content::read(&smod, &package.manifest).unwrap();
         assert!(
             content
@@ -2040,5 +2096,32 @@ served_by = \"horizon_java\"
             stable_err.contains("signature doesn't match"),
             "{stable_err}"
         );
+    }
+
+    #[test]
+    fn the_packed_manifest_carries_the_game_line_of_the_build() {
+        let content = "id = 'gems'\nname = 'Gems'\nversion = '1.0.0'\n";
+        let packed = completed_manifest(content, None).unwrap();
+        let line = sunrise_mod_package::sdk::GAME;
+        assert_eq!(
+            Manifest::parse(&packed).unwrap().game.as_deref(),
+            Some(line)
+        );
+        // A native mod is built for its pinned game, which the line follows.
+        let native = format!(
+            "{content}[native]\ngame = '26.2'\nsunrise = '{}'\n",
+            "a".repeat(40)
+        );
+        let packed = completed_manifest(&native, None).unwrap();
+        assert_eq!(
+            Manifest::parse(&packed).unwrap().game.as_deref(),
+            Some("26.2")
+        );
+        // A line the author wrote is kept when it is the build's, and refused when it is not.
+        let written = format!("{content}game = '{line}'\n");
+        let packed = completed_manifest(&written, None).unwrap();
+        assert_eq!(packed.matches("game =").count(), 1, "{packed}");
+        let error = completed_manifest(&format!("{content}game = '99.9'\n"), None).unwrap_err();
+        assert!(error.contains("99.9") && error.contains(line), "{error}");
     }
 }
