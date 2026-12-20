@@ -343,12 +343,21 @@ enum JoinOrder {
     Given,
 }
 
-/// The tracker family of `key`: a mod's general row first, then the kind's own family.
+/// The tracker family of `key`: a mod's general row first, then the kind's own family, then a mod mob or thrown projectile's body.
 fn track_family(bodies: &LevelBodies, key: EntityKey, base: &EntityBase) -> Family {
     if bodies.general.contains(key) {
         return Family::General;
     }
-    kind_spec(base.kind).map_or(Family::Other, |spec| spec.family)
+    if let Some(spec) = kind_spec(base.kind) {
+        return spec.family;
+    }
+    if bodies.mobs.contains(key) {
+        Family::Mob
+    } else if bodies.projectiles.contains(key) {
+        Family::Projectile
+    } else {
+        Family::Other
+    }
 }
 
 /// The block `getAddEntityPacket` names for a frame, painting or knot (`ClientboundAddEntityPacket(entity, data, getPos())`); None for the rest.
@@ -699,6 +708,9 @@ impl TrackSource for LiveWorld<'_> {
             }
             Family::Other if kind_spec(base.kind).is_none() => {
                 (self.bodies.others.get(key).map(|o| o.kind.as_str()), None)
+            }
+            Family::Mob | Family::Projectile if kind_spec(base.kind).is_none() => {
+                (mod_api::__private::entity_type_name(base.kind), None)
             }
             _ => (None, None),
         };
@@ -1705,6 +1717,85 @@ mod tests {
                     reset_sent,
                     "tracked pearl must broadcast field-8 reset to default"
                 );
+            });
+        });
+    }
+
+    /// A template-declared mod mob and a mod thrown projectile have no table row: the tracker still files them as their body's family under their own type id.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_mob_and_a_mod_thrown_projectile_track_under_their_own_type_ids() {
+        if crate::game::native_entity_refs::tests::run_fresh_cases(
+            concat!(
+                module_path!(),
+                "::a_mod_mob_and_a_mod_thrown_projectile_track_under_their_own_type_ids"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+            "SUNRISE_MOD_TRACK_IDENTITY_CASE",
+            &["identity"],
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::game::native_entity_refs::tests::ruby_types_root(
+            dir.path(),
+            &[
+                ("hound", r#"{"template":"minecraft:villager"}"#),
+                (
+                    "bolt",
+                    r#"{"template":"minecraft:snowball","item":"ruby:gem","damage":2}"#,
+                ),
+            ],
+        );
+        crate::game::native_guest_turn_tests::with_guests_at(root, |game| {
+            game.options.dedicated = Some(Vec::new());
+            game.with_turn(|game, lp| {
+                crate::game::native_entity_refs::tests::prepare_entity_ticking_neighborhood(
+                    game,
+                    lp,
+                    sunrise_core::position::ChunkPos::new(0, 0),
+                );
+                game.summon_with_nbt(lp, "ruby:hound", [3.0, 64.0, 5.0], "{}")
+                    .unwrap();
+                let hound = lp.common.lv.bodies.mobs.iter().map(|(key, _)| key).last();
+                let hound = hound.expect("the hound is a resident mob");
+                game.summon_with_nbt(lp, "ruby:bolt", [3.0, 64.0, 5.0], "{}")
+                    .unwrap();
+                let (bolt, _) = last_projectile(lp);
+                for (key, id, family) in [
+                    (hound, "ruby:hound", Family::Mob),
+                    (bolt, "ruby:bolt", Family::Projectile),
+                ] {
+                    let base = lp.common.lv.store.base(key).unwrap();
+                    assert!(kind_spec(base.kind).is_none(), "{id} is past the table");
+                    assert_eq!(
+                        track_family(&lp.common.lv.bodies, key, base),
+                        family,
+                        "{id}"
+                    );
+                    let row = TrackKey::Entity(TrackTag { id: base.id.get() });
+                    let tracked = with_live(game, lp, |live| {
+                        let identity = live.identity(row);
+                        (
+                            identity.custom_kind.map(str::to_owned),
+                            identity.general.is_none(),
+                            sunrise_sim::lan::track::settings_for_kind(live.facts(row).kind),
+                        )
+                    });
+                    assert_eq!(tracked.0.as_deref(), Some(id), "{id} names itself");
+                    assert!(tracked.1, "{id} is not a general entity");
+                    let template = if family == Family::Mob {
+                        mod_api::__private::entity_types::VILLAGER
+                    } else {
+                        mod_api::__private::entity_types::SNOWBALL
+                    };
+                    assert_eq!(
+                        tracked.2,
+                        sunrise_sim::lan::track::settings_for_kind(template)
+                    );
+                }
             });
         });
     }
