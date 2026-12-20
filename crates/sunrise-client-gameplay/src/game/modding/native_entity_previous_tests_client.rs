@@ -117,12 +117,32 @@ fn a_zombies_client_copy_dies_with_its_synced_health() {
                         )
                         .unwrap();
                     };
+                let max_health = game.motion.attributes().id("minecraft:max_health").unwrap();
+                game.handle_packet(
+                    lp,
+                    C::UpdateAttributes(play::UpdateAttributes {
+                        id: 402,
+                        values: vec![play::AttributeSnapshot {
+                            attribute: max_health.registry_id(),
+                            base: 32.0,
+                            modifiers: vec![],
+                        }],
+                    }),
+                )
+                .unwrap();
                 health(game, lp, 4.0);
                 game.tick_remote_entities(lp, true);
                 let host = &crate::game::client_side::ClientAtRef {
                     g: &*game,
                     lp: &*lp,
                 };
+                let living = game
+                    .living(lp, zombie)
+                    .expect("the tracked zombie is living");
+                assert_eq!(living.health(host), Some(4.0));
+                assert_eq!(living.max_health(host), Some(32.0));
+                assert_eq!(living.alive(host), Some(true));
+                assert_eq!(living.is_tamed(host), None);
                 assert_eq!(zombie.is_alive(host), Some(true));
                 health(game, lp, 0.0);
                 game.tick_remote_entities(lp, true);
@@ -130,6 +150,8 @@ fn a_zombies_client_copy_dies_with_its_synced_health() {
                     g: &*game,
                     lp: &*lp,
                 };
+                assert_eq!(living.health(host), Some(0.0));
+                assert_eq!(living.alive(host), Some(false));
                 assert_eq!(zombie.is_alive(host), Some(false));
                 let other = mod_api::EntityRef::new(
                     zombie.epoch(),
@@ -137,7 +159,53 @@ fn a_zombies_client_copy_dies_with_its_synced_health() {
                     Incarnation::ENTITY,
                 );
                 assert_eq!(other.is_alive(host), None);
+                game.handle_packet(
+                    lp,
+                    C::RemoveEntities(play::RemoveEntities { ids: vec![402] }),
+                )
+                .unwrap();
+                let host = &crate::game::client_side::ClientAtRef { g: game, lp };
+                assert_eq!(living.health(host), None);
+                assert_eq!(living.max_health(host), None);
+                assert_eq!(living.alive(host), None);
             })
         });
     });
+}
+
+#[test]
+#[ignore = "daily"]
+fn tracked_tameable_entities_read_the_synced_tame_bit() {
+    use sunrise_protocol::entity_data::serializer::BYTE;
+    use sunrise_sim::store::classes_generated::{AbstractHorseC, TamableAnimalC};
+
+    for (kind, slot, bit) in [
+        ("minecraft:wolf", TamableAnimalC::DATA_FLAGS_ID.index(), 4),
+        ("minecraft:horse", AbstractHorseC::DATA_ID_FLAGS.index(), 2),
+    ] {
+        mod_platform::testing::with_mods(Default::default(), || {
+            with_client_game(|game| {
+                game.with_here(|game, lp| {
+                    let _server = client_with(game, lp, 403, kind);
+                    let entity = game.entity(lp, 403).unwrap();
+                    let living = game.living(lp, entity).unwrap();
+                    for (flags, expected) in [(bit, true), (0, false)] {
+                        game.handle_packet(
+                            lp,
+                            C::SetEntityData(play::SetEntityData {
+                                id: 403,
+                                values: vec![(slot, BYTE, EntityDataValue::Byte(flags))],
+                            }),
+                        )
+                        .unwrap();
+                        let host = &crate::game::client_side::ClientAtRef {
+                            g: &*game,
+                            lp: &*lp,
+                        };
+                        assert_eq!(living.is_tamed(host), Some(expected), "{kind}");
+                    }
+                });
+            });
+        });
+    }
 }

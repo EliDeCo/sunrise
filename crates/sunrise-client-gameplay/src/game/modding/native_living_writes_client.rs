@@ -1,5 +1,11 @@
 use super::commands_common::Target;
 use mod_api::LivingRef;
+use sunrise_protocol::entity_data::Value;
+use sunrise_sim::store::{
+    classes_generated::{AbstractHorseC, PlayerC, TamableAnimalC},
+    occupant::ClientOccupant,
+    synced::write::SyncedHost as _,
+};
 
 impl crate::game::ClientGame<'_> {
     pub(in crate::game) fn client_living_read_target(
@@ -8,9 +14,45 @@ impl crate::game::ClientGame<'_> {
         living: LivingRef,
     ) -> Option<Target> {
         match self.native_client_entity_target(lp, living.entity())? {
-            Target::Player => Some(Target::Player),
+            target @ (Target::Player | Target::Mob(_) | Target::Stand(_) | Target::Dragon(_)) => {
+                if matches!(target, Target::Stand(_) | Target::Dragon(_)) {
+                    let key = self.client_entity_key(living.entity())?;
+                    if self.client.replica_store.base(key)?.is_removed() {
+                        return None;
+                    }
+                }
+                Some(target)
+            }
             _ => None,
         }
+    }
+
+    /// Tame state is synchronized for TamableAnimal and AbstractHorse.
+    pub(in crate::game) fn living_is_tamed(
+        &self,
+        lp: &crate::game::ClientTurn,
+        living: LivingRef,
+    ) -> Option<bool> {
+        let Target::Mob(id) = self.client_living_read_target(lp, living)? else {
+            return None;
+        };
+        let key = self.client.replicas.key_by_wire_i32(id as i32)?;
+        let mob = lp.common.lv.bodies.mobs.get(key)?;
+        let (index, mask) = if mob.is_tamable_animal() {
+            (TamableAnimalC::DATA_FLAGS_ID.index(), 4)
+        } else if sunrise_sim::mobs::equine::is_equine(mob.species()) {
+            (AbstractHorseC::DATA_ID_FLAGS.index(), 2)
+        } else {
+            return None;
+        };
+        let Value::Byte(flags) = self
+            .client
+            .replica_store
+            .read_plain(ClientOccupant(key), index)?
+        else {
+            return None;
+        };
+        Some(flags & mask != 0)
     }
 
     pub(in crate::game) fn client_living_target_alive(&self, _id: u32) -> bool {
@@ -22,10 +64,26 @@ impl crate::game::ClientGame<'_> {
         lp: &crate::game::ClientTurn,
         living: LivingRef,
     ) -> Option<f32> {
-        let Target::Player = self.client_living_read_target(lp, living)? else {
-            return None;
-        };
-        Some(lp.common.pl.player.as_ref()?.health.absorption())
+        match self.client_living_read_target(lp, living)? {
+            Target::Player => Some(lp.common.pl.player.as_ref()?.health.absorption()),
+            Target::Mob(id) => {
+                let key = self.client.replicas.key_by_wire_i32(id as i32)?;
+                let mob = lp.common.lv.bodies.mobs.get(key)?;
+                // Other mobs do not send their absorption amount.
+                if mob.kind.id != "minecraft:player" {
+                    return None;
+                }
+                let Value::Float(amount) = self.client.replica_store.read_plain(
+                    ClientOccupant(key),
+                    PlayerC::DATA_PLAYER_ABSORPTION_ID.index(),
+                )?
+                else {
+                    return None;
+                };
+                Some(amount)
+            }
+            _ => None,
+        }
     }
 
     pub(in crate::game) fn client_living_attribute_value(
@@ -34,9 +92,10 @@ impl crate::game::ClientGame<'_> {
         living: LivingRef,
         id: &str,
     ) -> Option<f64> {
-        let Target::Player = self.client_living_read_target(lp, living)? else {
-            return None;
-        };
+        if self.client_living_read_target(lp, living)? != Target::Player {
+            let key = self.motion.attributes().id(id)?;
+            return self.remote_attribute(living.entity().wire_id(), key);
+        }
         let player = lp.common.pl.player.as_ref()?;
         let key = player.attributes.key(id)?;
         player
@@ -46,15 +105,19 @@ impl crate::game::ClientGame<'_> {
     }
 
     pub(in crate::game) fn client_living_equipment_stack<'a>(
-        &self,
+        &'a self,
         lp: &'a crate::game::ClientTurn,
         living: LivingRef,
         slot: mod_api::EquipmentSlot,
     ) -> Option<sunrise_sim::mobs::finalize::EquipmentRead<'a>> {
         use mod_api::EquipmentSlot;
-        let Target::Player = self.client_living_read_target(lp, living)? else {
-            return None;
+        use sunrise_gameplay_common::game::native_living_body::{
+            NativeLivingBodyGameExt1 as _, body_equipment,
         };
+        let target = self.client_living_read_target(lp, living)?;
+        if !matches!(target, Target::Player) {
+            return body_equipment(self.native_living_body(lp, target)?, slot);
+        }
         let stack = match slot {
             EquipmentSlot::MainHand => lp.common.pl.inventory.get(lp.common.pl.selected)?.as_ref(),
             EquipmentSlot::OffHand => lp.common.pl.offhand.as_ref(),

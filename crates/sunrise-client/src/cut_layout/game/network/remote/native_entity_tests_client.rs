@@ -178,9 +178,17 @@ fn a_client_reads_the_entities_and_menu_the_server_shows_it() {
                 .as_deref(),
             Some("Greeter")
         );
-        // The client keeps the stand's equipment for rendering, but only its own
-        // player is exposed as a LivingRef.
-        assert_eq!(game.living(lp, stand), None);
+        // The client exposes tracked living entities (including armor stands)
+        // as a LivingRef, with synced health and default max health.
+        let stand_living = game
+            .living(lp, stand)
+            .expect("the tracked armor stand is living");
+        let host = &sunrise_client_gameplay::game::client_side::ClientAtRef {
+            g: &*game,
+            lp: &*lp,
+        };
+        assert_eq!(stand_living.health(host), Some(20.0));
+        assert_eq!(stand_living.max_health(host), Some(20.0));
         let stand_body = game
             .client
             .replicas

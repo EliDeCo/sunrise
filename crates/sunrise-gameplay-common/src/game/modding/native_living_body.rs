@@ -531,6 +531,22 @@ pub trait NativeLivingBodyGameExt2<'__sg>: crate::game::SideGame<'__sg> {
         }
     }
 
+    fn native_client_living_effects<'a>(
+        &'a self,
+        lp: &'a crate::game::Turn<Self::TurnSide>,
+        target: Target,
+    ) -> Option<&'a PlayerEffects>
+    where
+        '__sg: 'a,
+    {
+        match target {
+            Target::Mob(id) => Some(&self.native_live_mob(lp, id)?.extra.client_effects),
+            Target::Stand(id) => Some(&self.native_stand(lp, id)?.client_effects),
+            Target::Player => Some(&lp.common.pl.potion_effects),
+            _ => None,
+        }
+    }
+
     /// The entity's instance of `effect` (`LivingEntity.getEffect`): its id
     /// namespaced as the registry has it, the ticks left (-1 infinite), the
     /// amplifier and the flags. The effect is a registration-slot key resolved at load.
@@ -545,6 +561,12 @@ pub trait NativeLivingBodyGameExt2<'__sg>: crate::game::SideGame<'__sg> {
         let def = mod_api::__private::effect_index(effect)
             .and_then(sunrise_game_data::potions::effect_by_index)?;
         let target = self.native_living_read_target(lp, living)?;
+        if !self.is_logical_server() && !matches!(target, Target::Player) {
+            return self
+                .native_client_living_effects(lp, target)?
+                .get_registered(def.index)
+                .map(active_effect);
+        }
         body_effect(self.native_living_body(lp, target)?, def.index)
     }
 
@@ -555,7 +577,20 @@ pub trait NativeLivingBodyGameExt2<'__sg>: crate::game::SideGame<'__sg> {
         living: LivingRef,
         visit: &mut dyn FnMut(ActiveEffect) -> std::ops::ControlFlow<()>,
     ) -> Result<std::ops::ControlFlow<()>, mod_api::EntityReadError> {
-        let result = match self.native_living_visit_target(lp, living)? {
+        let target = self.native_entity_visit_target(lp, living.entity())?;
+        if !self.is_logical_server() && !matches!(target, Target::Player) {
+            let target = self
+                .native_living_read_target(lp, living)
+                .ok_or(EntityReadError::Unavailable)?;
+            return Ok(self
+                .native_client_living_effects(lp, target)
+                .ok_or(EntityReadError::Unavailable)?
+                .list
+                .iter()
+                .map(active_effect)
+                .try_for_each(visit));
+        }
+        let result = match target {
             t @ (Target::Player | Target::Guest(_)) => self
                 .native_living_player_effects(lp, t)
                 .ok_or(mod_api::EntityReadError::Unavailable)?
@@ -589,8 +624,15 @@ pub trait NativeLivingBodyGameExt2<'__sg>: crate::game::SideGame<'__sg> {
         else {
             return false;
         };
-        self.native_living_read_target(lp, living)
-            .and_then(|target| self.native_living_body(lp, target))
+        let Some(target) = self.native_living_read_target(lp, living) else {
+            return false;
+        };
+        if !self.is_logical_server() && !matches!(target, Target::Player) {
+            return self
+                .native_client_living_effects(lp, target)
+                .is_some_and(|effects| effects.get_registered(def.index).is_some());
+        }
+        self.native_living_body(lp, target)
             .is_some_and(|body| body_potion_affected(body, def.index))
     }
 }
@@ -979,12 +1021,11 @@ pub trait NativeLivingBodyGameExt6<'__sg>: crate::game::SideGame<'__sg> {
         living: LivingRef,
         id: &str,
     ) -> Option<f64> {
-        self.native_living_attribute(
-            lp,
-            living,
-            id,
-            sunrise_world::attribute_map::ValueKind::Base,
-        )
+        let target = self.native_living_read_target(lp, living)?;
+        if !matches!(target, Target::Player) && !self.is_logical_server() {
+            return None;
+        }
+        self.native_target_attribute(lp, target, id, ValueKind::Base)
     }
 
     /// Resolve the visitor's target. Only the local player has these reads on the client.
@@ -1072,16 +1113,6 @@ pub trait NativeLivingBodyGameExt6<'__sg>: crate::game::SideGame<'__sg> {
         Ok(visit_attribute_modifiers(modifiers, visit))
     }
 
-    fn native_living_attribute(
-        &self,
-        lp: &crate::game::Turn<Self::TurnSide>,
-        living: LivingRef,
-        name: &str,
-        kind: sunrise_world::attribute_map::ValueKind,
-    ) -> Option<f64> {
-        self.native_target_attribute(lp, self.native_living_read_target(lp, living)?, name, kind)
-    }
-
     fn native_target_attribute(
         &self,
         lp: &crate::game::Turn<Self::TurnSide>,
@@ -1121,7 +1152,21 @@ pub trait NativeLivingBodyGameExt6<'__sg>: crate::game::SideGame<'__sg> {
         living: LivingRef,
     ) -> Option<f32> {
         let target = self.native_living_read_target(lp, living)?;
+        if !matches!(target, Target::Player) && !self.is_logical_server() {
+            return self
+                .living_attribute_value(lp, living, "minecraft:max_health")
+                .map(|max| max as f32);
+        }
         body_max_health(self.native_living_body(lp, target)?)
+    }
+
+    /// Whether the tracked living entity has positive health.
+    fn living_alive(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        living: LivingRef,
+    ) -> Option<bool> {
+        self.living_health(lp, living).map(|health| health > 0.0)
     }
 
     /// Lend the stack in `slot` (`LivingEntity.getItemBySlot`).

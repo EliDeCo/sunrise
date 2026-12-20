@@ -1,8 +1,7 @@
 /// After `ClientboundUpdateAttributes`, the local player's `LivingRef`
 /// reads its attribute value, base, modifiers and attribute list from the
-/// client's own copy of the synced instances. A mob the server tracks
-/// keeps no attribute state of its own on the client, so its reads are
-/// `None` there.
+/// client's own copy of the synced instances. Tracked mobs expose their
+/// effective client values.
 #[test]
 #[ignore = "daily"]
 fn update_attributes_answers_the_local_players_living_reads() {
@@ -124,15 +123,14 @@ fn update_attributes_answers_the_local_players_living_reads() {
                 Ok(ControlFlow::Break(()))
             );
 
-            // The mob's attributes are the server's business: no client state,
-            // no read.
+            // The client has the mob's type default before a snapshot arrives.
             let mob = mod_api::LivingRef::new(game.entity(lp, 60).unwrap());
             assert_eq!(
                 mob.attribute_value(
                     &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp },
                     health
                 ),
-                None
+                Some(20.0)
             );
             assert_eq!(
                 mob.attribute_base(
