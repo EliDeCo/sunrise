@@ -4021,6 +4021,8 @@ server = [
     "LevelWeatherBackendMut::level_set_weather_levels",
     "LevelWeatherBackendMut::level_strike_lightning",
     "LevelWorldBorderBackend::level_world_border",
+    "LevelWorldBorderBackend::level_world_border_damage",
+    "LevelWorldBorderBackend::level_world_border_warning",
     "LevelWorldBorderBackendMut::level_set_world_border_center",
     "LevelWorldBorderBackendMut::level_set_world_border_damage",
     "LevelWorldBorderBackendMut::level_set_world_border_size",

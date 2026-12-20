@@ -11,6 +11,18 @@ pub trait LevelWorldBorderBackend {
     /// previous size while it moves. Reads a resident level without switching to it.
     /// `None` for a stale handle, a closed level or on a client.
     fn level_world_border(&self, level: LevelRef) -> Option<[f64; 4]>;
+    /// Side: server.
+    /// The named level's border damage as `(per_block, safe_zone)`, the pair
+    /// `set_world_border_damage` takes (`WorldBorder.getDamagePerBlock` and
+    /// `getSafeZone`). Reads a resident level without switching to it. `None`
+    /// for a stale handle, a closed level or on a client.
+    fn level_world_border_damage(&self, level: LevelRef) -> Option<(f64, f64)>;
+    /// Side: server.
+    /// The named level's border warning as `(distance, ticks)`, the pair
+    /// `set_world_border_warning` takes (`WorldBorder.getWarningBlocks` and
+    /// `getWarningTime`). Reads a resident level without switching to it.
+    /// `None` for a stale handle, a closed level or on a client.
+    fn level_world_border_warning(&self, level: LevelRef) -> Option<(i32, i32)>;
 }
 /// The handles' writes of the `level_world_border` area, implemented by the game and reached through [`BackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
