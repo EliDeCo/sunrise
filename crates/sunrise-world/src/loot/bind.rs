@@ -7,6 +7,7 @@ use super::schema::{
     VALUE_EFFECT_COMPONENTS, ValueEffectBody, ValueEffectShape,
 };
 use super::tree::*;
+use crate::component_value::types::builtin_component_id;
 use crate::nbt_path::NbtPath as ParsedNbtPath;
 use crate::rows::{BlockRow, ItemRow, RegistryRows, RowRegistry};
 use serde_json::{Number, Value};
@@ -15,8 +16,8 @@ use std::fmt;
 use std::sync::Arc;
 use sunrise_core::fast_hash::FxHashMap;
 use sunrise_core::identifier::Identifier;
-use sunrise_core::json_nbt::json_to_compound;
-use sunrise_core::nbt::{Compound, Tag, parse_snbt, snbt_whitespace};
+use sunrise_core::json_nbt::{json_to_compound, json_to_tag};
+use sunrise_core::nbt::{Compound, Tag, parse_snbt, snbt_whitespace, validate_component_value};
 
 pub type Obj = serde_json::Map<String, Value>;
 
@@ -78,6 +79,9 @@ pub enum BindErrorKind {
         text: String,
         key: &'static str,
     },
+    InvalidComponent {
+        reason: String,
+    },
     ArgNotAllowed {
         arg: ContextArg,
         set: ArgSet,
@@ -124,6 +128,9 @@ impl fmt::Display for BindError {
             BindErrorKind::InvalidIdentifier { text } => write!(f, "invalid identifier `{text}`"),
             BindErrorKind::InvalidNbtPath { text, key } => {
                 write!(f, "invalid NBT path `{text}` ({key})")
+            }
+            BindErrorKind::InvalidComponent { reason } => {
+                write!(f, "invalid component value: {reason}")
             }
             BindErrorKind::ArgNotAllowed { arg, set } => {
                 write!(f, "`{}` is not allowed here ({set:?})", arg.id())
@@ -1344,16 +1351,33 @@ impl<'a> Binder<'a> {
     }
 
     /// `DataComponentPatch.CODEC`: each key, `!` or not, names a registered component type.
-    pub(super) fn b_component_patch(&mut self, v: &Value, p: &str) -> Result<Value, BindError> {
-        for key in self.b_obj(v, p)?.keys() {
-            let name = key.strip_prefix('!').unwrap_or(key);
-            self.b_registry(
-                &Value::String(name.to_owned()),
-                &at(p, key),
+    pub(super) fn b_component_patch(
+        &mut self,
+        v: &Value,
+        p: &str,
+    ) -> Result<Box<[(Identifier, ComponentEdit)]>, BindError> {
+        let mut edits = Vec::new();
+        for (key, value) in self.b_obj(v, p)? {
+            let path = at(p, key);
+            let removed = key.strip_prefix('!');
+            let id = self.b_registry(
+                &Value::String(removed.unwrap_or(key).to_owned()),
+                &path,
                 RegistryKind::DataComponentType,
             )?;
+            let edit = if removed.is_some() {
+                ComponentEdit::Remove
+            } else if builtin_component_id(id.as_str()).is_some() {
+                ComponentEdit::Vanilla(value.clone())
+            } else {
+                let refused = |reason| fail(&path, BindErrorKind::InvalidComponent { reason });
+                let tag = json_to_tag(value).map_err(|error| refused(error.to_string()))?;
+                validate_component_value(&tag).map_err(refused)?;
+                ComponentEdit::Mod(tag)
+            };
+            edits.push((id, edit));
         }
-        Ok(v.clone())
+        Ok(edits.into())
     }
 
     pub(super) fn b_enum<E: StrEnum>(&mut self, v: &Value, p: &str) -> Result<E, BindError> {

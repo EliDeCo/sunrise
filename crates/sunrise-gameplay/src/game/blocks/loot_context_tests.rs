@@ -4,7 +4,11 @@
 use super::*;
 use crate::game::ServerGame;
 use std::sync::Arc;
-use sunrise_core::{nbt::Tag, position::ChunkPos};
+use sunrise_core::{
+    nbt::Tag,
+    position::ChunkPos,
+    prepared_test_support::{SERVER_INPUTS, WORLDGEN_INPUTS},
+};
 use sunrise_gameplay_common::game::{
     chat_common::ChatCommonGameExt1 as _,
     native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _,
@@ -18,7 +22,8 @@ fn with_tables(
     tables: &[(&str, &str)],
     test: impl FnOnce(&mut ServerGame<'_>, &mut crate::game::server_side::ServerTurn),
 ) {
-    crate::game::native_entity_refs::tests::with_game(|game| {
+    let prepared = crate::prepared_test_root::prepared_root(&[SERVER_INPUTS, WORLDGEN_INPUTS]);
+    crate::game::native_entity_refs::tests::with_game_at(prepared, |game| {
         game.with_turn(|game, lp| {
             let root =
                 std::env::temp_dir().join(format!("loot-context-{name}-{}", std::process::id()));
@@ -432,14 +437,13 @@ fn weather_check_through_the_game_roll_picks_the_vanilla_drop() {
     });
 }
 
-/// A mod's item component types are registry entries like vanilla's: loot functions name them, and
-/// a destroyed block's item carries what its block entity holds of them (`collectComponents`).
+/// Loot functions name a mod's component types, and a destroyed block's item carries its block entity's values.
 #[test]
 #[ignore = "daily"]
 fn a_destroyed_blocks_item_carries_a_mods_components() {
     use crate::game::native_entity_refs::tests::run_fresh_cases;
     use sunrise_core::nbt::Compound;
-    use sunrise_gameplay_common::game::{mods::register_components, test_fixtures::fixture_root};
+    use sunrise_gameplay_common::game::mods::register_components;
     use sunrise_level::containers::{BlockEntity, ModBlockEntity, ModBlockEntityFields};
 
     // Component types are registered once per process.
@@ -465,7 +469,11 @@ fn a_destroyed_blocks_item_carries_a_mods_components() {
     }
     mod_platform::testing::with_mods(
         vec![mod_api::ModEntry::new("example", Box::new(Pots))].into(),
-        || register_components(&fixture_root()),
+        || {
+            register_components(&crate::prepared_test_root::prepared_root(&[&[
+                "registries.json",
+            ]]))
+        },
     )
     .unwrap();
 
@@ -493,7 +501,8 @@ fn a_destroyed_blocks_item_carries_a_mods_components() {
             held,
             None,
         ),
-        ("furnace", format!("{SET},{HIDE}"), set, None),
+        // The copy puts both on the item first.
+        ("furnace", format!("{},{SET},{HIDE}", copy("")), set, None),
         ("smoker", format!("{SET},{with_meal}"), held, None),
     ];
     let tables: Vec<_> = cases
@@ -525,7 +534,7 @@ fn a_destroyed_blocks_item_carries_a_mods_components() {
             game.flush_spill(lp);
             let drops: Vec<_> = lp.common.lv.bodies.items.iter().skip(before).collect();
             assert_eq!(drops.len(), 1);
-            carried(&drops[0].1.stack)
+            drops[0].1.stack.clone()
         };
         // A mod's own block entity keeps its components in its saved compound.
         let place_pot = |game: &mut ServerGame<'_>,
@@ -545,7 +554,18 @@ fn a_destroyed_blocks_item_carries_a_mods_components() {
         };
         for (block, _, meal, lid) in &cases {
             place_pot(game, lp, block);
-            assert_eq!(destroy(game, lp), [from(*meal), from(*lid)], "{block}");
+            let drop = destroy(game, lp);
+            assert_eq!(carried(&drop), [from(*meal), from(*lid)], "{block}");
+            let hidden = drop
+                .data()
+                .and_then(|data| data.other("minecraft:tooltip_display"))
+                .and_then(|display| display.get("hidden_components"));
+            let expected = Tag::List(vec![Tag::String("example:meal".into())]);
+            assert_eq!(
+                hidden,
+                (*block == "furnace").then_some(&expected),
+                "{block}"
+            );
         }
         // A player's break takes its own path to the same table.
         place_pot(game, lp, "barrel");
@@ -570,33 +590,31 @@ fn a_destroyed_blocks_item_carries_a_mods_components() {
             .lv
             .world
             .with_chunk_extras(AT, |extras| extras.block_entity_sources.push((AT, stored)));
-        assert_eq!(destroy(game, lp), [from(held), None]);
+        assert_eq!(carried(&destroy(game, lp)), [from(held), None]);
         // One without them drops a plain item.
         assert!(game.run_command(lp, "setblock 4 100 4 barrel"));
-        assert_eq!(destroy(game, lp), [None, None]);
+        assert_eq!(carried(&destroy(game, lp)), [None, None]);
 
-        // A name nobody registered still refuses the table.
-        for function in [
-            copy(r#","include":["example:nope"]"#),
-            copy(r#","exclude":["example:nope"]"#),
-            SET.replace("example:lid", "example:nope"),
-            HIDE.replace("example:meal", "example:nope"),
+        // A name nobody registered still refuses the table, and so does a value NBT cannot hold.
+        let unknown = "no DataComponentType entry `example:nope`";
+        let too_long = format!(r#""{}""#, "x".repeat(65536));
+        for (function, reason) in [
+            (copy(r#","include":["example:nope"]"#), unknown),
+            (copy(r#","exclude":["example:nope"]"#), unknown),
+            (SET.replace("example:lid", "example:nope"), unknown),
+            (HIDE.replace("example:meal", "example:nope"), unknown),
+            (
+                SET.replace(r#"{"from":"table"}"#, &too_long),
+                "components.example:meal: invalid component value: ",
+            ),
         ] {
             let table = format!(
                 r#"{{"pools":[{{"rolls":1,"entries":[
                     {{"type":"minecraft:item","name":"minecraft:barrel","modifier":{function}}}]}}]}}"#
             );
             let files = [("loot_table/test:nope".to_owned(), vec![table.into_bytes()])];
-            let error = game
-                .install_test_loot_overlay(&files)
-                .err()
-                .expect(&function);
-            assert!(
-                error
-                    .to_string()
-                    .contains("no DataComponentType entry `example:nope`"),
-                "{error}"
-            );
+            let error = game.install_test_loot_overlay(&files).err().expect(reason);
+            assert!(error.to_string().contains(reason), "{error}");
         }
     });
 }

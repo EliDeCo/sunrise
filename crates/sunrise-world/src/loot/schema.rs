@@ -2534,7 +2534,7 @@ pub enum FunctionBody {
         tag: Value,
     },
     SetComponents {
-        components: Value,
+        components: Box<[(Identifier, ComponentEdit)]>,
     },
     FurnaceSmelt {
         use_input_count: bool,
