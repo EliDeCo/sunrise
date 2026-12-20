@@ -7465,6 +7465,360 @@ fn declared_offsets_resolve_modes_and_publish_only_declared_shape_channels() {
     }
 }
 
+/// `force_solid` (`forceSolidOn` / `forceSolidOff`) reaches the behaviour bit, the spawn tables' bit and the
+/// block definition flags, over the template's forcing and the declared shape.
+#[test]
+fn force_solid_reaches_every_table_that_reads_solidity() {
+    let full = r#"{"default":[[0,0,0,1,1,1]]}"#;
+    let thin = r#"{"default":[[0,0,0,1,0.1,1]]}"#;
+    // (label, properties, shapes, behaviour flags, expected, mob flags, expected, definition flags, expected).
+    // Behaviour bit 0 is solid, bit 2 conductor; the marker bit 64 stays; mob bit 512 is solid.
+    let cases: [(&str, &str, &str, i64, i64, u64, u64, i8, i8); 5] = [
+        (
+            "on-bare",
+            r#""force_solid":"on""#,
+            "null",
+            64,
+            64 | 1,
+            0,
+            512,
+            0,
+            1,
+        ),
+        (
+            "off-bare",
+            r#""force_solid":"off""#,
+            "null",
+            64 | 1,
+            64,
+            512 | 1,
+            1,
+            1 | 4,
+            2 | 4,
+        ),
+        (
+            "on-thin",
+            r#""force_solid":"on""#,
+            thin,
+            64,
+            64 | 1,
+            0,
+            512,
+            0,
+            1,
+        ),
+        (
+            "off-full",
+            r#""force_solid":"off""#,
+            full,
+            64 | 1,
+            64 | 4,
+            512,
+            0,
+            0,
+            2,
+        ),
+        (
+            "unset",
+            r#""light":1"#,
+            "null",
+            64 | 1,
+            64 | 1,
+            512,
+            512,
+            1 | 4,
+            1 | 4,
+        ),
+    ];
+    for (label, properties, shapes, behaviour, solid, mob, mob_solid, definition, forced) in cases {
+        let declaration = format!(
+            r#"{{"template":"minecraft:test","item":false,"properties":{{{properties}}},"shapes":{shapes}}}"#
+        );
+        let (base, mods) = block_base(&format!("force-solid-{label}"), &[&declaration]);
+        let plan = Plan::new(&base, &mods).unwrap();
+        let mut table: J = serde_json::from_str(&format!(
+            r#"{{"blocks":[{{"name":"minecraft:test","class":["Block"],"interfaces":[],"fields":{{}}}}],"items":{{}},"states":[["minecraft:test",{behaviour},0,0,false,{{"id":"minecraft:test"}}],["minecraft:test",{behaviour},0,0,false,{{"id":"minecraft:test"}}]]}}"#
+        ))
+        .unwrap();
+        plan.json("block-behaviours.json", &mut table).unwrap();
+        let mut mobs: J = serde_json::from_str(&format!(
+            r#"{{"states":[["OPEN",{mob},1.0],["OPEN",{mob},1.0]]}}"#
+        ))
+        .unwrap();
+        plan.json("mob-data.json", &mut mobs).unwrap();
+        let table = serde_json::to_value(table).unwrap();
+        let mobs = serde_json::to_value(mobs).unwrap();
+        for state in [2, 3] {
+            assert_eq!(
+                table["states"][state][1].as_i64().unwrap(),
+                solid,
+                "{label} behaviours"
+            );
+            assert_eq!(
+                mobs["states"][state][1].as_u64().unwrap(),
+                mob_solid,
+                "{label} mob data"
+            );
+        }
+        let mut properties = Tag::Compound(Compound::from([(
+            "blocks".into(),
+            Tag::Compound(Compound::from([(
+                "minecraft:test".into(),
+                Tag::Byte(definition),
+            )])),
+        )]));
+        plan.nbt(&mut properties);
+        assert_eq!(
+            properties.get("blocks").unwrap().get("testmod:test"),
+            Some(&Tag::Byte(forced)),
+            "{label} block definition"
+        );
+        fs::remove_dir_all(base.parent().unwrap()).unwrap();
+    }
+}
+
+/// A declared `force_solid` replaces what the template forces; an undeclared one keeps it.
+#[test]
+fn declared_force_solid_wins_over_the_templates() {
+    for (label, properties, expected) in [
+        ("keeps", "", Some(true)),
+        ("off", r#""force_solid":"off""#, Some(false)),
+        ("on", r#""force_solid":"on""#, Some(true)),
+    ] {
+        let declaration = format!(
+            r#"{{"template":"minecraft:test","item":false,"properties":{{{properties}}}}}"#
+        );
+        let (base, mods) = block_base(&format!("force-solid-template-{label}"), &[&declaration]);
+        fs::create_dir_all(base.join("worldgen/blocks")).unwrap();
+        fs::write(
+            base.join("worldgen/blocks/block-properties.nbt"),
+            nbt::write_named(
+                &nbt::NamedTag {
+                    name: JavaString::from(""),
+                    tag: Tag::Compound(Compound::from([(
+                        JavaString::from("blocks"),
+                        Tag::Compound(Compound::from([(
+                            JavaString::from("minecraft:test"),
+                            Tag::Byte(1),
+                        )])),
+                    )])),
+                },
+                Limits::tables(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let plan = Plan::new(&base, &mods).unwrap();
+        assert_eq!(plan.blocks[0].force_solid, expected, "{label}");
+        fs::remove_dir_all(base.parent().unwrap()).unwrap();
+    }
+}
+
+/// `outline_offset: false` keeps the outline still under an `offset` while the model offset and the
+/// collision channel remain; `true` follows it only where there is an offset.
+#[test]
+fn outline_offset_decides_whether_the_outline_follows_the_offset() {
+    let shapes = r#","shapes":{"default":[[0,0,0,0.5,1,0.5]]}"#;
+    // (label, properties, shapes, expected outline_offset row).
+    let cases = [
+        (
+            "shaped-still",
+            r#""offset":"XZ","outline_offset":false"#,
+            shapes,
+            false,
+        ),
+        (
+            "shaped-follows",
+            r#""offset":"XZ","outline_offset":true"#,
+            shapes,
+            true,
+        ),
+        ("shaped-default", r#""offset":"XZ""#, shapes, true),
+        (
+            "bare-still",
+            r#""offset":"XZ","outline_offset":false"#,
+            "",
+            false,
+        ),
+        ("bare-default", r#""offset":"XZ""#, "", true),
+        (
+            "bare-inherited-still",
+            r#""outline_offset":false"#,
+            "",
+            false,
+        ),
+        (
+            "no-offset",
+            r#""offset":"NONE","outline_offset":true"#,
+            "",
+            false,
+        ),
+    ];
+    for (label, properties, shapes, expected) in cases {
+        let declaration = format!(
+            r#"{{"template":"minecraft:test","item":false,"properties":{{{properties}}}{shapes}}}"#
+        );
+        let (base, mods) = block_base(&format!("outline-offset-{label}"), &[&declaration]);
+        let row = r#"{"offset":true,"outline_offset":true}"#;
+        fs::write(
+            base.join("gameplay-facts.json"),
+            format!(r#"{{"states":[{row},{row}]}}"#),
+        )
+        .unwrap();
+        let plan = Plan::new(&base, &mods).unwrap();
+        let mut gameplay: J =
+            serde_json::from_str(&format!(r#"{{"states":[{row},{row}]}}"#)).unwrap();
+        plan.json("gameplay-facts.json", &mut gameplay).unwrap();
+        let Some(J::Arr(rows)) = gameplay.get("states") else {
+            panic!("states")
+        };
+        for row in &rows[2..] {
+            assert_eq!(
+                row.get("outline_offset"),
+                Some(&J::Bool(expected)),
+                "{label}"
+            );
+            // The model offset itself does not change with the outline.
+            assert_eq!(
+                row.get("offset"),
+                Some(&J::Bool(!label.starts_with("no-offset"))),
+                "{label}"
+            );
+        }
+        fs::remove_dir_all(base.parent().unwrap()).unwrap();
+    }
+    // The collision channel (1) keeps moving; the context outline channel (4) stays still.
+    for (outline_offset, channels) in [("", 1 | 4), (r#","outline_offset":false"#, 1)] {
+        let declaration = format!(
+            r#"{{"template":"minecraft:test","item":false,"properties":{{"offset":"XZ"{outline_offset}}},
+          "collision_shapes":{{"default":[[0,0,0,1,1,1]]}},
+          "outline_context_shapes":{{"living":{{"default":[[0.25,0,0.25,0.75,1,0.75]]}}}}}}"#
+        );
+        let (base, mods) = block_base("outline-offset-channels", &[&declaration]);
+        let plan = Plan::new(&base, &mods).unwrap();
+        let mut tag = Tag::compound([
+            (
+                "states",
+                Tag::List(vec![test_state_row("x"), test_state_row("y")]),
+            ),
+            ("shapes", Tag::List(vec![])),
+            ("cached_shapes", Tag::IntArray(vec![-1, -1])),
+        ]);
+        plan.nbt(&mut tag);
+        plan.declared_shapes(&mut tag, true).unwrap();
+        let Some(Tag::List(offsets)) = tag.get("shape_offsets") else {
+            panic!("offsets")
+        };
+        assert_eq!(offsets[0].get("channels"), Some(&Tag::Byte(channels)));
+        fs::remove_dir_all(base.parent().unwrap()).unwrap();
+    }
+}
+
+/// A still outline is not moved for occlusion either, so a full cube under an XZ offset stays solid.
+#[test]
+fn a_still_full_cube_outline_occludes_unmoved() {
+    for (label, outline, still) in [
+        ("follows", "", false),
+        ("still", r#","outline_offset":false"#, true),
+    ] {
+        let declaration = format!(
+            r#"{{"template":"minecraft:test","item":false,"properties":{{"offset":"XZ"{outline}}},"shapes":{{"default":[[0,0,0,1,1,1]]}}}}"#
+        );
+        let (base, mods) = block_base(&format!("still-full-cube-{label}"), &[&declaration]);
+        let row = r#"{"offset":true,"can_occlude":true,"shape_occlusion":false}"#;
+        fs::write(
+            base.join("gameplay-facts.json"),
+            format!(r#"{{"states":[{row},{row}]}}"#),
+        )
+        .unwrap();
+        let plan = Plan::new(&base, &mods).unwrap();
+        let mut gameplay: J =
+            serde_json::from_str(&format!(r#"{{"states":[{row},{row}]}}"#)).unwrap();
+        plan.json("gameplay-facts.json", &mut gameplay).unwrap();
+        let Some(J::Arr(rows)) = gameplay.get("states") else {
+            panic!("states")
+        };
+        for row in &rows[2..] {
+            assert_eq!(row.get("solid_render"), Some(&J::Bool(still)), "{label}");
+            assert_eq!(
+                row.get("shape_occlusion"),
+                Some(&J::Bool(!still)),
+                "{label}"
+            );
+            assert_eq!(
+                row.get("dampening"),
+                Some(&J::Num((if still { 15 } else { 0 }).into())),
+                "{label}"
+            );
+        }
+        fs::remove_dir_all(base.parent().unwrap()).unwrap();
+    }
+}
+
+/// `shape_for_light` (`useShapeForLightOcclusion`) decides the gameplay row's `shape_occlusion` flag, which
+/// the light tables read with `can_occlude`, over a partial outline's default and the template's.
+#[test]
+fn shape_for_light_decides_directional_light_occlusion() {
+    let partial = r#","shapes":{"default":[[0,0,0,1,0.5,1]]}"#;
+    // (label, properties, shapes, template row, expected shape_occlusion).
+    let blank = r#"{"can_occlude":false,"solid_render":false,"dampening":1,"skylight_down":false}"#;
+    let occluding = r#"{"can_occlude":true,"shape_occlusion":true}"#;
+    let plain = r#"{"can_occlude":true,"shape_occlusion":false}"#;
+    let cases = [
+        (
+            "partial-default",
+            r#""occludes":true"#,
+            partial,
+            blank,
+            true,
+        ),
+        (
+            "partial-off",
+            r#""occludes":true,"shape_for_light":false"#,
+            partial,
+            blank,
+            false,
+        ),
+        ("bare-default", r#""light":1"#, "", occluding, true),
+        (
+            "bare-off",
+            r#""shape_for_light":false"#,
+            "",
+            occluding,
+            false,
+        ),
+        ("bare-on", r#""shape_for_light":true"#, "", plain, true),
+        (
+            "no-occlusion",
+            r#""occludes":false,"shape_for_light":true"#,
+            "",
+            occluding,
+            false,
+        ),
+    ];
+    for (label, properties, shapes, row, expected) in cases {
+        let declaration = format!(
+            r#"{{"template":"minecraft:test","item":false,"properties":{{{properties}}}{shapes}}}"#
+        );
+        let (base, mods) = block_base(&format!("shape-for-light-{label}"), &[&declaration]);
+        let plan = Plan::new(&base, &mods).unwrap();
+        let mut gameplay: J =
+            serde_json::from_str(&format!(r#"{{"states":[{row},{row}]}}"#)).unwrap();
+        plan.json("gameplay-facts.json", &mut gameplay).unwrap();
+        let Some(J::Arr(rows)) = gameplay.get("states") else {
+            panic!("states")
+        };
+        for row in &rows[2..] {
+            assert_eq!(
+                row.get("shape_occlusion"),
+                Some(&J::Bool(expected)),
+                "{label}"
+            );
+        }
+        fs::remove_dir_all(base.parent().unwrap()).unwrap();
+    }
+}
+
 #[test]
 fn plain_block_properties_replace_template_facts_and_face_rule() {
     for value in [true, false] {

@@ -103,6 +103,12 @@ impl TryIntoEngine<()> for mod_api::BlockProperties {
                 mod_api::SpawnRule::OcelotOrParrot => engine::SpawnRule::OcelotOrParrot,
             }),
             redstone_conductor: self.redstone_conductor,
+            force_solid: self.force_solid.map(|force| match force {
+                mod_api::ForceSolid::On => engine::ForceSolid::On,
+                mod_api::ForceSolid::Off => engine::ForceSolid::Off,
+            }),
+            outline_offset: self.outline_offset,
+            shape_for_light: self.shape_for_light,
             vegetation: self.vegetation,
         })
     }
@@ -533,6 +539,26 @@ mod tests {
             };
             let expected: engine::BlockProperties =
                 serde_json::from_str(&format!(r#"{{"spawn_rule":"{json}"}}"#)).unwrap();
+            assert_eq!(draft.try_into_engine(&()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn block_property_flags_share_json_values() {
+        for (force, json) in [
+            (mod_api::ForceSolid::On, "on"),
+            (mod_api::ForceSolid::Off, "off"),
+        ] {
+            let draft = BlockProperties {
+                force_solid: Some(force),
+                outline_offset: Some(false),
+                shape_for_light: Some(true),
+                ..Default::default()
+            };
+            let expected: engine::BlockProperties = serde_json::from_str(&format!(
+                r#"{{"force_solid":"{json}","outline_offset":false,"shape_for_light":true}}"#
+            ))
+            .unwrap();
             assert_eq!(draft.try_into_engine(&()).unwrap(), expected);
         }
     }

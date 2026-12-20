@@ -232,6 +232,16 @@ pub struct BlockProperties {
     pub spawn_rule: Option<SpawnRule>,
     /// Overrides `BlockBehaviour.Properties.isRedstoneConductor` for every state; unset keeps shape or template rules.
     pub redstone_conductor: Option<bool>,
+    /// `forceSolidOn` (`"on"`) or `forceSolidOff` (`"off"`): `BlockState.isSolid` for every state
+    /// whatever the declared shape; unset keeps the template's answer, else the shape's.
+    pub force_solid: Option<ForceSolid>,
+    /// `false` keeps the selection outline still under an `offset` (collision and interaction
+    /// shapes still move); `true` follows the offset; unset keeps the template's.
+    pub outline_offset: Option<bool>,
+    /// `useShapeForLightOcclusion`: `false` lets light pass the block as if it had no occlusion
+    /// shape, `true` has the shape stop it by face. Needs `occludes`; unset keeps the template's
+    /// answer, else a partial declared outline's.
+    pub shape_for_light: Option<bool>,
     /// Opt into `VegetationBlock` survival independently of the template.
     #[serde(default)]
     pub vegetation: bool,
@@ -253,6 +263,14 @@ pub enum SpawnRule {
     Never,
     /// Only ocelots and parrots spawn on the block (`Blocks::ocelotOrParrot`).
     OcelotOrParrot,
+}
+
+/// `BlockBehaviour.Properties.forceSolidOn` and `forceSolidOff`.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ForceSolid {
+    On,
+    Off,
 }
 
 /// Vanilla's per-column offset mode (`BlockBehaviour.OffsetType`).

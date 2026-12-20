@@ -18,7 +18,7 @@ use crate::{
     Result,
     blocks::MAP_COLORS,
     mobs::data::{
-        PartAnswers, PathComputationType, REDSTONE_CONDUCTOR, STURDY_TOP, VALID_EMPTY_SPAWN,
+        PartAnswers, PathComputationType, REDSTONE_CONDUCTOR, SOLID, STURDY_TOP, VALID_EMPTY_SPAWN,
         VALID_SPAWN, VALID_SPAWN_ICE, VALID_SPAWN_LEAVES,
     },
 };
@@ -40,8 +40,8 @@ use sunrise_core::{
 };
 use sunrise_mod_package::content::{
     Block, BlockEntityType, BlockShapes, Content, ContextCollision, CreativeTab, EntityType,
-    FluidLook, Item, LocalDeclaration, MenuType, MobEffect, Rarity, SpawnRule, StateProperty,
-    StateValues, check_face_rule_properties,
+    FluidLook, ForceSolid, Item, LocalDeclaration, MenuType, MobEffect, Rarity, SpawnRule,
+    StateProperty, StateValues, check_face_rule_properties,
 };
 use sunrise_mod_package::manifest::{
     JarInputsError, JarRef, collect_jar_requirements, missing_jars,
