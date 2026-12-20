@@ -41,18 +41,24 @@ impl crate::game::ServerGame<'_> {
         &self,
         lp: &crate::game::server_side::ServerTurn,
     ) -> Option<mod_api::EntityRef> {
-        let epoch = self
-            .common
-            .native_lifecycle
-            .epoch()
-            .unwrap_or(mod_api::WorldEpoch::new(0));
         let id = if self.server.players.actor_conn().is_some() {
             self.native_acting_entity(lp)
         } else {
             self.own_entity_id(lp) as u32
         };
-        mod_api::EntityId::new(id)
-            .map(|id| mod_api::EntityRef::new(epoch, id, mod_api::Incarnation::ENTITY))
+        if let Some(minted) = self.server_acting_body_entity(lp, id) {
+            return Some(minted);
+        }
+        if self.common.native_lifecycle.epoch().is_some() {
+            return None;
+        }
+        mod_api::EntityId::new(id).map(|id| {
+            mod_api::EntityRef::new(
+                mod_api::WorldEpoch::new(0),
+                id,
+                mod_api::Incarnation::ENTITY,
+            )
+        })
     }
 
     /// `ServerPlayer.completeUsingItem`: the player's own client is told
