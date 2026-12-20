@@ -17,6 +17,7 @@ use sunrise_sim::store::classes_generated::kind_spec;
 use sunrise_sim::store::family::Family;
 use sunrise_sim::store::key::EntityKey;
 use sunrise_sim::store::occupant::ServerOccupant;
+use sunrise_sim::store::query::{QueryControl, QueryHit, QueryRoute};
 
 /// The mod API face of an engine direction.
 fn api_face(direction: sunrise_core::geometry::Direction) -> BlockFace {
@@ -118,6 +119,39 @@ pub fn server_occupant_incarnation(occupant: ServerOccupant) -> Option<Incarnati
 /// Whether `entity`'s incarnation matches the exact server occupant holding its wire id.
 pub fn server_occupant_matches_incarnation(occupant: ServerOccupant, entity: EntityRef) -> bool {
     server_occupant_incarnation(occupant) == Some(entity.incarnation())
+}
+
+/// Walks the entities and dragon parts of a server level's store whose boxes meet `bounds`, in
+/// `Level.getEntities` order, until `visit` breaks. `visit` gets the wire id and the key of the
+/// store entry that holds the position (the dragon, for one of its parts).
+pub fn visit_server_store_in(
+    store: &sunrise_sim::store::entity_store::EntityStore<ServerOccupant>,
+    bounds: Aabb,
+    visit: &mut dyn FnMut(mod_api::EntityId, EntityKey) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let mut flow = ControlFlow::Continue(());
+    store.visit(bounds, QueryRoute::Untyped { except: None }, |hit| {
+        let (id, key) = match hit {
+            QueryHit::Occupant(occupant) => {
+                match occupant
+                    .entity_key()
+                    .and_then(|key| store.base(key).map(|base| (base.id, key)))
+                {
+                    Some(found) => found,
+                    None => return QueryControl::Continue,
+                }
+            }
+            QueryHit::Part {
+                dragon, part_id, ..
+            } => (part_id, dragon),
+        };
+        if visit(id, key).is_break() {
+            flow = ControlFlow::Break(());
+            return QueryControl::Stop;
+        }
+        QueryControl::Continue
+    });
+    flow
 }
 
 impl crate::game::CommonGame<'_> {

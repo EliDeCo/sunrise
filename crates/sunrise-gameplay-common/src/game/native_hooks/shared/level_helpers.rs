@@ -39,6 +39,78 @@ impl GameLevel<'_> {
         true
     }
 
+    /// `LevelRef::visit_entities_in` for a hook's `LevelWriteHost`: the entities of this level whose boxes meet the box, in
+    /// `ServerLevel.getEntities` order, as `ServerGame::server_level_visit_entities_in` visits them, except that it cannot skip an entity
+    /// the server holds out of its level for its own tick. Players are not in the walk. Reads only.
+    pub(in crate::game) fn native_visit_entities_in(
+        &self,
+        min: [f64; 3],
+        max: [f64; 3],
+        visit: &mut dyn FnMut(mod_api::EntityRef) -> core::ops::ControlFlow<()>,
+    ) -> Result<core::ops::ControlFlow<()>, mod_api::LevelReadError> {
+        let (crate::game::LevelEntities::Server(store), Some(level), true) =
+            (self.store, self.api_level, self.native_authoritative)
+        else {
+            return Err(mod_api::LevelReadError::Unavailable);
+        };
+        if !min.iter().chain(&max).all(|v| v.is_finite()) {
+            return Err(mod_api::LevelReadError::Unavailable);
+        }
+        let bounds = sunrise_core::geometry::Aabb::new(
+            sunrise_core::geometry::Vec3::new(min[0], min[1], min[2]),
+            sunrise_core::geometry::Vec3::new(max[0], max[1], max[2]),
+        );
+        Ok(
+            crate::game::native_entity_refs_common::visit_server_store_in(
+                store,
+                bounds,
+                &mut |id, key| {
+                    let accessible = self.store.base(key).is_some_and(|base| {
+                        sunrise_sim::lan::entity::entity_section_accessible(
+                            &self.world.chunks,
+                            base.position().components(),
+                        )
+                    });
+                    let entity =
+                        mod_api::EntityRef::new(level.epoch(), id, mod_api::Incarnation::ENTITY);
+                    if accessible && visit(entity).is_break() {
+                        core::ops::ControlFlow::Break(())
+                    } else {
+                        core::ops::ControlFlow::Continue(())
+                    }
+                },
+            ),
+        )
+    }
+    /// `Entity.teleportTo` (in `dimension` when given) for a hook's `LevelWriteHost`: queued with the level's other effects and run by the server
+    /// as `/tp` does once the hook has returned. False off an authoritative server, for another epoch's handle or for a non-finite place.
+    /// Inside a transaction it waits for the commit and an abort drops it.
+    pub(in crate::game) fn native_queue_entity_teleport(
+        &mut self,
+        entity: mod_api::EntityRef,
+        dimension: Option<&str>,
+        pos: [f64; 3],
+        rotation: Option<[f32; 2]>,
+    ) -> bool {
+        let accepted = self
+            .native_authoritative
+            .then(|| {
+                crate::game::spill_common::EntityTeleport::accept(
+                    self.api_level.map(mod_api::LevelRef::epoch),
+                    entity,
+                    dimension,
+                    pos,
+                    rotation,
+                )
+            })
+            .flatten();
+        let Some(teleport) = accepted else {
+            return false;
+        };
+        self.spill.teleports.push(teleport);
+        true
+    }
+
     /// Queue particles in this authoritative level. A zero count sends one
     /// directional particle. The return value means accepted, not delivered.
     /// Block particle types require their block state; item, trail and

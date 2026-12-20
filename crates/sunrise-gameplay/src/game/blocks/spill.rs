@@ -18,9 +18,10 @@ use sunrise_gameplay_common::game::container_loot_level::{
     OwnedEntityFacts, OwnedNbt, SliceDynamicDrops, state_block_facts,
 };
 use sunrise_gameplay_common::game::spill_common::{
-    BlockDrops, BlockItemDrop, Pending, Spawn, UsedDrops, live_full_metadata, saved_entity,
-    world_source,
+    BlockDrops, BlockItemDrop, EntityTeleport, Pending, Spawn, UsedDrops, live_full_metadata,
+    saved_entity, world_source,
 };
+use sunrise_gameplay_common::game::transactions::{After, TransactionsGameExt as _};
 use sunrise_items::items::{BlockLootRoll, ItemStack};
 use sunrise_level::containers::BlockEntity;
 use sunrise_level::world::loan::RandomLoan;
@@ -564,8 +565,8 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    /// Add the item entities the block behaviour spawned and follow up on the
-    /// block entities it removed.
+    /// Add the item entities the block behaviour spawned, follow up on the
+    /// block entities it removed and run the teleports its hooks asked for.
     pub fn flush_spill(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         if self.server.spill.0.is_empty() {
             return;
@@ -599,6 +600,38 @@ impl crate::game::ServerGame<'_> {
                 self.container_opener_event(lp, key, false);
                 lp.common.pl.container = None;
             }
+        }
+        self.queue_hook_teleports(lp, spill.teleports);
+    }
+
+    /// Runs each teleport now, or at the open transaction's commit; an abort drops it.
+    pub(in crate::game) fn queue_hook_teleports(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        teleports: Vec<EntityTeleport>,
+    ) {
+        for teleport in teleports {
+            self.after_commit(lp, After::EntityTeleport(Box::new(teleport)));
+        }
+    }
+
+    pub(in crate::game) fn run_hook_teleport(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        teleport: EntityTeleport,
+    ) {
+        let EntityTeleport {
+            entity,
+            dimension,
+            pos,
+            rotation,
+        } = teleport;
+        let moved = match &dimension {
+            None => self.entity_teleport_to(lp, entity, pos, rotation),
+            Some(dimension) => self.entity_teleport_to_level(lp, entity, dimension, pos, rotation),
+        };
+        if !moved {
+            log::debug!("a block hook's teleport of {entity:?} was refused");
         }
     }
 }

@@ -4812,6 +4812,107 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn level_writer_visits_and_teleports_entities() {
+        sunrise_gameplay_common::game::in_own_process(
+            "cut_layout::game::server_side::native_entity_refs::tests::level_writer_visits_and_teleports_entities",
+            || {
+                use core::ops::ControlFlow;
+                use mod_api::LevelWriteHost;
+                use sunrise_core::geometry::Vec3;
+                use sunrise_gameplay::game::server_side::journal_level_write::JournalLevelWrite;
+                use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
+                use sunrise_level::chunk::Chunk;
+                use sunrise_sim::mobs::Mob;
+
+                with_game(|game| {
+                    game.with_turn(|game, lp| {
+                        game.options.dedicated = Some(Vec::new());
+                        lp.lv
+                            .streaming
+                            .insert_remote(&mut lp.common.lv.world, Chunk::empty(0, 0));
+                        let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                        let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+                        let pig = Mob::new(kind, 0.0);
+                        let base = sunrise_sim::store::base::EntityBase::new(
+                            mod_api::EntityId::new(42).unwrap(),
+                            pig.kind.type_key,
+                            [0, 0, 0, 42],
+                            Vec3::new(2.5, 64.0, 2.5),
+                            sunrise_sim::store::base::DEFAULT_MAX_AIR,
+                        );
+                        game.admit_new_mob(
+                            lp,
+                            base,
+                            sunrise_sim::store::cold::ColdBase::new(),
+                            pig,
+                        );
+                        let pig = game.entity(lp, 42).unwrap();
+
+                        let position = |lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+                            let key = lp
+                                .common
+                                .lv
+                                .store
+                                .by_id(mod_api::EntityId::new(42).unwrap())
+                                .and_then(|occupant| occupant.entity_key())
+                                .unwrap();
+                            lp.common
+                                .lv
+                                .store
+                                .base(key)
+                                .unwrap()
+                                .position()
+                                .components()
+                        };
+                        let mut find_pig = |entity| {
+                            if entity == pig {
+                                ControlFlow::Break(())
+                            } else {
+                                ControlFlow::Continue(())
+                            }
+                        };
+                        let (min, max) = ([2.0, 63.0, 2.0], [3.0, 66.0, 3.0]);
+                        // The first round aborts and the second commits.
+                        for commit in [false, true] {
+                            let result = game.storage_transaction(lp, |game, lp, _| {
+                                let mut journal = JournalLevelWrite::new(lp, game, level).unwrap();
+                                let writer: &mut dyn LevelWriteHost = &mut journal;
+                                assert_eq!(
+                                    writer.visit_entities_in(min, max, &mut find_pig),
+                                    Ok(ControlFlow::Break(()))
+                                );
+                                assert_eq!(
+                                    writer.visit_entities_in(
+                                        [-1e300; 3],
+                                        [1e300; 3],
+                                        &mut find_pig
+                                    ),
+                                    Ok(ControlFlow::Break(()))
+                                );
+                                assert!(writer.entity_teleport_to(pig, [10.5, 64.0, 10.5], None));
+                                // Nothing has moved before the commit.
+                                assert_eq!(
+                                    writer.visit_entities_in(min, max, &mut find_pig),
+                                    Ok(ControlFlow::Break(()))
+                                );
+                                if commit { Ok(()) } else { Err(()) }
+                            });
+                            assert_eq!(result.is_ok(), commit);
+                            let expected = if commit {
+                                [10.5, 64.0, 10.5]
+                            } else {
+                                [2.5, 64.0, 2.5]
+                            };
+                            assert_eq!(position(lp), expected);
+                        }
+                    });
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn destroy_block_passes_breaker_to_loot_and_game_event() {
         sunrise_gameplay_common::game::in_own_process(
             "cut_layout::game::server_side::native_entity_refs::tests::destroy_block_passes_breaker_to_loot_and_game_event",

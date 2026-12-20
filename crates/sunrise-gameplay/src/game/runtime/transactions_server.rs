@@ -3221,6 +3221,7 @@ impl crate::game::ServerGame<'_> {
                 self.commit_dispense_feedback(lp, pos, facing, event);
             }
             After::LevelWrite(write) => self.commit_level_write(lp, *write),
+            After::EntityTeleport(teleport) => self.run_hook_teleport(lp, *teleport),
             After::PlacementEffect(effect) => self.publish_placement_effect(lp, *effect),
             After::WitherPattern(found, cells) => {
                 let _ = self.finish_wither_pattern(lp, found, &cells);

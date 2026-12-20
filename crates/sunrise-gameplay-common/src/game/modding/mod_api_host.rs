@@ -1693,6 +1693,36 @@ impl<'a: 'b, 'b, T: std::ops::DerefMut<Target = Ticks>> mod_api::LevelWriteHost
     fn perform_bonemeal(&mut self, pos: [i32; 3]) -> bool {
         self.level.native_bonemeal_perform(&mut self.ticks, pos)
     }
+
+    fn visit_entities_in(
+        &self,
+        min: [f64; 3],
+        max: [f64; 3],
+        visit: &mut dyn FnMut(mod_api::EntityRef) -> core::ops::ControlFlow<()>,
+    ) -> Result<core::ops::ControlFlow<()>, mod_api::LevelReadError> {
+        self.level.native_visit_entities_in(min, max, visit)
+    }
+
+    fn entity_teleport_to(
+        &mut self,
+        entity: mod_api::EntityRef,
+        pos: [f64; 3],
+        rotation: Option<[f32; 2]>,
+    ) -> bool {
+        self.level
+            .native_queue_entity_teleport(entity, None, pos, rotation)
+    }
+
+    fn entity_teleport_to_level(
+        &mut self,
+        entity: mod_api::EntityRef,
+        dimension: &str,
+        pos: [f64; 3],
+        rotation: Option<[f32; 2]>,
+    ) -> bool {
+        self.level
+            .native_queue_entity_teleport(entity, Some(dimension), pos, rotation)
+    }
 }
 
 // Each side binds its own loaded tags, so a predicting client's level answers from the synced ones.

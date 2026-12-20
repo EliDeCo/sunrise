@@ -13,6 +13,7 @@ use sunrise_gameplay_common::game::creatures::NativeSound;
 use sunrise_gameplay_common::game::journal_level_effects::PendingWrite;
 use sunrise_gameplay_common::game::native_hooks::SharedGameExt1 as _;
 use sunrise_gameplay_common::game::native_level_signals::ReadLevel;
+use sunrise_gameplay_common::game::spill_common::EntityTeleport;
 use sunrise_gameplay_common::game::transactions::{After, LevelKey};
 use sunrise_sim::lan::server_effects::ServerQueuedParticle;
 use sunrise_world::{
@@ -260,6 +261,23 @@ impl<'g, 'a> JournalLevelWrite<'g, 'a> {
         collected
     }
 
+    fn queue_teleport(
+        &mut self,
+        entity: mod_api::EntityRef,
+        dimension: Option<&str>,
+        pos: [f64; 3],
+        rotation: Option<[f32; 2]>,
+    ) -> bool {
+        let epoch = Some(self.level.epoch());
+        let Some(teleport) = EntityTeleport::accept(epoch, entity, dimension, pos, rotation) else {
+            return false;
+        };
+        self.at
+            .g
+            .queue_hook_teleports(&mut *self.at.lp, vec![teleport]);
+        true
+    }
+
     fn queue(&mut self, write: PendingWrite) -> bool {
         self.at
             .g
@@ -496,6 +514,39 @@ impl LevelWriteHost for JournalLevelWrite<'_, '_> {
     #[inline]
     fn destroy_block(&mut self, pos: [i32; 3], drop: bool) -> bool {
         JournalLevelWrite::destroy_block(self, pos, drop, None, None, false).is_some()
+    }
+
+    #[inline]
+    fn visit_entities_in(
+        &self,
+        min: [f64; 3],
+        max: [f64; 3],
+        visit: &mut dyn FnMut(mod_api::EntityRef) -> core::ops::ControlFlow<()>,
+    ) -> Result<core::ops::ControlFlow<()>, mod_api::LevelReadError> {
+        self.at
+            .g
+            .server_level_visit_entities_in(&*self.at.lp, self.level, min, max, visit)
+    }
+
+    #[inline]
+    fn entity_teleport_to(
+        &mut self,
+        entity: mod_api::EntityRef,
+        pos: [f64; 3],
+        rotation: Option<[f32; 2]>,
+    ) -> bool {
+        self.queue_teleport(entity, None, pos, rotation)
+    }
+
+    #[inline]
+    fn entity_teleport_to_level(
+        &mut self,
+        entity: mod_api::EntityRef,
+        dimension: &str,
+        pos: [f64; 3],
+        rotation: Option<[f32; 2]>,
+    ) -> bool {
+        self.queue_teleport(entity, Some(dimension), pos, rotation)
     }
 
     #[inline]
