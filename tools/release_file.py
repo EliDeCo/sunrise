@@ -30,8 +30,10 @@ LAUNCHER_MIN = "1.0.0"
 # (tools/prebuilt_game.py `lists_programs`).
 UNKNOWN_KINDS_LAUNCHER = ""
 CHANNELS = ("nightly", "dev", "stable")
+MC_VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?"
 # A stable release's build is its tag, `<target>-<semver>` (tools/release_train.py STABLE_TAG).
-STABLE_BUILD = r"\d+\.\d+(?:\.\d+)?-(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+STABLE_BUILD = rf"({MC_VERSION})-(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+BRANCH_RE = rf"(dev|nightly|release)/({MC_VERSION})"
 VERSION_RS = "crates/sunrise-core/src/version.rs"
 RUST_VERSION = "tools/ci/rust-version"
 
@@ -44,30 +46,58 @@ def constant(source: str, name: str) -> str:
     return found.group(1).strip('"')
 
 
-def facts(read: Callable[[str], str], channel: str, date: str, commit: str, build: str = "") -> dict:
-    """The release file for the build of `commit` on `channel`, reading the commit's files with `read`. A stable
-    release names its tag in `build`; the other channels' builds are `<channel>-<date>-<short commit>`."""
+def facts(read: Callable[[str], str], channel: str, date: str, commit: str, build: str = "", *, branch: str = "") -> dict:
+    """The release file for the build of `commit` on `channel`, reading the commit's files with `read`."""
     if channel not in CHANNELS:
         raise SystemExit(f"--channel takes {' or '.join(CHANNELS)}, not {channel}")
-    if (channel == "stable") != bool(build) or (build and not re.fullmatch(STABLE_BUILD, build)):
-        raise SystemExit(f"--build takes a release's tag, like 26.3-0.1.0, for --channel stable only, not {build!r}")
-    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+    if not re.fullmatch(r"[0-9a-f]{40}", commit, re.ASCII):
         raise SystemExit(f"--commit takes a full commit id, not {commit}")
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date, re.ASCII):
         raise SystemExit(f"--date takes YYYY-MM-DD, not {date}")
     version = read(VERSION_RS)
-    return {
+    version_id = constant(version, "VERSION_ID")
+    valid_mc = re.fullmatch(MC_VERSION, version_id, re.ASCII) is not None
+    if channel == "stable":
+        matched = re.fullmatch(STABLE_BUILD, build, re.ASCII) if build else None
+        if not matched or matched.group(1) != version_id:
+            raise SystemExit(f"--build takes a release tag matching VERSION_ID {version_id}, not {build!r}")
+        resolved_build = build
+    else:
+        legacy = f"{channel}-{date}-{commit[:7]}"
+        versioned = f"{channel}-{version_id}-{date}-{commit[:7]}" if valid_mc else None
+        if not build:
+            resolved_build = legacy
+        elif build == legacy or (versioned is not None and build == versioned):
+            resolved_build = build
+        else:
+            raise SystemExit(
+                f"--build for --channel {channel} must be {legacy!r}"
+                + (f" or {versioned!r}" if versioned else "")
+                + f", not {build!r}"
+            )
+    if branch:
+        expected_prefix = "release" if channel == "stable" else channel
+        matched_branch = re.fullmatch(BRANCH_RE, branch, re.ASCII)
+        allowed_main = channel in ("nightly", "dev") and branch == "main"
+        if not allowed_main and not (
+            matched_branch and matched_branch.group(1) == expected_prefix and matched_branch.group(2) == version_id
+        ):
+            raise SystemExit(f"--branch for --channel {channel} and VERSION_ID {version_id} is invalid: {branch!r}")
+    document = {
         "contract": CONTRACT,
         "launcher_min": LAUNCHER_MIN,
         "channel": channel,
-        "build": build or f"{channel}-{date}-{commit[:7]}",
+        "build": resolved_build,
         "commit": commit,
-        "version_id": constant(version, "VERSION_ID"),
+        "version_id": version_id,
         "vanilla": constant(version, "VANILLA_VERSION"),
         "protocol": int(constant(version, "PROTOCOL_VERSION")),
         "java_major": int(constant(version, "JAVA_VERSION")),
         "rust": read(RUST_VERSION).strip(),
     }
+    if branch:
+        document["branch"] = branch
+    return document
 
 
 def git_reader(commit: str) -> Callable[[str], str]:
@@ -82,12 +112,21 @@ def main(argv: list[str] | None = None) -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     write = commands.add_parser("write", help="write the release file of one build")
     write.add_argument("--channel", required=True, choices=CHANNELS)
-    write.add_argument("--build", default="", help="--channel stable: the release's tag (26.3-0.1.0)")
+    write.add_argument(
+        "--build",
+        default="",
+        help="stable tag (26.3-0.1.0) or nightly/dev build ID (<channel>-[<mc>-]<date>-<short commit>)",
+    )
+    write.add_argument(
+        "--branch",
+        default="",
+        help="optional release branch, e.g. main, dev/26.4, nightly/26.4, release/26.4.1",
+    )
     write.add_argument("--date", required=True, help="the build's date, YYYY-MM-DD (UTC)")
     write.add_argument("--commit", required=True, help="the full id of the commit built")
     write.add_argument("out", type=Path)
     args = parser.parse_args(argv)
-    document = facts(git_reader(args.commit), args.channel, args.date, args.commit, args.build)
+    document = facts(git_reader(args.commit), args.channel, args.date, args.commit, args.build, branch=args.branch)
     args.out.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     print(f"{args.out}: contract {CONTRACT}, {document['build']}, Minecraft {document['version_id']}", file=sys.stderr)
 

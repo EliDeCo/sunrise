@@ -34,6 +34,8 @@ pub(crate) const CACHE: &str = ".sunrise/cache";
 pub(crate) const BUILD_DATA: &str = "build-data";
 /// The releases' base, when `SUNRISE_SDK_BASE` names none.
 const BASE: &str = sunrise_addresses::SDK_RELEASES;
+/// Maximum number of GitHub release list pages fetched when resolving a short SHA.
+const MAX_RELEASE_LIST_PAGES: usize = 20;
 /// The build and signing policy a folder was verified under. Write this stamp last, so an old
 /// commit-only stamp or an incomplete fetch is never taken for a verified cache hit.
 const STAMP: &str = "build";
@@ -270,9 +272,9 @@ pub(crate) fn pin(project: &Path) -> Result<String, String> {
 }
 
 /// The build id `text` names: a full sha as written; a game release's tag through that release's
-/// `sdk.json` (`nightly` and `nightly-<date>` as the mirror holds it; a Stable tag such as
-/// `26.3-0.1.0`, or a Dev build's `dev-<date>-<short sha>`, checked against the sums signed for
-/// that tag); a short sha through the releases listed.
+/// `sdk.json` (rolling or dated Nightly, legacy or versioned, as the mirror holds it; a Stable tag
+/// such as `26.3-0.1.0` or `26.4.1-0.1.0`, or a Dev build's `dev-[<mc>-]<date>-<short sha>`,
+/// checked against the sums signed for that tag); a short sha through the releases listed.
 /// `release_keys` check a Stable or Dev tag's own sums: the game's release keys, never the
 /// developer key a debug build also trusts for an `sdk-<sha>`.
 pub(crate) fn resolve(
@@ -284,16 +286,10 @@ pub(crate) fn resolve(
         return Ok(text.to_owned());
     }
     // A release name becomes a path segment: only its exact forms are taken.
-    let nightly = text == sunrise_release_sign::NIGHTLY
-        || sunrise_release_sign::nightly_date(text)
-            .is_some_and(|date| text.len() == 8 + date.len());
+    let nightly = sunrise_release_sign::parse_nightly_tag(text).is_some();
     let stable = sunrise_mod_package::index::stable_tag(text).is_some();
-    // A Dev build's tag is its version, `<channel>-<date>-<short sha>`, signed as such.
-    let build = sunrise_release_sign::Channel::of(text).filter(|&channel| {
-        channel != sunrise_release_sign::Channel::Nightly
-            && sunrise_release_sign::is_build(channel, text)
-    });
-    if nightly || stable || build.is_some() {
+    let dev_build = sunrise_release_sign::parse_build(sunrise_release_sign::Channel::Dev, text);
+    if nightly || stable || dev_build.is_some() {
         let missing = |e: String| {
             format!(
                 "Release {text} has no SDK ({e}). Choose a build that has one, using its full SHA."
@@ -306,15 +302,15 @@ pub(crate) fn resolve(
             let sums = base
                 .read(text, sunrise_release_sign::SUMS, SMALL)
                 .map_err(missing)?;
-            let signature = match build {
+            let signature = match dev_build {
                 Some(_) => sunrise_release_sign::SIGNATURE_V2,
                 None => sunrise_release_sign::SIGNATURE,
             };
             let signature = base.read(text, signature, SMALL).map_err(missing)?;
             let signature = String::from_utf8_lossy(&signature);
-            let expected = match build {
-                Some(channel) => sunrise_release_sign::build_digest(
-                    channel,
+            let expected = match dev_build {
+                Some(dev) => sunrise_release_sign::build_digest(
+                    dev.channel,
                     text,
                     sdk::INDEX,
                     Some(&sums),
@@ -344,6 +340,8 @@ pub(crate) fn resolve(
         #[derive(serde::Deserialize)]
         struct Commit {
             commit: String,
+            #[serde(default)]
+            game: Option<String>,
         }
         // Only a pointer: the build it names is verified when it is fetched.
         let named: Named = serde_json::from_slice(&bytes)
@@ -351,13 +349,24 @@ pub(crate) fn resolve(
         if !sunrise_mod_package::manifest::revision(&named.build.commit) {
             return Err(format!("Release {text}'s {} names no build", sdk::INDEX));
         }
-        if let Some(short) = build.and_then(|_| text.rsplit('-').next())
-            && !named.build.commit.starts_with(short)
+        if let Some(expected_game) = sunrise_release_sign::tag_game_line(text) {
+            let Some(actual_game) = named.build.game.as_deref() else {
+                return Err(format!(
+                    "Release {text}'s {} names no game version",
+                    sdk::INDEX
+                ));
+            };
+            sunrise_release_sign::check_game_version(text, expected_game, actual_game)
+                .map_err(|e| format!("Release {text}'s {}: {e}", sdk::INDEX))?;
+        }
+        if let Some(dev) = dev_build
+            && !named.build.commit.starts_with(dev.commit)
         {
             return Err(format!(
-                "Release {text}'s {} names build {}, not {short}",
+                "Release {text}'s {} names build {}, not {}",
                 sdk::INDEX,
-                named.build.commit
+                named.build.commit,
+                dev.commit
             ));
         }
         return Ok(named.build.commit);
@@ -385,7 +394,7 @@ pub(crate) fn resolve(
         };
     }
     Err(format!(
-        "`{text}` is not a build: write `nightly`, `nightly-<YYYY-MM-DD>`, a Stable tag such as `26.3-0.1.0`, `dev-<YYYY-MM-DD>-<short sha>`, or a commit sha (7 to 40 hex digits)"
+        "`{text}` is not a build: write `nightly`, `nightly-<mc>`, `nightly-[<mc>-]<YYYY-MM-DD>`, a Stable tag such as `26.3-0.1.0`, `dev-[<mc>-]<YYYY-MM-DD>-<short sha>`, or a commit sha (7 to 40 hex digits)"
     ))
 }
 
@@ -414,6 +423,73 @@ pub(crate) enum Base {
     Url(String),
     /// `<folder>/<release>/<file>`.
     Folder(PathBuf),
+}
+
+fn next_page_link(link_header: &str) -> Option<&str> {
+    let mut rest = link_header;
+    while let Some(start) = rest.find('<') {
+        let after_open = &rest[start + 1..];
+        let end = after_open.find('>')?;
+        let url = after_open[..end].trim();
+        let after_close = &after_open[end + 1..];
+        let (params, tail) = match after_close.find(',') {
+            Some(comma) => (&after_close[..comma], &after_close[comma + 1..]),
+            None => (after_close, ""),
+        };
+        let is_next = params.split(';').skip(1).any(|param| {
+            let Some((key, value)) = param.split_once('=') else {
+                return false;
+            };
+            key.trim().eq_ignore_ascii_case("rel")
+                && value
+                    .trim()
+                    .trim_matches('"')
+                    .split_ascii_whitespace()
+                    .any(|rel| rel.eq_ignore_ascii_case("next"))
+        });
+        if is_next && !url.is_empty() {
+            return Some(url);
+        }
+        rest = tail;
+    }
+    None
+}
+
+fn same_origin(base: &url::Url, candidate: &str) -> Result<url::Url, String> {
+    let parsed =
+        url::Url::parse(candidate).map_err(|e| format!("invalid next-page Link URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.scheme() != base.scheme()
+        || parsed.origin() != base.origin()
+    {
+        return Err("refused cross-origin next-page Link URL".into());
+    }
+    Ok(parsed)
+}
+
+fn list_releases_paginated<F>(
+    first_url: &str,
+    max_pages: usize,
+    mut fetch_page: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut(&str) -> Result<(Vec<String>, Option<String>), String>,
+{
+    let first = url::Url::parse(first_url).map_err(|e| format!("{first_url}: {e}"))?;
+    let mut current = first.clone();
+    let mut all = Vec::new();
+    for _ in 0..max_pages {
+        let (tags, next_link) = fetch_page(current.as_str())?;
+        if tags.is_empty() {
+            break;
+        }
+        all.extend(tags);
+        match next_link.as_deref().and_then(next_page_link) {
+            Some(next) => current = same_origin(&first, next)?,
+            None => break,
+        }
+    }
+    Ok(all)
 }
 
 impl Base {
@@ -464,19 +540,39 @@ impl Base {
                 .map_err(|e| format!("{}: {e}", base.display()))?
                 .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
                 .collect()),
-            Self::Url(base) if base == BASE => {
-                let api = sunrise_addresses::SDK_RELEASE_LIST;
-                let text = sunrise_proxy::get(api, &[], None)
-                    .map_err(|e| format!("{api}: {e}"))?
-                    .into_string()
-                    .map_err(|e| e.to_string())?;
-                let releases: Vec<serde_json::Value> =
-                    serde_json::from_str(&text).map_err(|e| format!("{api}: {e}"))?;
-                Ok(releases
-                    .iter()
-                    .filter_map(|release| release["tag_name"].as_str().map(str::to_owned))
-                    .collect())
-            }
+            Self::Url(base) if base == BASE => list_releases_paginated(
+                sunrise_addresses::SDK_RELEASE_LIST,
+                MAX_RELEASE_LIST_PAGES,
+                |url| {
+                    let response = sunrise_proxy::get(
+                        url,
+                        &[
+                            ("Accept", "application/vnd.github+json"),
+                            ("User-Agent", "cargo-sunrise-mod"),
+                        ],
+                        None,
+                    )
+                    .map_err(|e| format!("{url}: {e}"))?;
+                    let link = response.header("Link").map(str::to_owned);
+                    let mut bytes = Vec::new();
+                    response
+                        .into_reader()
+                        .take(SMALL + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|e| format!("{url}: {e}"))?;
+                    if bytes.len() as u64 > SMALL {
+                        return Err(format!("{url} is larger than {SMALL} bytes"));
+                    }
+                    let text = String::from_utf8(bytes).map_err(|e| format!("{url}: {e}"))?;
+                    let releases: Vec<serde_json::Value> =
+                        serde_json::from_str(&text).map_err(|e| format!("{url}: {e}"))?;
+                    let tags = releases
+                        .iter()
+                        .filter_map(|release| release["tag_name"].as_str().map(str::to_owned))
+                        .collect();
+                    Ok((tags, link))
+                },
+            ),
             Self::Url(base) => Err(format!(
                 "{base} lists no releases: write the build's full sha"
             )),
@@ -818,6 +914,11 @@ fn fetch_build_verified(
     crate::internals::check_output_dir(&dir)?;
     let sdk =
         fetch_verified(base, keys, &build, &dir, false).map_err(|e| named(text, &build, e))?;
+    // Bind even unsigned Nightly pointers to the signed sdk.json's game version.
+    if let Some(expected_game) = sunrise_release_sign::tag_game_line(text) {
+        sunrise_release_sign::check_game_version(text, expected_game, &sdk.index.build.game)
+            .map_err(|e| named(text, &build, e))?;
+    }
     Ok((sdk, dir))
 }
 

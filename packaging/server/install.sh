@@ -91,12 +91,75 @@ else
   # A Nightly installs under its date and commit, as `sunrise-server update` names it:
   # "Nightly 2026-10-28 · 0c02067" is nightly-2026-10-28-0c02067. Its signature is checked for exactly that
   # version, so the title must name it (as sunrise_release_sign::build_title_version reads it, strictly).
+  is_mc() {
+    case "$1" in ''|*'
+'*) return 1 ;; esac
+    printf '%s\n' "$1" | LC_ALL=C grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?$'
+  }
+  is_date() {
+    [ "${#1}" -eq 10 ] && printf '%s\n' "$1" | LC_ALL=C grep -Eq '^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$'
+  }
   NAME=
+  EXPECTED_MC=
+  TAG_MC=
+  TAG_DATE=
   case "$TAG" in
     nightly|nightly-*)
-      NAME=$(printf '%s\n' "$JSON" | sed -n 's/^  "name": "Nightly \([0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}\) · \([0-9a-f]\{7,40\}\)"[,}]*$/nightly-\1-\2/p' | head -n 1)
-      [ -n "$NAME" ] || die "this Nightly's title doesn't name its date and commit as Sunrise signs them, so it can't be checked: not installed"
+      if [ "$TAG" = nightly ]; then
+        EXPECTED_MC=26.3
+      else
+        REST=${TAG#nightly-}
+        if is_date "$REST"; then
+          EXPECTED_MC=26.3
+          TAG_DATE=$REST
+        elif is_mc "$REST"; then
+          EXPECTED_MC=$REST
+          TAG_MC=$REST
+        else
+          MC_PART=${REST%%-*}
+          DATE_PART=${REST#*-}
+          if [ "$MC_PART" != "$REST" ] && is_mc "$MC_PART" && is_date "$DATE_PART"; then
+            EXPECTED_MC=$MC_PART
+            TAG_MC=$MC_PART
+            TAG_DATE=$DATE_PART
+          else
+            die "$TAG is not a valid Nightly tag: not installed"
+          fi
+        fi
+      fi
+      if [ -z "$TAG_MC" ]; then
+        PARSED=$(printf '%s\n' "$JSON" | LC_ALL=C sed -n 's/^  "name": "Nightly \([0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}\) · \([0-9a-f]\{7,40\}\)"[,}]*$/\1 \2/p' | head -n 1)
+        [ -n "$PARSED" ] || die "this Nightly's title doesn't name its date and commit as Sunrise signs them, so it can't be checked: not installed"
+        TITLE_DATE=${PARSED%% *}
+        TITLE_COMMIT=${PARSED#* }
+        NAME="nightly-$TITLE_DATE-$TITLE_COMMIT"
+      else
+        PARSED=$(printf '%s\n' "$JSON" | LC_ALL=C sed -n 's/^  "name": "Nightly \([0-9][0-9.]*\) \([0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}\) · \([0-9a-f]\{7,40\}\)"[,}]*$/\1 \2 \3/p' | head -n 1)
+        [ -n "$PARSED" ] || die "this Nightly's title doesn't name its date and commit as Sunrise signs them, so it can't be checked: not installed"
+        TITLE_MC=${PARSED%% *}
+        PARSED_REST=${PARSED#* }
+        TITLE_DATE=${PARSED_REST%% *}
+        TITLE_COMMIT=${PARSED_REST#* }
+        if ! is_mc "$TITLE_MC" || [ "$TITLE_MC" != "$TAG_MC" ]; then
+          die "this Nightly's title doesn't match tag $RAWTAG (expected MC $TAG_MC, got $TITLE_MC): not installed"
+        fi
+        NAME="nightly-$TITLE_MC-$TITLE_DATE-$TITLE_COMMIT"
+      fi
+      if [ -n "$TAG_DATE" ] && [ "$TITLE_DATE" != "$TAG_DATE" ]; then
+        die "this Nightly's title date ($TITLE_DATE) doesn't match tag $RAWTAG ($TAG_DATE): not installed"
+      fi
       TAG=$NAME ;;
+    *)
+      case "$RAWTAG" in
+        *-*)
+          STABLE_MC=${RAWTAG%%-*}
+          STABLE_VER=${RAWTAG#*-}
+          if is_mc "$STABLE_MC" && printf '%s\n' "$STABLE_VER" | LC_ALL=C grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            EXPECTED_MC=$STABLE_MC
+          fi
+          ;;
+      esac
+      ;;
   esac
   # A release asset's download address, from its block in the release's JSON.
   asset_url() {
@@ -158,11 +221,39 @@ else
     fi
     curl -fsSL -o "$TMP/files/SHA256SUMS" "$SUMS_URL" || die "could not download SHA256SUMS: not installed"
     curl -fsSL -o "$TMP/files/$SIGFILE" "$SIG_URL" || die "could not download $SIGFILE: not installed"
+    HAS_RELEASE_JSON=
+    if LC_ALL=C grep -Eq '^[0-9a-fA-F]{64} [ *]sunrise-release\.json$' "$TMP/files/SHA256SUMS"; then
+      HAS_RELEASE_JSON=yes
+      RELEASE_JSON_URL=$(asset_url sunrise-release.json)
+      [ -n "$RELEASE_JSON_URL" ] || die "release $TAG lists sunrise-release.json in SHA256SUMS but has no such asset: not installed"
+      curl -fsSL -o "$TMP/files/sunrise-release.json" "$RELEASE_JSON_URL" || die "could not download sunrise-release.json: not installed"
+    elif [ -n "$TAG_MC" ]; then
+      die "release $TAG has no sunrise-release.json entry in SHA256SUMS, so its Minecraft version can't be checked: not installed"
+    fi
     echo "Downloading Sunrise $TAG ($ASSET)..."
     curl -fL --progress-bar -o "$TMP/files/$ASSET" "$URL" || die "could not download $ASSET: not installed"
     # The same check the launcher and `sunrise-server update` make, with the keys built into the verifier.
-    "$VERIFIER" verify --tag "$SIGTAG" --signature "$SIGFILE" --only "$ASSET" "$TMP/files" > "$TMP/verify.out" 2>&1 \
-      || die "the release check failed ($SIGFILE for $SIGTAG), so $TAG was not installed: $(cat "$TMP/verify.out"). The download may have been tampered with; please report it on Discord or GitHub."
+    if [ -n "$HAS_RELEASE_JSON" ]; then
+      "$VERIFIER" verify --tag "$SIGTAG" --signature "$SIGFILE" --only "$ASSET" --only sunrise-release.json "$TMP/files" > "$TMP/verify.out" 2>&1 \
+        || die "the release check failed ($SIGFILE for $SIGTAG), so $TAG was not installed: $(cat "$TMP/verify.out"). The download may have been tampered with; please report it on Discord or GitHub."
+      RELEASE_MC=$(LC_ALL=C awk '
+        { buf = buf " " $0 }
+        END {
+          if (match(buf, /"version_id"[ \t\r\n]*:[ \t\r\n]*"[^"]*"/)) {
+            s = substr(buf, RSTART, RLENGTH)
+            sub(/^"version_id"[ \t\r\n]*:[ \t\r\n]*"/, "", s)
+            sub(/"$/, "", s)
+            print s
+          }
+        }
+      ' "$TMP/files/sunrise-release.json")
+      if [ -n "$EXPECTED_MC" ] && [ "$RELEASE_MC" != "$EXPECTED_MC" ]; then
+        die "release $TAG targets Minecraft ${RELEASE_MC:-unknown}, expected $EXPECTED_MC: not installed"
+      fi
+    else
+      "$VERIFIER" verify --tag "$SIGTAG" --signature "$SIGFILE" --only "$ASSET" "$TMP/files" > "$TMP/verify.out" 2>&1 \
+        || die "the release check failed ($SIGFILE for $SIGTAG), so $TAG was not installed: $(cat "$TMP/verify.out"). The download may have been tampered with; please report it on Discord or GitHub."
+    fi
     echo "Release signature OK (Sunrise release key)."
   fi
   mv "$TMP/files/$ASSET" "$TMP/$ASSET"

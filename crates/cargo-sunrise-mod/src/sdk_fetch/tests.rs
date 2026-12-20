@@ -598,8 +598,12 @@ fn tag_release(
     fs::write(folder.join(signature), signed + "\n").unwrap();
 }
 
+fn index_of_game(commit: &str, game: &str) -> String {
+    format!(r#"{{"schema":1,"build":{{"commit":"{commit}","game":"{game}"}}}}"#)
+}
+
 fn index_of(commit: &str) -> String {
-    format!(r#"{{"schema":1,"build":{{"commit":"{commit}"}}}}"#)
+    index_of_game(commit, "26.3")
 }
 
 #[test]
@@ -768,6 +772,10 @@ fn a_nightly_name_is_only_nightly_or_a_dated_one() {
         "nightly-2026/11/13",
         "nightly-2026-11-130",
         "nightly-",
+        "nightly-026.4",
+        "nightly-26.4.1.2",
+        "nightly-26.4-2026-12-200",
+        "nightly-26.4/../../decoy",
         "26.3-0.1.0-rc.1",
         "26.3-0.1",
         "026.3-0.1.0",
@@ -775,8 +783,268 @@ fn a_nightly_name_is_only_nightly_or_a_dated_one() {
         "dev-2026-11-21",
         "dev-2026-11-21-01234",
         "dev-2026-11-21-/../../decoy",
+        "dev-26.4-2026-12-20",
+        "dev-26.4-2026-12-20-01234",
     ] {
         let error = resolve(&base, &[], text).unwrap_err();
         assert!(error.contains("is not a build"), "{text}: {error}");
+    }
+}
+
+#[test]
+fn dual_format_tags_resolve_with_matching_game_version() {
+    let base = tempfile::tempdir().unwrap();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let keys: [PublicKey; 1] = [pair.public_key().as_ref().try_into().unwrap()];
+    let v1 = sunrise_release_sign::SIGNATURE;
+    let v2 = sunrise_release_sign::SIGNATURE_V2;
+    let nightlies = [
+        ("nightly", "26.3"),
+        ("nightly-2026-11-13", "26.3"),
+        ("nightly-26.3", "26.3"),
+        ("nightly-26.3-2026-12-20", "26.3"),
+        ("nightly-26.4", "26.4"),
+        ("nightly-26.4-2026-12-20", "26.4"),
+        ("nightly-26.4.1", "26.4.1"),
+        ("nightly-26.4.1-2026-12-20", "26.4.1"),
+    ];
+    for (tag, game) in nightlies {
+        let folder = base.path().join(tag);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(sdk::INDEX), index_of_game(BUILD, game)).unwrap();
+    }
+    let stables = [
+        ("26.3-0.1.0", "26.3"),
+        ("26.4-0.1.0", "26.4"),
+        ("26.4.1-0.1.0", "26.4.1"),
+    ];
+    for (tag, game) in stables {
+        tag_release(
+            base.path(),
+            tag,
+            &index_of_game(BUILD, game),
+            None,
+            tag,
+            v1,
+            &pair,
+        );
+    }
+    let devs = [
+        ("dev-2026-11-21-0123456", "26.3"),
+        ("dev-26.3-2026-12-20-0123456", "26.3"),
+        ("dev-26.4-2026-12-20-0123456", "26.4"),
+        ("dev-26.4.1-2026-12-20-0123456", "26.4.1"),
+    ];
+    for (tag, game) in devs {
+        tag_release(
+            base.path(),
+            tag,
+            &index_of_game(BUILD, game),
+            None,
+            tag,
+            v2,
+            &pair,
+        );
+    }
+    let base = Base::Folder(base.path().to_owned());
+    for (tag, _) in nightlies.into_iter().chain(stables).chain(devs) {
+        assert_eq!(resolve(&base, &keys, tag).unwrap(), BUILD, "{tag}");
+    }
+}
+
+#[test]
+fn resolve_refuses_missing_or_mismatched_game_version() {
+    let base = tempfile::tempdir().unwrap();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let keys: [PublicKey; 1] = [pair.public_key().as_ref().try_into().unwrap()];
+    let v1 = sunrise_release_sign::SIGNATURE;
+    let v2 = sunrise_release_sign::SIGNATURE_V2;
+    let no_game = format!(r#"{{"schema":1,"build":{{"commit":"{BUILD}"}}}}"#);
+    // Missing build.game across Nightly, Stable, and Dev.
+    fs::create_dir_all(base.path().join("nightly-26.4")).unwrap();
+    fs::write(base.path().join("nightly-26.4").join(sdk::INDEX), &no_game).unwrap();
+    tag_release(
+        base.path(),
+        "26.4-0.1.0",
+        &no_game,
+        None,
+        "26.4-0.1.0",
+        v1,
+        &pair,
+    );
+    tag_release(
+        base.path(),
+        "dev-26.4-2026-12-20-0123456",
+        &no_game,
+        None,
+        "dev-26.4-2026-12-20-0123456",
+        v2,
+        &pair,
+    );
+    // Mismatched build.game across Nightly, Stable, and Dev.
+    fs::create_dir_all(base.path().join("nightly-26.4.1")).unwrap();
+    fs::write(
+        base.path().join("nightly-26.4.1").join(sdk::INDEX),
+        index_of_game(BUILD, "26.3"),
+    )
+    .unwrap();
+    tag_release(
+        base.path(),
+        "26.4.1-0.1.0",
+        &index_of_game(BUILD, "26.3"),
+        None,
+        "26.4.1-0.1.0",
+        v1,
+        &pair,
+    );
+    tag_release(
+        base.path(),
+        "dev-26.4.1-2026-12-20-0123456",
+        &index_of_game(BUILD, "26.3"),
+        None,
+        "dev-26.4.1-2026-12-20-0123456",
+        v2,
+        &pair,
+    );
+    let base = Base::Folder(base.path().to_owned());
+    for tag in ["nightly-26.4", "26.4-0.1.0", "dev-26.4-2026-12-20-0123456"] {
+        let error = resolve(&base, &keys, tag).unwrap_err();
+        assert!(error.contains("names no game version"), "{tag}: {error}");
+    }
+    for tag in [
+        "nightly-26.4.1",
+        "26.4.1-0.1.0",
+        "dev-26.4.1-2026-12-20-0123456",
+    ] {
+        let error = resolve(&base, &keys, tag).unwrap_err();
+        assert!(
+            error.contains("is for Minecraft 26.3, not 26.4.1"),
+            "{tag}: {error}"
+        );
+    }
+}
+
+#[test]
+fn fetch_build_verified_binds_nightly_pointer_to_signed_game_version() {
+    let (base, key) = signed_release(BUILD, Some("nightly-26.3-2026-12-20"), SURFACE_STUB, "26.3");
+    let matching = base.path().join("nightly-26.3");
+    fs::create_dir_all(&matching).unwrap();
+    fs::write(matching.join(sdk::INDEX), index_of_game(BUILD, "26.3")).unwrap();
+    // Mirror pointer claims 26.4, while the signed sdk-<BUILD>/sdk.json says 26.3.
+    let lying = base.path().join("nightly-26.4");
+    fs::create_dir_all(&lying).unwrap();
+    fs::write(lying.join(sdk::INDEX), index_of_game(BUILD, "26.4")).unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let base = Base::Folder(base.path().to_owned());
+    let sdk = fetch_build_from(&base, &[key], project.path(), "nightly-26.3").unwrap();
+    assert_eq!(sdk.index.build.game, "26.3");
+    let error = fetch_build_from(&base, &[key], project.path(), "nightly-26.4").unwrap_err();
+    assert!(error.contains("is for Minecraft 26.3, not 26.4"), "{error}");
+}
+
+#[test]
+fn next_page_link_parses_rfc5988_headers() {
+    assert_eq!(
+        next_page_link(
+            r#"<https://api.github.com/repos/sunrise-org/sunrise/releases?page=2>; rel="next", <https://api.github.com/repos/sunrise-org/sunrise/releases?page=5>; rel="last""#
+        ),
+        Some("https://api.github.com/repos/sunrise-org/sunrise/releases?page=2")
+    );
+    assert_eq!(
+        next_page_link(
+            r#"<https://api.github.com/p1>; rel="prev", < https://api.github.com/p3 >; per_page=100; rel=next"#
+        ),
+        Some("https://api.github.com/p3")
+    );
+    assert_eq!(
+        next_page_link(r#"<https://api.github.com/p2>; REL="prev NEXT""#),
+        Some("https://api.github.com/p2")
+    );
+    assert_eq!(
+        next_page_link(r#"<https://api.github.com/p2>; rel="notnext""#),
+        None
+    );
+    assert_eq!(
+        next_page_link(r#"<https://api.github.com/p1>; rel="prev""#),
+        None
+    );
+    assert_eq!(next_page_link(""), None);
+}
+
+#[test]
+fn list_releases_paginated_follows_same_origin_and_bounds_pages() {
+    let first = "https://api.github.com/repos/sunrise-org/sunrise/releases?per_page=100";
+    // Single page without Link header.
+    let single = list_releases_paginated(first, 5, |url| {
+        assert_eq!(url, first);
+        Ok((vec!["sdk-a".into()], None))
+    })
+    .unwrap();
+    assert_eq!(single, vec!["sdk-a"]);
+
+    // Multi-page traversal stops when the final page omits rel="next".
+    let page2 = "https://api.github.com/repos/sunrise-org/sunrise/releases?per_page=100&page=2";
+    let page3 = "https://api.github.com/repos/sunrise-org/sunrise/releases?per_page=100&page=3";
+    let mut seen = Vec::new();
+    let multi = list_releases_paginated(first, 5, |url| {
+        seen.push(url.to_owned());
+        match url {
+            u if u == first => Ok((
+                vec!["sdk-1".into()],
+                Some(format!(r#"<{page2}>; rel="next", <{page3}>; rel="last""#)),
+            )),
+            u if u == page2 => Ok((
+                vec!["sdk-2".into()],
+                Some(format!(r#"<{page3}>; rel="next""#)),
+            )),
+            u if u == page3 => Ok((vec!["sdk-3".into()], None)),
+            other => panic!("unexpected page: {other}"),
+        }
+    })
+    .unwrap();
+    assert_eq!(multi, vec!["sdk-1", "sdk-2", "sdk-3"]);
+    assert_eq!(seen, vec![first, page2, page3]);
+
+    // Bounded cap stops cleanly at max_pages.
+    let mut calls = 0usize;
+    let capped = list_releases_paginated(first, 2, |_| {
+        calls += 1;
+        Ok((
+            vec![format!("sdk-{calls}")],
+            Some(format!(r#"<{page2}>; rel="next""#)),
+        ))
+    })
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(capped, vec!["sdk-1", "sdk-2"]);
+
+    // Empty page terminates immediately even with a next link.
+    let mut empty_calls = 0usize;
+    let empty = list_releases_paginated(first, 5, |_| {
+        empty_calls += 1;
+        Ok((vec![], Some(format!(r#"<{page2}>; rel="next""#))))
+    })
+    .unwrap();
+    assert_eq!(empty_calls, 1);
+    assert!(empty.is_empty());
+
+    // Cross-origin, scheme downgrade, port mismatch, and relative links are refused.
+    for bad in [
+        "https://evil.example/releases?page=2",
+        "http://api.github.com/repos/sunrise-org/sunrise/releases?page=2",
+        "https://api.github.com:8443/repos/sunrise-org/sunrise/releases?page=2",
+        "/repos/sunrise-org/sunrise/releases?page=2",
+        "file:///etc/passwd",
+    ] {
+        let error = list_releases_paginated(first, 5, |_| {
+            Ok((
+                vec!["sdk-1".into()],
+                Some(format!(r#"<{bad}>; rel="next""#)),
+            ))
+        })
+        .unwrap_err();
+        assert!(error.contains("next-page Link URL"), "{bad}: {error}");
     }
 }

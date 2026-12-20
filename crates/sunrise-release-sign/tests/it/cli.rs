@@ -42,7 +42,7 @@ fn verify(dir: &Path, extra: &[&str]) -> Output {
     tool(&args, &[dir])
 }
 
-/// An OpenSSL 3 (the runner's), or None on a machine without one (macOS ships LibreSSL).
+/// An OpenSSL 3+ (CI uses OpenSSL 3; local Linux may ship OpenSSL 4), or None without one.
 fn openssl() -> Option<String> {
     [
         "openssl",
@@ -54,7 +54,7 @@ fn openssl() -> Option<String> {
         Command::new(o)
             .arg("version")
             .output()
-            .is_ok_and(|v| v.stdout.starts_with(b"OpenSSL 3"))
+            .is_ok_and(|v| v.stdout.starts_with(b"OpenSSL 3") || v.stdout.starts_with(b"OpenSSL 4"))
     })
     .map(String::from)
 }
@@ -455,5 +455,98 @@ fn a_release_verifier_ignores_the_test_key() {
         .unwrap();
     assert!(!out.status.success());
     assert!(stderr(&out).contains("signature doesn't match"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "daily"]
+fn versioned_nightly_dev_and_stable_sign_and_reject_mismatches() {
+    if cfg!(windows) || openssl().is_none() {
+        eprintln!("skipped: tools/ci/sign_release.sh is tested on Linux (bash, OpenSSL 3+)");
+        return;
+    }
+    let dir = folder("versioned-channels");
+    let (key, secret) = SigningKey::generate().unwrap();
+    let public = key.public_base64();
+    let check = |tag: &str, signature: &str| {
+        tool(
+            &[
+                "verify",
+                "--tag",
+                tag,
+                "--key",
+                &public,
+                "--signature",
+                signature,
+            ],
+            &[&dir],
+        )
+        .status
+        .success()
+    };
+
+    for (channel, mc, short) in [
+        (sunrise_release_sign::Channel::Nightly, "26.3", "0c02067"),
+        (sunrise_release_sign::Channel::Nightly, "26.4", "1a2b3c4"),
+        (sunrise_release_sign::Channel::Nightly, "26.4.1", "2b3c4d5"),
+        (sunrise_release_sign::Channel::Dev, "26.3", "0c02067"),
+        (sunrise_release_sign::Channel::Dev, "26.4", "1a2b3c4"),
+        (sunrise_release_sign::Channel::Dev, "26.4.1", "2b3c4d5"),
+    ] {
+        let tag = sunrise_release_sign::channel_tag_for(channel, Some(mc));
+        let build = format!("{tag}-2026-12-20-{short}");
+        let out = sign_script_for(
+            &tag,
+            &dir,
+            &[("RELEASE_SIGNING_KEY", &secret), ("ALSO_FOR", &build)],
+        );
+        assert!(out.status.success(), "{tag}: {}", stderr(&out));
+        assert!(check(&tag, SIGNATURE), "{tag}");
+        assert!(check(&build, SIGNATURE_V2), "{build}");
+        assert!(!check(&build, SIGNATURE), "{build} took channel sig");
+        assert!(!check(&tag, SIGNATURE_V2), "{tag} took v2 sig");
+        let sums = std::fs::read(dir.join(SUMS)).unwrap();
+        let v2 = std::fs::read_to_string(dir.join(SIGNATURE_V2)).unwrap();
+        assert_eq!(
+            sunrise_release_sign::build_digest(
+                channel,
+                &build,
+                "sunrise-windows-x64.zip",
+                Some(&sums),
+                Some(&v2),
+                &[key.public()],
+            ),
+            Ok(sunrise_release_sign::sha256_hex(b"windows build")),
+            "{build}"
+        );
+    }
+
+    for tag in ["26.4-0.1.0", "26.4.1-0.1.0"] {
+        let out = sign_script_for(
+            tag,
+            &dir,
+            &[("RELEASE_SIGNING_KEY", &secret), ("ALSO_FOR", tag)],
+        );
+        assert!(out.status.success(), "{tag}: {}", stderr(&out));
+        assert!(check(tag, SIGNATURE), "{tag}");
+        assert!(check(tag, SIGNATURE_V2), "{tag}");
+    }
+
+    for (tag, also_for) in [
+        ("nightly-26.4", "nightly-26.3-2026-12-20-1a2b3c4"),
+        ("nightly-26.4", "nightly-2026-12-20-1a2b3c4"),
+        ("dev-26.4", "nightly-26.4-2026-12-20-1a2b3c4"),
+        ("nightly-26.4", "nightly-26x4-2026-12-20-1a2b3c4"),
+    ] {
+        let out = sign_script_for(
+            tag,
+            &dir,
+            &[("RELEASE_SIGNING_KEY", &secret), ("ALSO_FOR", also_for)],
+        );
+        assert!(
+            !out.status.success(),
+            "unexpectedly accepted tag={tag} ALSO_FOR={also_for}"
+        );
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
