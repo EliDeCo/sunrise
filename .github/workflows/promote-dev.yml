@@ -20,7 +20,7 @@ defaults:
     shell: bash
 jobs:
   promote:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/26.3'
     # A publisher stays on GitHub's runner (tests/test_nightly.py).
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -37,6 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Both drafts, complete and signed as launchers check them
         id: check
@@ -44,7 +45,7 @@ jobs:
           RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == sunrise-org/sunrise ]] || { echo "::error::promote-dev runs only on refs/heads/main"; exit 1; }
+          [[ ("$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/dev/26.3) && "$GITHUB_REPOSITORY" == sunrise-org/sunrise && "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || { echo "::error::promote-dev runs only via workflow_dispatch on refs/heads/main or refs/heads/dev/26.3"; exit 1; }
           if [[ "${RELEASES_PAUSED:-}" == "1" ]]; then
             echo "::error::refused: RELEASES_PAUSED=1 — cannot promote a draft dev release to public while releases are paused"
             exit 1
@@ -54,6 +55,7 @@ jobs:
           [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == true ]] || { echo "::error::$TAG is not a draft"; exit 1; }
           sha=$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)
           [[ "$sha" =~ ^[0-9a-f]{40}$ && "${sha:0:7}" == "$short" ]] || { echo "::error::$TAG targets $sha, not a commit $short…"; exit 1; }
+          git merge-base --is-ancestor "$sha" "refs/remotes/origin/$GITHUB_REF_NAME" || { echo "::error::$TAG targets $sha, which is not on $GITHUB_REF_NAME"; exit 1; }
           game="$RUNNER_TEMP/$TAG" sdk="$RUNNER_TEMP/sdk-$sha"
           gh release download "$TAG" -D "$game"
           gh release download "sdk-$sha" -D "$sdk"

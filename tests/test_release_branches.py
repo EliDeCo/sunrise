@@ -18,7 +18,9 @@ from tools import release_file
 from tools import release_train as train
 from tools.ci import nightly
 
-MAIN, NIGHTLY, RELEASE = "refs/heads/main", "refs/heads/nightly/26.3", "refs/heads/release/26.3"
+MAIN, DEV, NIGHTLY, RELEASE = (
+    "refs/heads/main", "refs/heads/dev/26.3", "refs/heads/nightly/26.3", "refs/heads/release/26.3"
+)
 REPO, DISPATCH = "sunrise-org/sunrise", "workflow_dispatch"
 WORKFLOWS = ROOT / ".github/workflows"
 
@@ -120,12 +122,13 @@ class AuthorizeTests(unittest.TestCase):
     KINDS = ("daily", "nightly", "dev", "stable", "sdk")
 
     def test_only_exact_refs_of_this_repository_dispatched_for_real_publish(self):
-        for ref, kinds in ((MAIN, {"daily", "nightly", "dev", "sdk"}), (NIGHTLY, {"nightly"}),
-                           (RELEASE, {"daily", "stable", "sdk"})):
+        for ref, kinds in ((MAIN, {"daily", "nightly", "dev", "sdk"}), (DEV, {"dev", "sdk"}),
+                           (NIGHTLY, {"nightly"}), (RELEASE, {"daily", "stable", "sdk"})):
             for kind in self.KINDS:
                 self.assertEqual(train.authorized(kind, "false", ref, REPO, DISPATCH), kind in kinds, (ref, kind))
         # Actions' == and contains() ignore case; a branch named Main is another branch, and never publishes.
-        for ref in ("refs/heads/Main", "refs/heads/MAIN", "refs/heads/Release/26.3", "refs/heads/release/26.3 ",
+        for ref in ("refs/heads/Main", "refs/heads/MAIN", "refs/heads/Dev/26.3", "refs/heads/dev/26.3/x",
+                    "refs/tags/dev/26.3", "refs/heads/Release/26.3", "refs/heads/release/26.3 ",
                     "refs/heads/nightly/26.3/x", "refs/heads/x/refs/heads/main", "refs/tags/main",
                     "refs/tags/26.3-0.1.0", "refs/pull/1/merge", "refs/heads/topic", "refs/heads/release/26.4", "",
                     "main"):
@@ -137,12 +140,20 @@ class AuthorizeTests(unittest.TestCase):
             self.assertFalse(train.authorized("stable", "false", RELEASE, repository, DISPATCH), repository)
         for event in ("push", "pull_request", "pull_request_target", "schedule", "issue_comment", "WORKFLOW_DISPATCH"):
             self.assertFalse(train.authorized("stable", "false", RELEASE, REPO, event), event)
+        with self.assertRaisesRegex(SystemExit, "a real dev runs only on main or dev/26.3"):
+            train.require_ref(RELEASE, "dev")
         with self.assertRaisesRegex(SystemExit, "a real stable runs only on release/26.3, not refs/heads/main"):
             train.require_ref(MAIN, "stable")
         with self.assertRaisesRegex(SystemExit, "a real nightly runs only on main or nightly/26.3"):
             train.require_ref(RELEASE, "nightly")
         with self.assertRaises(SystemExit):
             train.require_ref("refs/heads/Release/26.3", "stable")
+
+    def test_dev_branch_resolves_only_authorized_refs(self):
+        self.assertEqual(train.dev_branch(DEV), "dev/26.3")
+        for ref in (MAIN, "refs/heads/topic", "refs/heads/Dev/26.3", ""):
+            with self.subTest(ref=ref):
+                self.assertEqual(train.dev_branch(ref), "main")
 
     @needs_runner_shell
     def test_each_workflow_runs_the_gate_and_its_variants_stay_dry(self):
@@ -151,7 +162,9 @@ class AuthorizeTests(unittest.TestCase):
                  (workflow("nightly-build.yml")["jobs"]["pick"], "mode", "stable", RELEASE),
                  (workflow("nightly-build.yml")["jobs"]["pick"], "mode", "nightly", NIGHTLY),
                  (workflow("release.yml")["jobs"]["decide"], "mode", "dev", MAIN),
-                 (workflow("sdk-publish.yml")["jobs"]["authorize"], "authorize", "sdk", MAIN)]
+                 (workflow("release.yml")["jobs"]["decide"], "mode", "dev", DEV),
+                 (workflow("sdk-publish.yml")["jobs"]["authorize"], "authorize", "sdk", MAIN),
+                 (workflow("sdk-publish.yml")["jobs"]["authorize"], "authorize", "sdk", DEV)]
         for job, step_id, kind, ref in gates:
             step = next(step for step in job["steps"] if step.get("id") == step_id)
             upper = ref[:11] + ref[11].upper() + ref[12:]
@@ -467,6 +480,73 @@ class NightlyBranchTests(unittest.TestCase):
         with mock.patch.object(train, "gh_json", return_value=runs):
             self.assertEqual(train.nightly_building(), 3)
 
+    @needs_runner_shell
+    def test_nightly_dispatch_routes_exception_sha_to_matching_workflow_branch(self):
+        job = workflow("release.yml")["jobs"]["nightly"]
+        self.assertEqual(job["permissions"]["contents"], "read")
+        script = job["steps"][0]["run"]
+        self.assertIn("compare/${nightly_sha}...${HEAD_SHA}", script)
+        nightly_sha, head_sha = "1" * 40, "2" * 40
+        cases = (
+            ("no_branch", "", "", head_sha, "", "main"),
+            ("no_exception", f"{nightly_sha}\trefs/heads/nightly/26.3", "", head_sha, "", "nightly/26.3"),
+            ("unicode_ws", f"{nightly_sha}\trefs/heads/nightly/26.3", "\u00a0\u2003", head_sha, "", "nightly/26.3"),
+            ("same_sha", f"{nightly_sha}\trefs/heads/nightly/26.3", "owner: ok", nightly_sha, "", "nightly/26.3"),
+            ("behind", f"{nightly_sha}\trefs/heads/nightly/26.3", "owner: ok", head_sha, "behind", "nightly/26.3"),
+            ("identical", f"{nightly_sha}\trefs/heads/nightly/26.3", "owner: ok", head_sha, "identical", "nightly/26.3"),
+            ("ahead", f"{nightly_sha}\trefs/heads/nightly/26.3", "owner: ok", head_sha, "ahead", "main"),
+            ("diverged", f"{nightly_sha}\trefs/heads/nightly/26.3", "owner: ok", head_sha, "diverged", "main"),
+            ("empty_status", f"{nightly_sha}\trefs/heads/nightly/26.3", "owner: ok", head_sha, "", None),
+            ("unknown_status", f"{nightly_sha}\trefs/heads/nightly/26.3", "owner: ok", head_sha, "unknown", None),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            bin_dir = Path(folder, "bin")
+            bin_dir.mkdir()
+            git_stub = bin_dir / "git"
+            git_stub.write_text("#!/bin/sh\nprintf '%s\\n' \"$STUB_REFS\"\n")
+            git_stub.chmod(0o755)
+            gh_stub = bin_dir / "gh"
+            gh_stub.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = api ]; then\n"
+                "  echo called > \"$STUB_API\"\n"
+                "  printf '%s\\n' \"$STUB_STATUS\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "printf '%s\\n' \"$@\" > \"$STUB_ARGS\"\n"
+            )
+            gh_stub.chmod(0o755)
+            for label, refs, exc, sha, status, expected_ref in cases:
+                with self.subTest(case=label):
+                    args_file = Path(folder, f"{label}.args")
+                    api_file = Path(folder, f"{label}.api")
+                    summary_file = Path(folder, f"{label}.summary")
+                    env = {
+                        **os.environ,
+                        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                        "GITHUB_REPOSITORY": REPO,
+                        "GITHUB_STEP_SUMMARY": str(summary_file),
+                        "HEAD_SHA": sha,
+                        "URGENT": "false",
+                        "EXCEPTION": exc,
+                        "DAILY_RUN": "",
+                        "STUB_REFS": refs,
+                        "STUB_STATUS": status,
+                        "STUB_API": str(api_file),
+                        "STUB_ARGS": str(args_file),
+                    }
+                    result = subprocess.run([BASH, "-e", "-c", script], cwd=ROOT, env=env,
+                                            capture_output=True, text=True)
+                    if expected_ref is None:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertFalse(args_file.exists())
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        argv = args_file.read_text().splitlines()
+                        self.assertEqual(argv[argv.index("--ref") + 1], expected_ref)
+                        if label == "unicode_ws":
+                            self.assertFalse(api_file.exists())
+
 
 class StableHeadTests(unittest.TestCase):
     def test_a_real_release_takes_only_the_approved_head_of_an_existing_branch_with_its_daily(self):
@@ -503,6 +583,27 @@ class StableHeadTests(unittest.TestCase):
                 self.assertIn("::warning::a real release would stop here", err.getvalue())
                 with self.assertRaisesRegex(SystemExit, "not a commit of this repository"):
                     train.release_head("f" * 40, dry_run=True)
+
+    def test_break_glass_releases_are_disabled_and_helpers_removed(self):
+        sha = "a" * 40
+        with self.assertRaisesRegex(SystemExit, "break-glass releases are disabled"):
+            train.release_head(sha, daily=False)
+        with self.assertRaisesRegex(SystemExit, "break-glass releases are disabled"):
+            train.release_head(sha, break_glass=True)
+        with mock.patch.dict(os.environ, {"BREAK_GLASS": "1"}):
+            with self.assertRaisesRegex(SystemExit, "break-glass releases are disabled"):
+                train.release_head(sha)
+        for name in ("break_glass_problems", "break_glass_approvals", "BREAK_GLASS_APPROVERS",
+                     "BREAK_GLASS_ALWAYS", "BREAK_GLASS_LEGS", "break_glass_legs", "break_glass_runs",
+                     "legs_passed", "full_dailies", "newest_full_daily", "changed_since",
+                     "judge_graph", "locked_closure", "manifest"):
+            with self.subTest(helper=name):
+                self.assertFalse(hasattr(train, name))
+        with mock.patch("sys.argv", ["release_train.py", "break-glass-approvals"]), \
+                mock.patch("sys.stderr", new_callable=io.StringIO):
+            with self.assertRaises(SystemExit) as caught:
+                train.main()
+        self.assertNotEqual(caught.exception.code, 0)
 
 
 class PickStableTests(unittest.TestCase):

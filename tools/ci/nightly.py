@@ -2,8 +2,8 @@
 """The Nightly, the only build Sunrise ships (.github/workflows/nightly-build.yml, docs/release-flow.md "Nightly").
 
     nightly.py pick [--force]      which commit tonight's nightly builds: GitHub outputs and nightly-notes.md
-    nightly.py pick --kind dev     builds NIGHTLY_BASE (default main's head), a commit of main with the gate green,
-                                   and publishes it as dev-<date>-<short>
+    nightly.py pick --kind dev     builds NIGHTLY_BASE (default branch head), a commit of main or dev/<target> with
+                                   the gate green, and publishes it as dev-<date>-<short>
     nightly.py rotate              renames the current `nightly` pre-release to nightly-<its date>, frees the tag
     nightly.py prune [--days 7]    deletes the nightly-<date> pre-releases and tags older than that, nothing else
     nightly.py prune-dev [--days 7] deletes dev-<date>-<short> pre-releases older than that, except the newest;
@@ -648,9 +648,12 @@ def _parse_recovery_bundle(raw: bytes, release_id: int, tag: str, *, require_v2_
         if not isinstance(encoded, str):
             raise SystemExit(f"::error::recovery bundle entry {name} must be base64 text")
         try:
-            decoded[name] = base64.b64decode(encoded, validate=True)
+            data = base64.b64decode(encoded, validate=True)
         except ValueError as error:
             raise SystemExit(f"::error::recovery bundle entry {name} is not valid base64: {error}")
+        if not data:
+            raise SystemExit(f"::error::recovery bundle entry {name} must not be empty")
+        decoded[name] = data
     return decoded
 
 
@@ -683,6 +686,9 @@ def upload_release_by_id(release_id: int, files: list[Path], expect_tag: str | N
         raise SystemExit(
             f"::error::release {release_id} moved to tag {release.get('tag_name')!r}, expected {expect_tag!r}"
         )
+    pinned_tag = expect_tag if expect_tag is not None else release.get("tag_name")
+    if not isinstance(pinned_tag, str) or not pinned_tag:
+        raise SystemExit(f"::error::release {release_id} has invalid tag_name {release.get('tag_name')!r}")
     if check_paused and not release.get("draft") and os.environ.get("RELEASES_PAUSED") == "1":
         raise SystemExit(
             f"::error::refused: RELEASES_PAUSED=1 — cannot modify public release {release_id} "
@@ -711,6 +717,7 @@ def upload_release_by_id(release_id: int, files: list[Path], expect_tag: str | N
             f"::error::release {release_id} already has {ATTACH_RECOVERY_ASSET}; "
             "resume from the authenticated recovery bundle instead of overwriting it"
         )
+    bundle_meta: dict[str, bytes] | None = None
     if resume_recovery:
         if old_recovery_id is None:
             raise SystemExit(
@@ -718,6 +725,21 @@ def upload_release_by_id(release_id: int, files: list[Path], expect_tag: str | N
             )
         if type(old_recovery_id) is not int or old_recovery_id <= 0:
             raise SystemExit(f"::error::invalid recovery asset id on release {release_id}: {old_recovery_id!r}")
+        raw_bundle = _download_asset_bytes(repo, old_recovery_id)
+        bundle_meta = _parse_recovery_bundle(
+            raw_bundle, release_id, pinned_tag, require_v2_sig=not pinned_tag.startswith("sdk-"),
+        )
+        for file in meta_files:
+            if file.name not in bundle_meta:
+                raise SystemExit(
+                    f"::error::resume metadata file {file.name} is not in {ATTACH_RECOVERY_ASSET}; "
+                    f"keeping {ATTACH_RECOVERY_ASSET}"
+                )
+            if file.read_bytes() != bundle_meta[file.name]:
+                raise SystemExit(
+                    f"::error::resume metadata file {file.name} bytes do not match {ATTACH_RECOVERY_ASSET}; "
+                    f"keeping {ATTACH_RECOVERY_ASSET}"
+                )
 
     def upload_one(file: Path) -> None:
         if file.name in existing_by_name:
@@ -741,7 +763,7 @@ def upload_release_by_id(release_id: int, files: list[Path], expect_tag: str | N
         bundle = {
             "version": 1,
             "release_id": release_id,
-            "tag": expect_tag or release.get("tag_name", ""),
+            "tag": pinned_tag,
             "files": {
                 file.name: base64.b64encode(file.read_bytes()).decode("ascii")
                 for file in meta_files
@@ -758,23 +780,23 @@ def upload_release_by_id(release_id: int, files: list[Path], expect_tag: str | N
         upload_one(file)
 
     if resume_recovery or (recovery_bundle and meta_files):
-        if meta_files:
-            expected_meta = {file.name: file.read_bytes() for file in meta_files}
+        if resume_recovery:
+            assert bundle_meta is not None
+            expected_meta = bundle_meta
+            source = "recovery bundle"
         else:
-            raw_bundle = _download_asset_bytes(repo, recovery_asset_id)
-            expected_meta = _parse_recovery_bundle(
-                raw_bundle, release_id, expect_tag or release.get("tag_name", ""),
-            )
+            expected_meta = {file.name: file.read_bytes() for file in meta_files}
+            source = "local upload"
         refreshed = release_by_id(release_id, repo)
-        if expect_tag is not None and refreshed.get("tag_name") != expect_tag:
+        if refreshed.get("tag_name") != pinned_tag:
             raise SystemExit(
-                f"::error::release {release_id} moved to tag {refreshed.get('tag_name')!r}, expected {expect_tag!r}"
+                f"::error::release {release_id} moved to tag {refreshed.get('tag_name')!r}, expected {pinned_tag!r}; "
+                f"keeping {ATTACH_RECOVERY_ASSET}"
             )
         refreshed_by_name = {
             asset["name"]: asset for asset in refreshed.get("assets", [])
             if isinstance(asset, dict) and isinstance(asset.get("name"), str)
         }
-        source = "local upload" if meta_files else "recovery bundle"
         for name, expected_bytes in expected_meta.items():
             live = refreshed_by_name.get(name)
             if live is None:
@@ -1212,25 +1234,26 @@ def pick(force: bool) -> None:
 
 
 def pick_dev() -> None:
-    """A Dev build (release.yml kind dev, docs/release-flow.md "Dev"): a commit of main that recognizes the Dev
-    version prefix and passed the gate. It builds alone: no picks, build branch, nightly-state record or daily cap.
-    Its SDK is built and published in the same run (nightly-build.yml `sdk`), before its game is signed. If
-    dev-<date>-<short> already has a release, skip it (a tag is never replaced)."""
+    """A Dev build (release.yml kind dev, docs/release-flow.md "Dev"): a commit of main or dev/<target> that
+    recognizes the Dev version prefix and passed the gate. It builds alone: no picks, build branch, nightly-state
+    record or daily cap. Its SDK is built and published in the same run (nightly-build.yml `sdk`), before its game
+    is signed. If dev-<date>-<short> already has a release, skip it (a tag is never replaced)."""
     require_ref("dev")
-    git("fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    branch = train.dev_branch(os.environ.get("GITHUB_REF", ""))
+    git("fetch", "--quiet", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
     dry_run = os.environ.get("DRY_RUN") == "true"
-    sha = train.channel_head("dev", os.environ.get("NIGHTLY_BASE", "").strip())
+    sha = train.channel_head("dev", os.environ.get("NIGHTLY_BASE", "").strip(), branch=branch)
     today = dt.datetime.now(dt.timezone.utc).date().isoformat()
     tag = train.build_tag("dev", today, sha)
     # A tag is never replaced: skip a published build of the same commit on the same day (a dry run still builds).
     build = dry_run or not gh("release", "view", tag, "--json", "tagName", check=False)
     with open("nightly-notes.md", "w") as f:
-        f.write(f"Dev {today} · {sha[:7]}: main at {sha}, built to test it after merge.\n\n"
+        f.write(f"Dev {today} · {sha[:7]}: {branch} at {sha}, built to test it after merge.\n\n"
                 "Starting with Sunrise Launcher 1.1.3, install Dev builds by exact tag "
                 f"(`sunrise-launcher install {tag}`); until then, download and verify the release assets by hand. "
                 f"Run `sunrise-release-sign verify --tag {tag} --signature SHA256SUMS.v2.sig <folder>`. "
                 f"The matching SDK is `sdk-{sha}`.\n\n{train.DISCLAIMER}\n")
-    output(build=str(build).lower(), sha=sha, short=sha[:7], source="main", date=today, version=f"dev-{today}",
+    output(build=str(build).lower(), sha=sha, short=sha[:7], source=branch, date=today, version=f"dev-{today}",
            nightly=f"{today} {sha[:7]}", source_tag="", tag=tag)
     print(f"{'build' if build else f'skip ({tag} is already published)'}: {tag} {sha}")
 

@@ -216,11 +216,11 @@ dispatches it (`-f commit=<sha>`, `-f dry_run=false` to write). One run runs and
 dispatch replaces an older waiting one. The schedule stops when main's head already has a completed real daily run;
 a hand dispatch never does, so it retries a run whose tag move, issues or nightly failed.
 
-Before checking for a scheduled skip or selecting break-glass legs, `resolve` requires a writing daily's tested
+Before checking for a scheduled skip, `resolve` requires a writing daily's tested
 commit to be both reachable from the live dispatch branch and equal to or an ancestor of the immutable dispatch
 SHA (`GITHUB_SHA`). The branch can advance after dispatch, but the run still uses the workflow from that SHA.
-This check applies to full and break-glass writing runs before either can publish an SDK, emit proof or promote
-its tested commit. Dry runs can still resolve a commit outside the dispatch workflow's history without writing.
+This check applies to writing runs before they can publish an SDK, emit proof or promote
+their tested commit. Dry runs can still resolve a commit outside the dispatch workflow's history without writing.
 
 Its legs are the workflows that left main pushes: the ignored-tests data shards (`ignored-tests.yml`),
 `fn-replace-check.yml`, the game's Windows runtime-lease tests (`windows-runtime-leases.yml`), every
@@ -677,71 +677,10 @@ gh workflow run "nightly build" --ref release/26.3 -f kind=stable -f base=<appro
 
 ## Break-glass patch releases
 
-A stable patch release whose cherry-picks need only part of the daily (agreed by umceko and ari, 2026-11-20). It
-waives the full daily on the release commit and nothing else:
-
-- **One parent.** Every check compares with the same release: the newest published (not draft, not pre-release)
-  stable release on the target before this one (`nightly.stable_parent`). A `26.3-*` tag above it with no published
-  release (an aborted run's, or one pushed by hand) stops every stable release, break-glass or not, until it is
-  published or deleted; with no published stable release there is nothing to patch, and the release takes the full
-  daily.
-- **Two people approve it in GitHub.** `nightly-build.yml` binds one job to each environment in
-  `BREAK_GLASS_APPROVERS` (`tools/release_train.py`), which names each environment's approver by GitHub user id. Each
-  environment has that one person as its required reviewer, deployments only from `release/26.3`, and admin bypass
-  off: GitHub lets any one reviewer of an environment approve, so two people take two environments. The `break-glass`
-  job reads the run's recorded approvals and refuses unless each environment was approved once, by its own approver,
-  a user, with no rejection or second review. Only a run's first attempt counts, since the approvals record has no
-  attempt: `pick` refuses a re-run before anyone is asked, the jobs after the approvals run only in the first
-  attempt, and a new dispatch asks again. Nothing builds, signs or publishes until it passes, and
-  `reserve-stable-tag` checks the approvals again before the tag. No input or variable stands in for an approval.
-- **The changed paths choose the daily legs.** `release_train.break_glass_legs` maps each path that differs between
-  the parent and the release commit (`git diff -z --raw`) to daily legs, by the rows of `BREAK_GLASS_LEGS`, the
-  first matching row deciding. A path no row matches, a symbolic link, a submodule or a name holding a line break
-  means the full daily, and so does any change to the code that judges a release (`release_train.judge_graph`: the
-  crates of its mod API surface, packages and signature and every local crate they build from, through path and
-  workspace dependencies and the root manifest's `[patch]` and `[replace]`), to those two tables, to a
-  `[workspace.dependencies]` entry those crates take, to what the root manifest sets for every crate (its profiles,
-  `[workspace.package]`, `[workspace.lints]` and the resolver: a release profile with debug assertions would turn on
-  the developer SDK key), or to the `Cargo.lock` entries they build from (by version, source with its locked commit,
-  and checksum, and the packages each one depends on, resolved as Cargo writes them; a dependency that names no
-  entry or several counts as a change):
-  the break-glass daily refuses to start and the release refuses to build. The SDK legs sdk-publish waits for always
-  run, since a release ships only after its `sdk-<sha>`. A game crate's or Cargo change runs every leg that tests the
-  game (the ignored-test shards, the Windows rows and the parity harnesses), and the release build's smoke test boots
-  the game headless on the commit. The selected leg markers must all come from one successful release-branch
-  run, with the same workflow provenance and tested-commit ancestry checks as for a full daily.
-- **The gate always applies.** dyna-checks runs on pushes to `release/26.3`, and the release needs `lint`, `verify` and
-  `verify-static` passed on a push of exactly its commit.
-- **Never for** a minor or major release (only a patch of the parent), a commit that is the parent's or doesn't
-  descend from it, a release whose `surface.json` differs from the parent's, a commit whose own newest full daily
-  failed, or a parent whose newest full daily did not pass every leg. `nightly.py stable-mod-api` holds the surface:
-  under break-glass it refuses any change to the published `surface.json`, then builds the parent's own
-  `sunrise-stage` from the parent's tree alone (its own folder and target, no inherited compiler wrapper), which
-  exports both trees itself: the parent's export must equal its published surface and the candidate's must equal the
-  parent's, and its diff must be `identical`. The candidate's own exporter never judges it. It runs in `pick`, before anything is approved,
-  built or signed, and again in `publish` before the tag. A break-glass daily run never counts as a full one, and it
-  files and closes no issue.
-- **Recorded and followed up.** The run's summary and the release notes (a `### Break-glass release` section above
-  the closing disclaimer) name the parent, the legs it passed, why (the `break_glass` input) and who approved it with
-  their comments. Once any stable release is published, `full-daily` dispatches the full daily on the release branch
-  for its commit: a real run, whose reds file `bug` issues titled `Daily (release/26.3): …`. Each commit on
-  `release/26.3` has its own daily queue, so another commit's run never replaces it. A break-glass patch needs its
-  parent's newest full daily created after the parent's publication (strictly: a run created in the same second
-  doesn't count) to have passed, whatever kind of release the
-  parent was; until one has, the next patch can't take this path. If the follow-up was lost, dispatch it again:
-  `gh workflow run daily.yml --ref release/26.3 -f dry_run=false -f commit=<its sha>`.
-
-`pick` checks the rules of `release_train.break_glass_problems` and puts the parent and the selected legs in the run
-summary before either environment asks for approval; `nightly.py reserve-stable-tag` checks the parent (tag and
-commit), the rules and the approvals again right before the tag is made.
-
-```sh
-# 1. The legs the cherry-picks select, on the release branch's head: publishes its SDK, writes nothing else.
-gh workflow run daily.yml --ref release/26.3 -f dry_run=false -f break_glass=true
-# 2. The release, once that run passed: it waits for both approvals before it builds.
-gh workflow run "nightly build" --ref release/26.3 -f kind=stable -f base=<sha> -f release_version=0.1.1 \
-  -f break_glass="<why>"
-```
+Break-glass patch releases are retired (`protect-and-drop-break-glass`). No `break-glass-*` environments or
+`break_glass` workflow inputs exist, `tools/release_train.py` and `tools/ci/nightly.py` fail closed if
+`BREAK_GLASS` is ever passed (including `false` or an empty value), and every stable patch release on
+`release/26.3` requires a completed full daily run on its exact commit.
 
 ## Prebuilt SDK retention design (#3011)
 

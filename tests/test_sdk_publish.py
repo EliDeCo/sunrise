@@ -97,10 +97,11 @@ class SdkPublishTests(unittest.TestCase):
         book = load("sdk-publish.yml")["jobs"]["book"]
         self.assertEqual(book["uses"], "./.github/workflows/modding-book-generated.yml")
         self.assertEqual(set(book["needs"]), {"authorize", "publish"})
-        self.assertEqual(book["if"], "needs.authorize.outputs.publish == 'true' && !inputs.draft")
+        self.assertEqual(book["if"],
+                         "needs.authorize.outputs.publish == 'true' && needs.authorize.outputs.branch == 'main' && !inputs.draft")
         promote = load("promote-dev.yml")["jobs"]["book"]
         self.assertEqual(promote["uses"], "./.github/workflows/modding-book-generated.yml")
-        self.assertEqual(promote["if"], "needs.promote.outputs.sdk == 'true'")
+        self.assertEqual(promote["if"], "needs.promote.outputs.sdk == 'true' && github.ref == 'refs/heads/main'")
 
     def test_sdk_publish_exports_and_publishes_generated_book_bundle_for_exact_commit(self):
         jobs = load("modding-book-generated.yml")["jobs"]
