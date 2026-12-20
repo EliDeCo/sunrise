@@ -34,6 +34,100 @@ mod tests {
         }
     }
 
+    /// A plank part whose random tick breaks its own block, with drops, through the write host.
+    struct Breaker;
+    #[mod_api::sunrise_part]
+    impl BlockPart for Breaker {
+        fn random_tick(
+            &self,
+            level: &mut dyn mod_api::LevelWriteHost,
+            event: &mut RandomTickEvent,
+        ) -> Flow {
+            assert!(level.destroy_block([0, 64, 0], true));
+            assert!(!level.destroy_block([0, 64, 0], true), "air breaks nothing");
+            assert!(
+                !level.destroy_block([0, 64, 99], true),
+                "an unloaded position breaks nothing"
+            );
+            let _ = event;
+            Flow::Continue
+        }
+    }
+    struct BreakerMod;
+    #[mod_api::__subscriptions]
+    impl Hooks for BreakerMod {
+        fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+            let block_key = r.block_key("minecraft:oak_planks");
+            r.block_part(block_key, Breaker);
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_write_hook_destroys_its_block_with_drops_and_effects() {
+        let mods: mod_api::Mods =
+            vec![mod_api::ModEntry::new("breaker", Box::new(BreakerMod))].into();
+        sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
+        mod_platform::testing::with_mods(mods, || {
+            super::super::native_guest_turn_tests::with_guests(|game| {
+                game.with_turn(|game, lp| {
+                    game.options.dedicated = Some(Vec::new());
+                    lp.common.lv.world.chunks.insert(
+                        (0, 0),
+                        std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
+                    );
+                    let registry = game.pack.assets.registry;
+                    let planks = registry.default_state("minecraft:oak_planks").unwrap();
+                    let air = registry.default_state("minecraft:air").unwrap();
+                    lp.common.lv.world.set(0, 64, 0, planks).unwrap();
+                    lp.common.lv.level_events.clear();
+                    let mut handled = false;
+                    game.as_player(lp, 12, |game, lp| {
+                        game.with_level(lp, |_, level, ticks| {
+                            level.native_random_tick(
+                                ticks,
+                                LevelDimension::Overworld,
+                                sunrise_core::position::BlockPos::new(0, 64, 0),
+                                planks,
+                                &mut handled,
+                            );
+                        });
+                    })
+                    .unwrap();
+                    assert_eq!(lp.common.lv.world.block(0, 64, 0), air);
+                    assert!(
+                        lp.common
+                            .lv
+                            .bodies
+                            .items
+                            .iter()
+                            .any(|(_, item)| item.stack.item.as_ref() == "minecraft:oak_planks"),
+                        "the break dropped its loot"
+                    );
+                    let at = sunrise_core::position::BlockPos::new(0, 64, 0);
+                    let events = &lp.common.lv.level_events;
+                    assert!(
+                        events.contains(&LevelEvent::LevelEvent {
+                            id: 2001,
+                            pos: at,
+                            data: planks.0 as i32,
+                            source: None,
+                        }),
+                        "the break particles stay queued for the caller"
+                    );
+                    assert!(
+                        events.contains(&LevelEvent::GameEvent {
+                            pos: at,
+                            event: "minecraft:block_destroy",
+                            state: Some(planks),
+                        }),
+                        "the block_destroy game event stays queued for the caller"
+                    );
+                });
+            });
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn a_queued_block_event_runs_the_blocks_trigger_once() {

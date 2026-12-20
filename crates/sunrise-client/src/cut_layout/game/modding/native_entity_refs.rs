@@ -4758,6 +4758,60 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn level_writer_destroys_blocks_with_optional_drops() {
+        sunrise_gameplay_common::game::in_own_process(
+            "cut_layout::game::server_side::native_entity_refs::tests::level_writer_destroys_blocks_with_optional_drops",
+            || {
+                use mod_api::{BlockUpdateFlags, LevelWriteHost};
+                use sunrise_gameplay::game::server_side::journal_level_write::JournalLevelWrite;
+                use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
+                use sunrise_level::chunk::Chunk;
+
+                with_game(|game| {
+                    game.with_turn(|game, lp| {
+                        game.options.dedicated = Some(Vec::new());
+                        lp.lv
+                            .streaming
+                            .insert_remote(&mut lp.common.lv.world, Chunk::empty(0, 0));
+                        let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                        let registry = game.pack.assets.registry;
+                        let planks = registry.default_state("minecraft:oak_planks").unwrap();
+                        let air = registry.default_state("minecraft:air").unwrap();
+                        let flags = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
+                        for (x, drop) in [(0, false), (1, true)] {
+                            let pos = [x, 64, 0];
+                            assert_eq!(
+                                game.level_set_block(lp, level, pos, planks, flags),
+                                Ok(true)
+                            );
+                            let result: Result<(), ()> =
+                                game.storage_transaction(lp, |game, lp, _| {
+                                    let mut journal =
+                                        JournalLevelWrite::new(lp, game, level).unwrap();
+                                    let writer: &mut dyn LevelWriteHost = &mut journal;
+                                    assert!(writer.destroy_block(pos, drop));
+                                    assert!(!writer.destroy_block(pos, drop));
+                                    Ok(())
+                                });
+                            assert_eq!(result, Ok(()));
+                            assert_eq!(lp.common.lv.world.block(x, 64, 0), air);
+                            assert_eq!(
+                                lp.common.lv.bodies.items.iter().any(|(_, item)| item
+                                    .stack
+                                    .item
+                                    .as_ref()
+                                    == "minecraft:oak_planks"),
+                                drop
+                            );
+                        }
+                    });
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn destroy_block_passes_breaker_to_loot_and_game_event() {
         sunrise_gameplay_common::game::in_own_process(
             "cut_layout::game::server_side::native_entity_refs::tests::destroy_block_passes_breaker_to_loot_and_game_event",
