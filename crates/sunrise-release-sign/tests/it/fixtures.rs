@@ -231,6 +231,37 @@ struct SdkFixture {
     sig: &'static str,
 }
 
+struct DistinctDateNightlyFixture {
+    channel_tag: &'static str,
+    dated_tag: &'static str,
+    mc: &'static str,
+    title: &'static str,
+    build: &'static str,
+    branch: &'static str,
+    commit: &'static str,
+    protocol: u32,
+    sdk_date: &'static str,
+    sums: &'static str,
+    sig: &'static str,
+    v2_sig: &'static str,
+}
+
+// sdk.json build.date is the commit's UTC date; Nightly release tags/titles/build IDs use the run's UTC date.
+const NIGHTLY_264_DISTINCT_DATE: DistinctDateNightlyFixture = DistinctDateNightlyFixture {
+    channel_tag: "nightly-26.4",
+    dated_tag: "nightly-26.4-2026-12-20",
+    mc: "26.4",
+    title: "Nightly 26.4 2026-12-20 · 1a2b3c4",
+    build: "nightly-26.4-2026-12-20-1a2b3c4",
+    branch: "nightly/26.4",
+    commit: "1a2b3c4000000000000000000000000000000002",
+    protocol: 778,
+    sdk_date: "2026-12-19",
+    sums: "1242d5b462a0bb39f4e36cba87ae065dd48f9ca8540fbe20413218f31907f579  sunrise-linux-x86_64.tar.gz\nc4fdb48ee1474848e0bfd9a25cea017ea818447ef3368d7e95d08cf3aa093e81  sunrise-release.json\ne41ee54c8836a07d43c13fa1c02ed0b5bf909d86ed4a920cf069fec1341a858a  sdk.json\n",
+    sig: "qMjLQXTYykoiF45p1kn46pPrGEDKEJLSHGjsnIQsGJD81Pxhc6tFaxXrcqReAvKL487SbGZqqFNeGBz6ipACAg==",
+    v2_sig: "f2XZMVWUVmpcKi4cLeBP/8Y9Jw1tGX94kLVKWr0BWbjzb1NbmycDttvwRdPleyz7qlAAIGQeAEiYKUusxzj8AA==",
+};
+
 const STABLE_FIXTURES: [StableFixture; 3] = [
     StableFixture {
         tag: "26.3-0.1.0",
@@ -415,13 +446,17 @@ fn fixture_release_json(
 }
 
 fn fixture_sdk_json(commit: &str, mc: &str) -> String {
+    fixture_sdk_json_dated(commit, mc, "2026-12-20")
+}
+
+fn fixture_sdk_json_dated(commit: &str, mc: &str, date: &str) -> String {
     format!(
         r#"{{
   "schema": 1,
   "build": {{
     "commit": "{commit}",
     "game": "{mc}",
-    "date": "2026-12-20"
+    "date": "{date}"
   }},
   "package_format": 6,
   "toolchain": {{
@@ -647,6 +682,52 @@ fn contract_fixtures_verify_all_formats_across_mc_lines() {
         );
         assert!(release::is_game_version(f.mc));
     }
+
+    let d = &NIGHTLY_264_DISTINCT_DATE;
+    let payload = format!("sunrise-fixture-linux-{}\n", d.build);
+    let rel = fixture_release_json("nightly", d.build, d.commit, d.mc, d.protocol, d.branch);
+    let sdk_json = fixture_sdk_json_dated(d.commit, d.mc, d.sdk_date);
+    assert!(sdk_json.contains("\"date\": \"2026-12-19\""));
+    assert!(rel.contains("\"build\": \"nightly-26.4-2026-12-20-1a2b3c4\""));
+    assert_eq!(release::nightly_date(d.build), Some("2026-12-20"));
+    assert_eq!(
+        release::parse_nightly_tag(d.dated_tag).and_then(|t| t.date),
+        Some("2026-12-20")
+    );
+    assert_eq!(
+        release::build_title_version(Channel::Nightly, d.title).as_deref(),
+        Some(d.build)
+    );
+    assert!(release::verify(d.channel_tag, d.sums.as_bytes(), d.sig, &keys).is_ok());
+    for (asset, bytes) in [
+        (LINUX, payload.as_bytes()),
+        (release::RELEASE_FILE, rel.as_bytes()),
+        ("sdk.json", sdk_json.as_bytes()),
+    ] {
+        assert_eq!(
+            release::build_digest(
+                Channel::Nightly,
+                d.build,
+                asset,
+                Some(d.sums.as_bytes()),
+                Some(d.v2_sig),
+                &keys
+            ),
+            Ok(release::sha256_hex(bytes)),
+            "{asset}"
+        );
+    }
+    assert!(
+        release::build_digest(
+            Channel::Nightly,
+            "nightly-26.4-2026-12-19-1a2b3c4",
+            LINUX,
+            Some(d.sums.as_bytes()),
+            Some(d.v2_sig),
+            &keys
+        )
+        .is_err()
+    );
 }
 
 #[test]

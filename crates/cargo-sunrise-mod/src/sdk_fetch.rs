@@ -74,8 +74,7 @@ impl CacheStamp {
     }
 
     pub(crate) fn policy_key(&self) -> &str {
-        let (_, policy) = self.0.rsplit_once(':').expect("policy digest");
-        &policy[..16]
+        &self.0.rsplit_once(':').expect("policy digest").1[..16]
     }
 
     // Refuse symlinks and reads past the exact stamp length because the cache may come from a checkout.
@@ -260,37 +259,79 @@ pub(crate) fn check_requested_game(requested: &str, actual_game: &str) -> Result
     Ok(())
 }
 
-fn is_iso_date(text: &str) -> bool {
-    let b = text.as_bytes();
-    b.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b.iter()
-            .enumerate()
-            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+fn read_release_file(base: &Base, tag: &str, file: &str) -> Result<Vec<u8>, String> {
+    base.read(tag, file, SMALL).map_err(|e| {
+        format!("Release {tag} has no SDK ({e}). Choose a build that has one, using its full SHA.")
+    })
 }
 
-fn verify_signed_release_index(
+fn verify_signed_release_files(
     base: &Base,
     release_keys: &[PublicKey],
     tag: &str,
     channel: Option<(Channel, &str)>,
-    index_bytes: &[u8],
-    missing: impl Fn(String) -> String,
+    files: &[(&str, &[u8])],
 ) -> Result<(), String> {
-    let sums = base.read(tag, sign::SUMS, SMALL).map_err(&missing)?;
+    let sums = read_release_file(base, tag, sign::SUMS)?;
     let sig_file = channel.map_or(sign::SIGNATURE, |_| sign::SIGNATURE_V2);
-    let sig = base.read(tag, sig_file, SMALL).map_err(missing)?;
+    let sig = read_release_file(base, tag, sig_file)?;
     let sig = String::from_utf8_lossy(&sig);
-    let expected = match channel {
-        Some((c, id)) => {
-            sign::build_digest(c, id, sdk::INDEX, Some(&sums), Some(&sig), release_keys)
+    for &(name, bytes) in files {
+        let expected = match channel {
+            Some((c, id)) => sign::build_digest(c, id, name, Some(&sums), Some(&sig), release_keys),
+            None => sign::signed_digest(tag, name, Some(&sums), Some(&sig), release_keys),
         }
-        None => sign::signed_digest(tag, sdk::INDEX, Some(&sums), Some(&sig), release_keys),
+        .map_err(|e| format!("Release {tag}: {e}"))?;
+        sign::check(name, &expected, &sign::sha256_hex(bytes))
+            .map_err(|e| format!("Release {tag}: {e}"))?;
     }
-    .map_err(|e| format!("Release {tag}: {e}"))?;
-    sign::check(sdk::INDEX, &expected, &sign::sha256_hex(index_bytes))
-        .map_err(|e| format!("Release {tag}: {e}"))
+    Ok(())
+}
+
+fn verify_versioned_nightly(
+    base: &Base,
+    keys: &[PublicKey],
+    text: &str,
+    mc: &str,
+    date: Option<&str>,
+    index: &[u8],
+) -> Result<String, String> {
+    #[derive(serde::Deserialize)]
+    struct ReleaseMeta {
+        channel: String,
+        build: String,
+        commit: String,
+        version_id: String,
+    }
+    let rf = sign::RELEASE_FILE;
+    let p = format!("Release {text}'s {rf}");
+    let fail = |msg: String| Err(format!("{p} {msg}"));
+    let raw = read_release_file(base, text, rf)?;
+    let meta: ReleaseMeta = serde_json::from_slice(&raw).map_err(|e| format!("{p}: {e}"))?;
+    let parsed = sign::parse_build(Channel::Nightly, &meta.build)
+        .ok_or_else(|| format!("{p} has invalid build {:?}", meta.build))?;
+    let ch = Some((Channel::Nightly, meta.build.as_str()));
+    verify_signed_release_files(base, keys, text, ch, &[(rf, &raw), (sdk::INDEX, index)])?;
+    let (chan, bld, sha): (&str, &str, &str) = (&meta.channel, &meta.build, &meta.commit);
+    if chan != sign::NIGHTLY {
+        return fail(format!("is for channel {chan}, not {}", sign::NIGHTLY));
+    }
+    if parsed.game != Some(mc) {
+        return fail(format!("names build {bld}, not a Minecraft {mc} Nightly"));
+    }
+    if let Some(d) = date
+        && parsed.date != d
+    {
+        return fail(format!("is dated {}, not {d}", parsed.date));
+    }
+    if !revision(sha) {
+        return fail("names no build".into());
+    }
+    if !sha.starts_with(parsed.commit) {
+        return fail(format!("names build {sha}, not {}", parsed.commit));
+    }
+    sign::check_game_version(text, mc, &meta.version_id).map_err(|e| format!("{p}: {e}"))?;
+    Ok(meta.commit)
 }
 
 pub(crate) fn resolve(
@@ -305,22 +346,17 @@ pub(crate) fn resolve(
     let stable = sunrise_mod_package::index::stable_tag(text).is_some();
     let dev_build = sign::parse_build(Channel::Dev, text);
     if nightly_tag.is_some() || stable || dev_build.is_some() {
-        let missing = |e: String| {
-            format!(
-                "Release {text} has no SDK ({e}). Choose a build that has one, using its full SHA."
-            )
+        let bytes = read_release_file(base, text, sdk::INDEX)?;
+        let nightly_commit = if let Some(n) = nightly_tag {
+            // Legacy mirror pointers carry no SHA256SUMS; versioned Nightlies require signed metadata and sums.
+            n.game
+                .map(|mc| verify_versioned_nightly(base, release_keys, text, mc, n.date, &bytes))
+                .transpose()?
+        } else {
+            let ch = dev_build.map(|d| (d.channel, text));
+            verify_signed_release_files(base, release_keys, text, ch, &[(sdk::INDEX, &bytes)])?;
+            None
         };
-        let bytes = base.read(text, sdk::INDEX, SMALL).map_err(missing)?;
-        if nightly_tag.is_none() {
-            verify_signed_release_index(
-                base,
-                release_keys,
-                text,
-                dev_build.map(|dev| (dev.channel, text)),
-                &bytes,
-                missing,
-            )?;
-        }
         #[derive(serde::Deserialize)]
         struct Named {
             build: Commit,
@@ -330,64 +366,26 @@ pub(crate) fn resolve(
             commit: String,
             #[serde(default)]
             game: Option<String>,
-            #[serde(default)]
-            date: Option<String>,
         }
-        let idx = sdk::INDEX;
-        let named: Named =
-            serde_json::from_slice(&bytes).map_err(|e| format!("Release {text}'s {idx}: {e}"))?;
-        if !revision(&named.build.commit) {
-            return Err(format!("Release {text}'s {idx} names no build"));
+        let p = format!("Release {text}'s {}", sdk::INDEX);
+        let named: Named = serde_json::from_slice(&bytes).map_err(|e| format!("{p}: {e}"))?;
+        let commit = named.build.commit;
+        if !revision(&commit) {
+            return Err(format!("{p} names no build"));
         }
-        if let Some(expected_game) = sign::tag_game_line(text) {
-            let actual_game = named
-                .build
-                .game
-                .as_deref()
-                .ok_or_else(|| format!("Release {text}'s {idx} names no game version"))?;
-            sign::check_game_version(text, expected_game, actual_game)
-                .map_err(|e| format!("Release {text}'s {idx}: {e}"))?;
+        if let Some(expected) = sign::tag_game_line(text) {
+            let game = named.build.game.as_deref();
+            let actual = game.ok_or_else(|| format!("{p} names no game version"))?;
+            sign::check_game_version(text, expected, actual).map_err(|e| format!("{p}: {e}"))?;
         }
-        if let Some(nightly) = nightly_tag {
-            if let (Some(tag_date), Some(actual_date)) = (nightly.date, named.build.date.as_deref())
-                && actual_date != tag_date
-            {
-                return Err(format!(
-                    "Release {text}'s {idx} is dated {actual_date}, not {tag_date}"
-                ));
-            }
-            // Legacy mirror pointers carry no SHA256SUMS; versioned Nightlies require signed v2 sums.
-            if let Some(mc) = nightly.game {
-                let actual_date = named
-                    .build
-                    .date
-                    .as_deref()
-                    .ok_or_else(|| format!("Release {text}'s {idx} names no build date"))?;
-                if !is_iso_date(actual_date) {
-                    return Err(format!(
-                        "Release {text}'s {idx} has invalid build date {actual_date:?}"
-                    ));
-                }
-                let id = format!("nightly-{mc}-{actual_date}-{}", &named.build.commit[..7]);
-                verify_signed_release_index(
-                    base,
-                    release_keys,
-                    text,
-                    Some((Channel::Nightly, &id)),
-                    &bytes,
-                    missing,
-                )?;
-            }
-        }
-        if let Some(dev) = dev_build
-            && !named.build.commit.starts_with(dev.commit)
+        if let Some(expected) = nightly_commit
+            .as_deref()
+            .or_else(|| dev_build.map(|d| d.commit))
+            && !commit.starts_with(expected)
         {
-            return Err(format!(
-                "Release {text}'s {idx} names build {}, not {}",
-                named.build.commit, dev.commit
-            ));
+            return Err(format!("{p} names build {commit}, not {expected}"));
         }
-        return Ok(named.build.commit);
+        return Ok(commit);
     }
     if (7..40).contains(&text.len())
         && text
@@ -464,7 +462,7 @@ fn next_page_link(link_header: &str) -> Option<&str> {
             continue;
         };
         let (url, mut params) = after_open.split_once('>')?;
-        let (url, mut seen_rel, mut is_next) = (url.trim(), false, false);
+        let (url, mut rel_next, mut anchor) = (url.trim(), None, None);
         loop {
             params = params.trim_start_matches(|c: char| c.is_ascii_whitespace());
             if let Some(tail) = params.strip_prefix(',') {
@@ -478,19 +476,21 @@ fn next_page_link(link_header: &str) -> Option<&str> {
             let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
             let key_end = s.find(['=', ';', ',']).unwrap_or(s.len());
             let (key, after_key) = (s[..key_end].trim(), &s[key_end..]);
-            let (value, tail) = match after_key.strip_prefix('=') {
-                Some(v) => parse_link_value(v),
-                None => (String::new(), after_key),
-            };
-            if !seen_rel && key.eq_ignore_ascii_case("rel") {
-                seen_rel = true;
-                is_next = value
-                    .split_ascii_whitespace()
-                    .any(|rel| rel.eq_ignore_ascii_case("next"));
+            let (value, tail) = after_key
+                .strip_prefix('=')
+                .map_or_else(|| (String::new(), after_key), parse_link_value);
+            if rel_next.is_none() && key.eq_ignore_ascii_case("rel") {
+                rel_next = Some(
+                    value
+                        .split_ascii_whitespace()
+                        .any(|rel| rel.eq_ignore_ascii_case("next")),
+                );
+            } else if anchor.is_none() && key.eq_ignore_ascii_case("anchor") {
+                anchor = Some(!value.trim().is_empty());
             }
             params = tail;
         }
-        if is_next && !url.is_empty() {
+        if rel_next == Some(true) && anchor != Some(true) && !url.is_empty() {
             return Some(url);
         }
     }
@@ -553,9 +553,6 @@ fn list_releases_paginated(
         (first.clone(), Vec::new(), HashSet::new(), false);
     for page in 0..max_pages {
         let (page_tags, link_headers) = fetch_page(current.as_str())?;
-        if page_tags.is_empty() {
-            break;
-        }
         tags.extend(page_tags.into_iter().filter(|t| seen.insert(t.clone())));
         let Some(next) = next_page_link_from_headers(link_headers.iter().map(String::as_str))
         else {

@@ -598,6 +598,38 @@ fn tag_release(
     fs::write(folder.join(signature), signed + "\n").unwrap();
 }
 
+fn release_meta_json(channel: &str, build: &str, commit: &str, version_id: &str) -> String {
+    format!(
+        r#"{{"contract":1,"launcher_min":"1.0.0","channel":"{channel}","build":"{build}","commit":"{commit}","version_id":"{version_id}"}}"#
+    )
+}
+
+fn versioned_nightly_release(
+    base: &Path,
+    tag: &str,
+    index: &str,
+    meta: &str,
+    signed_for: &str,
+    pair: &Ed25519KeyPair,
+) {
+    let folder = base.join(tag);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join(sdk::INDEX), index).unwrap();
+    fs::write(folder.join(sign::RELEASE_FILE), meta).unwrap();
+    let sums = sign::sums_file(&[
+        (sdk::INDEX.to_owned(), sign::sha256_hex(index.as_bytes())),
+        (
+            sign::RELEASE_FILE.to_owned(),
+            sign::sha256_hex(meta.as_bytes()),
+        ),
+    ]);
+    fs::write(folder.join(sign::SUMS), &sums).unwrap();
+    let message = sign::message(signed_for, sums.as_bytes());
+    use base64::Engine;
+    let signed = base64::engine::general_purpose::STANDARD.encode(pair.sign(&message).as_ref());
+    fs::write(folder.join(sign::SIGNATURE_V2), signed + "\n").unwrap();
+}
+
 fn index_of_game_date(commit: &str, game: &str, date: &str) -> String {
     format!(r#"{{"schema":1,"build":{{"commit":"{commit}","game":"{game}","date":"{date}"}}}}"#)
 }
@@ -823,13 +855,13 @@ fn dual_format_tags_resolve_with_matching_game_version() {
     ];
     for (tag, game) in versioned_nightlies {
         let build_id = format!("nightly-{game}-2026-12-20-{}", &BUILD[..7]);
-        tag_release(
+        let meta = release_meta_json(sign::NIGHTLY, &build_id, BUILD, game);
+        versioned_nightly_release(
             base.path(),
             tag,
             &index_of_game_date(BUILD, game, "2026-12-20"),
-            None,
+            &meta,
             &build_id,
-            v2,
             &pair,
         );
     }
@@ -878,59 +910,212 @@ fn dual_format_tags_resolve_with_matching_game_version() {
 }
 
 #[test]
-fn resolve_refuses_unsigned_and_mismatched_date_nightlies() {
+fn nightly_commit_date_may_differ_from_release_date() {
     let base = tempfile::tempdir().unwrap();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
     let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
     let keys: [PublicKey; 1] = [pair.public_key().as_ref().try_into().unwrap()];
-    let v2 = sunrise_release_sign::SIGNATURE_V2;
+    let legacy = base.path().join("nightly-2026-12-20");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(
+        legacy.join(sdk::INDEX),
+        index_of_game_date(BUILD, "26.3", "2026-12-19"),
+    )
+    .unwrap();
+    for (tag, game) in [
+        ("nightly-26.4", "26.4"),
+        ("nightly-26.4-2026-12-20", "26.4"),
+        ("nightly-26.4.1-2026-12-20", "26.4.1"),
+    ] {
+        let build_id = format!("nightly-{game}-2026-12-20-{}", &BUILD[..7]);
+        let meta = release_meta_json(sign::NIGHTLY, &build_id, BUILD, game);
+        versioned_nightly_release(
+            base.path(),
+            tag,
+            &index_of_game_date(BUILD, game, "2026-12-19"),
+            &meta,
+            &build_id,
+            &pair,
+        );
+    }
+    let base = Base::Folder(base.path().to_owned());
+    for tag in [
+        "nightly-2026-12-20",
+        "nightly-26.4",
+        "nightly-26.4-2026-12-20",
+        "nightly-26.4.1-2026-12-20",
+    ] {
+        assert_eq!(resolve(&base, &keys, tag).unwrap(), BUILD, "{tag}");
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let project = scratch.path().join("greeter");
+    crate::new_with(
+        &[
+            project.display().to_string(),
+            "--template".into(),
+            "native".into(),
+            "--sunrise".into(),
+            "nightly-2026-12-20".into(),
+        ],
+        &|tag| resolve(&base, &keys, tag),
+        &offline_for_game("26.3"),
+    )
+    .unwrap();
+    assert_eq!(pin(&project).unwrap(), BUILD);
+}
+
+#[test]
+fn resolve_refuses_unsigned_tampered_and_mismatched_versioned_nightlies() {
+    let base = tempfile::tempdir().unwrap();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let keys: [PublicKey; 1] = [pair.public_key().as_ref().try_into().unwrap()];
+    let older = "89abcdef0123456789abcdef0123456789abcdef";
+    let short = &BUILD[..7];
+
     // Unsigned versioned Nightly without SHA256SUMS.v2.sig.
     let unsigned = base.path().join("nightly-26.4");
     fs::create_dir_all(&unsigned).unwrap();
     fs::write(
         unsigned.join(sdk::INDEX),
-        index_of_game_date(BUILD, "26.4", "2026-12-20"),
+        index_of_game_date(BUILD, "26.4", "2026-12-19"),
     )
     .unwrap();
-    // Versioned Nightly missing build.date.
-    let no_date = "nightly-26.3";
-    tag_release(
-        base.path(),
-        no_date,
-        &index_of_game(BUILD, "26.3"),
-        None,
-        "nightly-26.3-2026-12-20-0123456",
-        v2,
-        &pair,
-    );
-    // Dated versioned Nightly with mismatched build.date.
-    let dated_versioned = "nightly-26.4-2026-12-20";
-    tag_release(
-        base.path(),
-        dated_versioned,
-        &index_of_game_date(BUILD, "26.4", "2026-12-19"),
-        None,
-        "nightly-26.4-2026-12-19-0123456",
-        v2,
-        &pair,
-    );
-    // Legacy dated Nightly with mismatched build.date.
-    let dated_legacy = base.path().join("nightly-2026-11-13");
-    fs::create_dir_all(&dated_legacy).unwrap();
     fs::write(
-        dated_legacy.join(sdk::INDEX),
-        index_of_game_date(BUILD, "26.3", "2026-11-12"),
+        unsigned.join(sign::RELEASE_FILE),
+        release_meta_json(
+            sign::NIGHTLY,
+            &format!("nightly-26.4-2026-12-20-{short}"),
+            BUILD,
+            "26.4",
+        ),
     )
     .unwrap();
+
+    // Versioned Nightly missing sunrise-release.json.
+    tag_release(
+        base.path(),
+        "nightly-26.3",
+        &index_of_game_date(BUILD, "26.3", "2026-12-19"),
+        None,
+        &format!("nightly-26.3-2026-12-20-{short}"),
+        sign::SIGNATURE_V2,
+        &pair,
+    );
+
+    // Versioned Nightly with sunrise-release.json omitted from SHA256SUMS.
+    let unlisted_id = format!("nightly-26.3.1-2026-12-20-{short}");
+    tag_release(
+        base.path(),
+        "nightly-26.3.1",
+        &index_of_game_date(BUILD, "26.3.1", "2026-12-19"),
+        None,
+        &unlisted_id,
+        sign::SIGNATURE_V2,
+        &pair,
+    );
+    fs::write(
+        base.path().join("nightly-26.3.1").join(sign::RELEASE_FILE),
+        release_meta_json(sign::NIGHTLY, &unlisted_id, BUILD, "26.3.1"),
+    )
+    .unwrap();
+
+    // Tampered sunrise-release.json after signing.
+    let tampered_id = format!("nightly-26.4.1-2026-12-20-{short}");
+    versioned_nightly_release(
+        base.path(),
+        "nightly-26.4.1",
+        &index_of_game_date(BUILD, "26.4.1", "2026-12-19"),
+        &release_meta_json(sign::NIGHTLY, &tampered_id, BUILD, "26.4.1"),
+        &tampered_id,
+        &pair,
+    );
+    fs::write(
+        base.path().join("nightly-26.4.1").join(sign::RELEASE_FILE),
+        release_meta_json(sign::NIGHTLY, &tampered_id, older, "26.4.1"),
+    )
+    .unwrap();
+
+    // Dated versioned Nightly whose signed sunrise-release.json carries an older release date.
+    let wrong_date_id = format!("nightly-26.4-2026-12-19-{short}");
+    versioned_nightly_release(
+        base.path(),
+        "nightly-26.4-2026-12-20",
+        &index_of_game_date(BUILD, "26.4", "2026-12-19"),
+        &release_meta_json(sign::NIGHTLY, &wrong_date_id, BUILD, "26.4"),
+        &wrong_date_id,
+        &pair,
+    );
+
+    // Signed sunrise-release.json commit differs from signed sdk.json commit.
+    let wrong_commit_id = format!("nightly-26.4-2026-12-21-{short}");
+    versioned_nightly_release(
+        base.path(),
+        "nightly-26.4-2026-12-21",
+        &index_of_game_date(older, "26.4", "2026-12-20"),
+        &release_meta_json(sign::NIGHTLY, &wrong_commit_id, BUILD, "26.4"),
+        &wrong_commit_id,
+        &pair,
+    );
+
+    // Signed sunrise-release.json version_id disagrees with the requested game line.
+    let wrong_version_id = format!("nightly-26.5-2026-12-20-{short}");
+    versioned_nightly_release(
+        base.path(),
+        "nightly-26.5",
+        &index_of_game_date(BUILD, "26.5", "2026-12-19"),
+        &release_meta_json(sign::NIGHTLY, &wrong_version_id, BUILD, "26.3"),
+        &wrong_version_id,
+        &pair,
+    );
+
+    // Signed sunrise-release.json names the wrong channel.
+    let wrong_channel_id = format!("nightly-26.6-2026-12-20-{short}");
+    versioned_nightly_release(
+        base.path(),
+        "nightly-26.6",
+        &index_of_game_date(BUILD, "26.6", "2026-12-19"),
+        &release_meta_json(sign::DEV, &wrong_channel_id, BUILD, "26.6"),
+        &wrong_channel_id,
+        &pair,
+    );
+
+    // Legacy unversioned build ID in sunrise-release.json is refused for a versioned Nightly tag.
+    let legacy_id = format!("nightly-2026-12-20-{short}");
+    versioned_nightly_release(
+        base.path(),
+        "nightly-26.3-2026-12-20",
+        &index_of_game_date(BUILD, "26.3", "2026-12-19"),
+        &release_meta_json(sign::NIGHTLY, &legacy_id, BUILD, "26.3"),
+        &legacy_id,
+        &pair,
+    );
+
     let base = Base::Folder(base.path().to_owned());
     let err = resolve(&base, &keys, "nightly-26.4").unwrap_err();
     assert!(err.starts_with("Release nightly-26.4 has no SDK"), "{err}");
-    let err = resolve(&base, &keys, no_date).unwrap_err();
-    assert!(err.contains("names no build date"), "{err}");
-    let err = resolve(&base, &keys, dated_versioned).unwrap_err();
+    let err = resolve(&base, &keys, "nightly-26.3").unwrap_err();
+    assert!(err.starts_with("Release nightly-26.3 has no SDK"), "{err}");
+    let err = resolve(&base, &keys, "nightly-26.3.1").unwrap_err();
+    assert!(
+        err.contains("is not in") && err.contains(sign::RELEASE_FILE),
+        "{err}"
+    );
+    let err = resolve(&base, &keys, "nightly-26.4.1").unwrap_err();
+    assert!(err.contains("doesn't match its signed checksum"), "{err}");
+    let err = resolve(&base, &keys, "nightly-26.4-2026-12-20").unwrap_err();
     assert!(err.contains("is dated 2026-12-19, not 2026-12-20"), "{err}");
-    let err = resolve(&base, &keys, "nightly-2026-11-13").unwrap_err();
-    assert!(err.contains("is dated 2026-11-12, not 2026-11-13"), "{err}");
+    let err = resolve(&base, &keys, "nightly-26.4-2026-12-21").unwrap_err();
+    assert!(
+        err.contains(&format!("names build {older}, not {BUILD}")),
+        "{err}"
+    );
+    let err = resolve(&base, &keys, "nightly-26.5").unwrap_err();
+    assert!(err.contains("is for Minecraft 26.3, not 26.5"), "{err}");
+    let err = resolve(&base, &keys, "nightly-26.6").unwrap_err();
+    assert!(err.contains("is for channel dev, not nightly"), "{err}");
+    let err = resolve(&base, &keys, "nightly-26.3-2026-12-20").unwrap_err();
+    assert!(err.contains("not a Minecraft 26.3 Nightly"), "{err}");
 }
 
 #[test]
@@ -943,8 +1128,15 @@ fn resolve_refuses_missing_or_mismatched_game_version() {
     let v2 = sunrise_release_sign::SIGNATURE_V2;
     let no_game = format!(r#"{{"schema":1,"build":{{"commit":"{BUILD}"}}}}"#);
     // Missing build.game across Nightly, Stable, and Dev.
-    fs::create_dir_all(base.path().join("nightly-26.4")).unwrap();
-    fs::write(base.path().join("nightly-26.4").join(sdk::INDEX), &no_game).unwrap();
+    let nightly_26_4_id = format!("nightly-26.4-2026-12-20-{}", &BUILD[..7]);
+    versioned_nightly_release(
+        base.path(),
+        "nightly-26.4",
+        &no_game,
+        &release_meta_json(sign::NIGHTLY, &nightly_26_4_id, BUILD, "26.4"),
+        &nightly_26_4_id,
+        &pair,
+    );
     tag_release(
         base.path(),
         "26.4-0.1.0",
@@ -964,12 +1156,15 @@ fn resolve_refuses_missing_or_mismatched_game_version() {
         &pair,
     );
     // Mismatched build.game across Nightly, Stable, and Dev.
-    fs::create_dir_all(base.path().join("nightly-26.4.1")).unwrap();
-    fs::write(
-        base.path().join("nightly-26.4.1").join(sdk::INDEX),
-        index_of_game(BUILD, "26.3"),
-    )
-    .unwrap();
+    let nightly_26_4_1_id = format!("nightly-26.4.1-2026-12-20-{}", &BUILD[..7]);
+    versioned_nightly_release(
+        base.path(),
+        "nightly-26.4.1",
+        &index_of_game(BUILD, "26.3"),
+        &release_meta_json(sign::NIGHTLY, &nightly_26_4_1_id, BUILD, "26.4.1"),
+        &nightly_26_4_1_id,
+        &pair,
+    );
     tag_release(
         base.path(),
         "26.4.1-0.1.0",
@@ -1018,24 +1213,23 @@ fn fetch_build_verified_binds_nightly_pointer_to_signed_game_version() {
         &pair,
         "26.3",
     );
-    let v2 = sunrise_release_sign::SIGNATURE_V2;
-    tag_release(
+    let id_26_3 = format!("nightly-26.3-2026-12-20-{}", &BUILD[..7]);
+    versioned_nightly_release(
         base.path(),
         "nightly-26.3",
         &index_of_game_date(BUILD, "26.3", "2026-12-20"),
-        None,
-        &format!("nightly-26.3-2026-12-20-{}", &BUILD[..7]),
-        v2,
+        &release_meta_json(sign::NIGHTLY, &id_26_3, BUILD, "26.3"),
+        &id_26_3,
         &pair,
     );
     // Signed release pointer claims 26.4 while the signed sdk-<BUILD>/sdk.json says 26.3.
-    tag_release(
+    let id_26_4 = format!("nightly-26.4-2026-12-20-{}", &BUILD[..7]);
+    versioned_nightly_release(
         base.path(),
         "nightly-26.4",
         &index_of_game_date(BUILD, "26.4", "2026-12-20"),
-        None,
-        &format!("nightly-26.4-2026-12-20-{}", &BUILD[..7]),
-        v2,
+        &release_meta_json(sign::NIGHTLY, &id_26_4, BUILD, "26.4"),
+        &id_26_4,
         &pair,
     );
     let project = tempfile::tempdir().unwrap();
@@ -1074,13 +1268,13 @@ fn repin_and_new_native_refuse_mismatched_signed_game_version() {
     let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
     let key: PublicKey = pair.public_key().as_ref().try_into().unwrap();
     let release_dir = tempfile::tempdir().unwrap();
-    tag_release(
+    let id_26_4 = format!("nightly-26.4-2026-12-20-{}", &BUILD[..7]);
+    versioned_nightly_release(
         release_dir.path(),
         "nightly-26.4",
         &index_of_game_date(BUILD, "26.4", "2026-12-20"),
-        None,
-        &format!("nightly-26.4-2026-12-20-{}", &BUILD[..7]),
-        sunrise_release_sign::SIGNATURE_V2,
+        &release_meta_json(sign::NIGHTLY, &id_26_4, BUILD, "26.4"),
+        &id_26_4,
         &pair,
     );
     fs::create_dir_all(release_dir.path().join("nightly")).unwrap();
@@ -1171,6 +1365,28 @@ fn next_page_link_parses_rfc5988_headers() {
     assert_eq!(
         next_page_link(r#"<https://api.github.com/p1>; rel="prev""#),
         None
+    );
+    assert_eq!(
+        next_page_link(r##"<https://api.github.com/p2>; rel="next"; anchor="#other""##),
+        None
+    );
+    assert_eq!(
+        next_page_link(
+            r#"<https://api.github.com/p2>; ANCHOR="/other"; rel="next", <https://api.github.com/p3>; rel="next""#
+        ),
+        Some("https://api.github.com/p3")
+    );
+    assert_eq!(
+        next_page_link(r#"<https://api.github.com/p2>; anchor=/other; rel="next""#),
+        None
+    );
+    assert_eq!(
+        next_page_link(r##"<https://api.github.com/p2>; anchor="#other"; anchor=""; rel="next""##),
+        None
+    );
+    assert_eq!(
+        next_page_link(r#"<https://api.github.com/p2>; anchor=""; rel="next""#),
+        Some("https://api.github.com/p2")
     );
     assert_eq!(next_page_link(""), None);
 }
@@ -1275,16 +1491,45 @@ fn list_releases_paginated_follows_same_origin_and_bounds_pages() {
         BUILD
     );
 
-    // Empty page terminates immediately even with a next link.
-    let mut empty_calls = 0usize;
-    let empty = list_releases_paginated(first, 5, |_| {
-        empty_calls += 1;
+    // Empty page continues when rel="next" is present, stops when absent, and stays bounded by max_pages.
+    let mut empty_next_seen = Vec::new();
+    let empty_then_found = list_releases_paginated(first, 5, |url| {
+        empty_next_seen.push(url.to_owned());
+        if url == first {
+            Ok((vec![], vec![format!(r#"<{page2}>; rel="next""#)]))
+        } else {
+            Ok((vec!["sdk-after-empty".into()], vec![]))
+        }
+    })
+    .unwrap();
+    assert_eq!(empty_next_seen, vec![first, page2]);
+    assert_eq!(
+        empty_then_found,
+        ReleaseList {
+            tags: vec!["sdk-after-empty".into()],
+            truncated: false,
+        }
+    );
+
+    let mut empty_stop_calls = 0usize;
+    let empty_stop = list_releases_paginated(first, 5, |_| {
+        empty_stop_calls += 1;
+        Ok((vec![], vec![]))
+    })
+    .unwrap();
+    assert_eq!(empty_stop_calls, 1);
+    assert!(!empty_stop.truncated);
+    assert!(empty_stop.tags.is_empty());
+
+    let mut empty_bounded = 0usize;
+    let bounded = list_releases_paginated(first, 3, |_| {
+        empty_bounded += 1;
         Ok((vec![], vec![format!(r#"<{page2}>; rel="next""#)]))
     })
     .unwrap();
-    assert_eq!(empty_calls, 1);
-    assert!(!empty.truncated);
-    assert!(empty.tags.is_empty());
+    assert_eq!(empty_bounded, 3);
+    assert!(bounded.truncated);
+    assert!(bounded.tags.is_empty());
 
     // Cross-origin, scheme downgrade, port mismatch, protocol-relative, and non-HTTP links are refused.
     for bad in [
