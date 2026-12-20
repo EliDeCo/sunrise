@@ -606,6 +606,9 @@ pub(crate) mod test_kit {
         )
     }
 
+    /// The component types a table may name: vanilla's, and one as a mod registers it.
+    const COMPONENTS: [&str; 2] = ["minecraft:max_stack_size", "test:note"];
+
     pub(crate) struct Sources<'a> {
         rows: &'a TagGeneration,
         rules: Option<Arc<dyn LootRegistry>>,
@@ -614,8 +617,8 @@ pub(crate) mod test_kit {
         fn rows(&self) -> &dyn RegistryRows {
             self.rows
         }
-        fn has_entry(&self, _registry: RegistryKind, _id: &Identifier) -> bool {
-            false
+        fn has_entry(&self, registry: RegistryKind, id: &Identifier) -> bool {
+            matches!(registry, RegistryKind::DataComponentType) && COMPONENTS.contains(&id.as_str())
         }
         fn has_tag(&self, _registry: RegistryKind, _tag: &Identifier) -> bool {
             false
@@ -1000,6 +1003,65 @@ mod tests {
             Arc::new(LoadInputs::new(BTreeMap::new(), PathBuf::new())),
             std::iter::empty::<&str>(),
         )
+    }
+
+    #[test]
+    fn set_components_refuses_an_unknown_name_and_a_mods_unstorable_value() {
+        let defaults = sunrise_world::item_defaults::ItemDefaults::decode(
+            br#"{"minecraft:stick":{"minecraft:max_stack_size":64}}"#,
+        )
+        .unwrap();
+        let rig = Rig::new(&["minecraft:stick"], &defaults);
+        let load = |components: serde_json::Value| {
+            let table = json!({
+                "pools": [{"rolls": 1, "entries": [{"type": "minecraft:item", "name": "minecraft:stick"}]}],
+                "modifier": {"type": "minecraft:set_components", "components": components}
+            });
+            let overlay = [(
+                "loot_table/test:root".to_owned(),
+                vec![serde_json::to_vec(&table).unwrap()],
+            )];
+            loot::LootData::load(
+                Path::new("set-components-overlay"),
+                &loot::PackOverlay::new(&overlay),
+                &defaults,
+                |_| {},
+                &rig.sources(None),
+            )
+        };
+        // Modified UTF-8 holds 65535 bytes.
+        let longest = "x".repeat(65535);
+        let data = load(json!({"!minecraft:max_stack_size": {}, "test:note": longest})).unwrap();
+        let drops = rig.roll(&data, "test:root", &mut LegacyRandom::new(1));
+        assert_eq!(
+            drops[0].data().unwrap().other("test:note"),
+            Some(&Tag::String(longest.as_str().into()))
+        );
+        for (components, reason) in [
+            (
+                json!({"test:nope": {}}),
+                "components.test:nope: no DataComponentType entry `test:nope`",
+            ),
+            (
+                json!({"!test:nope": {}}),
+                "components.!test:nope: no DataComponentType entry `test:nope`",
+            ),
+            (
+                json!({"test:note": format!("{longest}x")}),
+                "components.test:note: invalid component value: ",
+            ),
+            (
+                json!({"test:note": {"pages": [null]}}),
+                "components.test:note: invalid component value: ",
+            ),
+            (
+                json!({"test:note": null}),
+                "components.test:note: invalid component value: ",
+            ),
+        ] {
+            let error = load(components).err().expect(reason).to_string();
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]

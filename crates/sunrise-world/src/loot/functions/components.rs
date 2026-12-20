@@ -8,7 +8,7 @@ use super::super::kinds::{ContextArg, EntityTarget, MergeStrategy};
 use super::super::nbt_predicate_tag;
 use super::super::providers::{eval_float, eval_int};
 use super::super::schema::{CopyOperation, FunctionBody};
-use super::super::tree::{ListOp, NbtProvider};
+use super::super::tree::{ComponentEdit, ListOp, NbtProvider};
 use super::super::visit::VisitStack;
 use super::super::{LootStackAccess, LootStackEditAccess};
 use crate::nbt_path::{NbtPath, merge_compound};
@@ -459,41 +459,33 @@ pub(super) fn apply<I: LootItems>(
     let facts = cx.ops.facts;
     match body {
         FunctionBody::SetComponents { components } => {
-            let object = components.as_object().ok_or_else(|| {
-                LootError::Effect("set_components: `components` is not an object".into())
-            })?;
             let edit = items.edit(&mut stack);
-            for (key, value) in object {
-                let (removal, name) = key
-                    .strip_prefix('!')
-                    .map_or((false, key.as_str()), |name| (true, name));
-                let id = Identifier::parse(name)
-                    .map_err(|_| {
-                        LootError::Effect(format!("set_components: invalid component id {key}"))
-                    })?
-                    .to_string();
-                if removal {
-                    remove_component(edit, &id);
-                    continue;
-                }
-                let tag = if value.is_null() {
-                    None
-                } else {
-                    let decoded = if id == CUSTOM_DATA && value.is_string() {
-                        nbt_predicate_tag(value).ok_or_else(|| {
-                            LootError::Effect("set_components: custom_data is not SNBT".into())
-                        })?
-                    } else {
-                        json_tag("set_components", value)?
-                    };
-                    if !edit.accepts_component(&id, &decoded) {
-                        return Err(LootError::Effect(format!(
-                            "set_components: {id} refuses this value shape"
-                        )));
+            for (id, change) in components.iter() {
+                let id = id.as_str();
+                let tag = match change {
+                    ComponentEdit::Remove => {
+                        remove_component(edit, id);
+                        continue;
                     }
-                    Some(decoded)
+                    ComponentEdit::Mod(tag) => Some(tag.clone()),
+                    ComponentEdit::Vanilla(Value::Null) => None,
+                    ComponentEdit::Vanilla(value) => {
+                        let decoded = if id == CUSTOM_DATA && value.is_string() {
+                            nbt_predicate_tag(value).ok_or_else(|| {
+                                LootError::Effect("set_components: custom_data is not SNBT".into())
+                            })?
+                        } else {
+                            json_tag("set_components", value)?
+                        };
+                        if !edit.accepts_component(id, &decoded) {
+                            return Err(LootError::Effect(format!(
+                                "set_components: {id} refuses this value shape"
+                            )));
+                        }
+                        Some(decoded)
+                    }
                 };
-                put_component(edit, &id, tag);
+                put_component(edit, id, tag);
             }
         }
         FunctionBody::SetCustomData { tag } => {

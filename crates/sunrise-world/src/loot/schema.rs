@@ -2534,7 +2534,7 @@ pub enum FunctionBody {
         tag: Value,
     },
     SetComponents {
-        components: Value,
+        components: Box<[(Identifier, ComponentEdit)]>,
     },
     FurnaceSmelt {
         use_input_count: bool,
@@ -3323,7 +3323,8 @@ impl Binder<'_> {
                 tag: self.b_json(req(obj, "tag", p)?, &at(p, "tag"))?,
             },
             LootFunctionKind::SetComponents => FunctionBody::SetComponents {
-                components: self.b_json(req(obj, "components", p)?, &at(p, "components"))?,
+                components: self
+                    .b_component_patch(req(obj, "components", p)?, &at(p, "components"))?,
             },
             LootFunctionKind::FurnaceSmelt => FunctionBody::FurnaceSmelt {
                 use_input_count: match opt(obj, "use_input_count") {
