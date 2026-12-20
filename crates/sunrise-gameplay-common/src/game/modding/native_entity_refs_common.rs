@@ -1479,78 +1479,63 @@ mod store_resolution_tests {
     use super::*;
     use mod_api::__private::entity_types as vt;
 
-    const CASE: &str = "SUNRISE_STORE_RESOLUTION_CASE";
-
     /// Entity-type registries are set once per process, so the body runs in a fresh child process.
     #[test]
     #[ignore = "daily"]
     fn mod_entity_types_resolve_their_id_and_family() {
-        if std::env::var_os(CASE).is_none() {
-            let name = concat!(
-                module_path!(),
-                "::mod_entity_types_resolve_their_id_and_family"
-            )
-            .split_once("::")
-            .unwrap()
-            .1;
-            let output = mod_api::testing::fresh_case_command(name, CASE, "resolve")
-                .output()
+        crate::game::in_own_process(
+            "game::native_entity_refs_common::store_resolution_tests::mod_entity_types_resolve_their_id_and_family",
+            || {
+                mod_platform::__private::test_platform::install();
+                let declared = ["ruby:bolt", "ruby:hound", "ruby:orphan"];
+                mod_api::__private::resolve_entity_types(
+                    vt::VANILLA_NAMES.iter().copied().chain(declared),
+                    |_| None,
+                )
                 .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-        mod_platform::__private::test_platform::install();
-        let declared = ["ruby:bolt", "ruby:hound", "ruby:orphan"];
-        mod_api::__private::resolve_entity_types(
-            vt::VANILLA_NAMES.iter().copied().chain(declared),
-            |_| None,
-        )
-        .unwrap();
-        assert!(sunrise_sim::lan::track::register_templates([
-            ("ruby:bolt".into(), "minecraft:snowball".into()),
-            ("ruby:hound".into(), "minecraft:wolf".into()),
-        ]));
-        assert!(sunrise_sim::projectiles::register_thrown_types([(
-            "ruby:bolt".into(),
-            "minecraft:snowball".into(),
-            2.0,
-        )]));
-        sunrise_sim::projectiles::bind_thrown_type_keys(
-            mod_api::__private::resolved_entity_type_key,
-        )
-        .unwrap();
-        let key = |id| mod_api::__private::resolved_entity_type_key(id).unwrap();
-        for id in declared {
-            assert!(
-                kind_spec(key(id)).is_none(),
-                "{id} is past the vanilla table"
-            );
-        }
+                assert!(sunrise_sim::lan::track::register_templates([
+                    ("ruby:bolt".into(), "minecraft:snowball".into()),
+                    ("ruby:hound".into(), "minecraft:wolf".into()),
+                ]));
+                assert!(sunrise_sim::projectiles::register_thrown_types([(
+                    "ruby:bolt".into(),
+                    "minecraft:snowball".into(),
+                    2.0,
+                )]));
+                sunrise_sim::projectiles::bind_thrown_type_keys(
+                    mod_api::__private::resolved_entity_type_key,
+                )
+                .unwrap();
+                let key = |id| mod_api::__private::resolved_entity_type_key(id).unwrap();
+                for id in declared {
+                    assert!(
+                        kind_spec(key(id)).is_none(),
+                        "{id} is past the vanilla table"
+                    );
+                }
 
-        assert_eq!(store_kind_id(vt::PIG), Some("minecraft:pig"));
-        assert_eq!(store_family(vt::PIG), Some(Family::Mob));
+                assert_eq!(store_kind_id(vt::PIG), Some("minecraft:pig"));
+                assert_eq!(store_family(vt::PIG), Some(Family::Mob));
 
-        let hound = key("ruby:hound");
-        assert_eq!(store_kind_id(hound), Some("ruby:hound"));
-        assert_eq!(store_family(hound), Some(Family::Mob));
+                let hound = key("ruby:hound");
+                assert_eq!(store_kind_id(hound), Some("ruby:hound"));
+                assert_eq!(store_family(hound), Some(Family::Mob));
 
-        let bolt = key("ruby:bolt");
-        assert_eq!(store_kind_id(bolt), Some("ruby:bolt"));
-        assert_eq!(store_family(bolt), Some(Family::Projectile));
+                let bolt = key("ruby:bolt");
+                assert_eq!(store_kind_id(bolt), Some("ruby:bolt"));
+                assert_eq!(store_family(bolt), Some(Family::Projectile));
 
-        // Registered but neither a template-declared mob nor a thrown type: no family to store it under.
-        let orphan = key("ruby:orphan");
-        assert_eq!(store_kind_id(orphan), Some("ruby:orphan"));
-        assert_eq!(store_family(orphan), None);
+                // Registered but neither a template-declared mob nor a thrown type: no family to store it under.
+                let orphan = key("ruby:orphan");
+                assert_eq!(store_kind_id(orphan), Some("ruby:orphan"));
+                assert_eq!(store_family(orphan), None);
 
-        // A slot past every registry names nothing.
-        let unregistered = mod_api::__private::parts_installation::entity_type_key(u32::MAX);
-        assert_eq!(store_kind_id(unregistered), None);
-        assert_eq!(store_family(unregistered), None);
+                // A slot past every registry names nothing.
+                let unregistered =
+                    mod_api::__private::parts_installation::entity_type_key(u32::MAX);
+                assert_eq!(store_kind_id(unregistered), None);
+                assert_eq!(store_family(unregistered), None);
+            },
+        );
     }
 }

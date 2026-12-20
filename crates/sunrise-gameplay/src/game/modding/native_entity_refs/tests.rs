@@ -46,7 +46,11 @@ pub fn ruby_types_root(dir: &Path, types: &[(&str, &str)]) -> std::path::PathBuf
         content: Content::read(&path, &package.manifest).unwrap(),
         jars: Vec::new(),
     }];
-    let base = fixture_root();
+    let base = crate::prepared_test_root::prepared_root(&[
+        sunrise_core::prepared_test_support::SERVER_INPUTS,
+        sunrise_core::prepared_test_support::WORLDGEN_INPUTS,
+        &["gameplay-facts.json"],
+    ]);
     let root =
         sunrise_sim::mod_content::test_fixtures::resource_root_fixture(&base, dir, &mods, dir)
             .unwrap();

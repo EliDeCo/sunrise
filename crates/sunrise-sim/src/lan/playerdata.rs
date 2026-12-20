@@ -183,8 +183,7 @@ pub fn keeps_backup(file: &Path) -> bool {
     dat_name(file).ends_with(".dat")
 }
 
-/// Forces a file and its folder through fresh handles, so a backup found in place is on the disk before its input goes.
-/// Windows `FlushFileBuffers` requires write access on the handle; other platforms keep a read-only handle so a read-only backup still syncs.
+/// Forces a file (through a writable handle on Windows for `FlushFileBuffers`) and its folder, so a backup found in place is on the disk before its input goes.
 pub fn force_file(file: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     sunrise_world::region::sync_file(file)?;

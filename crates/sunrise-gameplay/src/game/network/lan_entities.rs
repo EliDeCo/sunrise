@@ -697,22 +697,18 @@ impl TrackSource for LiveWorld<'_> {
 
     fn identity(&self, k: RowKey) -> TrackIdentity<'_> {
         let (key, base) = self.live(k);
-        let (custom_kind, general) = match track_family(&*self.bodies, key, base) {
-            Family::General => {
-                let catalog = super::general::general_type_catalog();
-                let slot = self.bodies.general.get(key).map(|row| row.type_slot);
-                (
-                    slot.map(|slot| catalog.key(slot)),
-                    slot.map(|slot| catalog.tracking(slot)),
-                )
-            }
-            Family::Other if kind_spec(base.kind).is_none() => {
-                (self.bodies.others.get(key).map(|o| o.kind.as_str()), None)
-            }
-            Family::Mob | Family::Projectile if kind_spec(base.kind).is_none() => {
-                (mod_api::__private::entity_type_name(base.kind), None)
-            }
-            _ => (None, None),
+        let (custom_kind, general) = if let Some(row) = self.bodies.general.get(key) {
+            let catalog = super::general::general_type_catalog();
+            (
+                Some(catalog.key(row.type_slot)),
+                Some(catalog.tracking(row.type_slot)),
+            )
+        } else if kind_spec(base.kind).is_some() {
+            (None, None)
+        } else if self.bodies.mobs.contains(key) || self.bodies.projectiles.contains(key) {
+            (mod_api::__private::entity_type_name(base.kind), None)
+        } else {
+            (self.bodies.others.get(key).map(|o| o.kind.as_str()), None)
         };
         TrackIdentity {
             uuid: base.uuid_u128(),
