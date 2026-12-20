@@ -144,6 +144,18 @@ impl ClientGame<'_> {
         )
     }
 
+    /// The open dialog as the server sent it, for the client dialog read.
+    /// `None` when no dialog is open, including while only the waiting screen
+    /// shows. No phase gate: a dialog can open during configuration.
+    pub(in crate::game) fn open_dialog_content(&self) -> Option<Dialog> {
+        self.client
+            .dialogs
+            .0
+            .open
+            .as_ref()
+            .map(|open| open.dialog.clone())
+    }
+
     /// Whether a dialog screen takes the input.
     pub fn dialog_open(&self) -> bool {
         let d = &self.client.dialogs.0;

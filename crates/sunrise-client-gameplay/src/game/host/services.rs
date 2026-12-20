@@ -47,6 +47,11 @@ macro_rules! impl_client_session {
             ) -> Result<Option<Vec<ClientBossBarEntry>>, ClientSessionReadError> {
                 CallbackOwner::call_host(|| self.g.native_client_boss_bars())
             }
+            fn client_dialog_view(
+                &self,
+            ) -> Result<Option<ClientDialogView>, ClientSessionReadError> {
+                CallbackOwner::call_host(|| self.g.native_client_dialog_view())
+            }
         }
     };
 }
