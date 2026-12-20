@@ -66,7 +66,7 @@ surface = "sha256:68a0b858c51ce87dbdbff23945b0ac5b91f3231e1280b2d52f00365fbf43eb
 launcher = "release-verify"
 sources = ["crates/sunrise-release-sign/src"]
 note = "the verification half of the signed checksums"
-surface = "sha256:9805284041207d4a10a0ab2215495abf271526c0f41e33c3c5f6a9cf11ed93d5"
+surface = "sha256:aab883b1d0b96aa9de293529e13e66fbd3f61e8690e54ac106fa8ddf7aae78cd"
 
 [[mirror]]
 launcher = "friends"
