@@ -428,6 +428,9 @@ mod setblock_order_tests;
 #[path = "game/modding/slot_pickup_tests.rs"]
 mod slot_pickup_tests;
 #[cfg(test)]
+#[path = "game/modding/soil_query_guard_tests.rs"]
+mod soil_query_guard_tests;
+#[cfg(test)]
 #[path = "game/mobs/spawn_yaw_tests.rs"]
 mod spawn_yaw_tests;
 #[cfg(test)]

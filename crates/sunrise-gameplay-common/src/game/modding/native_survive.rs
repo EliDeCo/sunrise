@@ -379,21 +379,21 @@ impl<'g, G: crate::game::SideGame<'g>> LevelAccess for SurvivalReadLevel<'_, 'g,
         &self,
         _ticks: &Ticks,
         _preview: Option<&sunrise_world::level::PreviewBlocks>,
-        state: BlockStateId,
-        ground: BlockStateId,
-        ground_pos: BlockPos,
+        query: sunrise_world::level::SoilQuery,
         sustains: &mut Option<bool>,
     ) -> bool {
         let mut inert = false;
         LevelView::new(self, self.read.world()).native_can_sustain_plant(
             self.read.dimension(),
-            state,
-            ground,
-            ground_pos,
+            query,
             sustains,
             &mut inert,
         );
         inert
+    }
+    #[inline]
+    fn asks_can_sustain_plant(&self) -> bool {
+        mod_api::__private::has_part_hook(mod_api::HookId::CanSustainPlant)
     }
     fn before_may_place_on(
         &self,

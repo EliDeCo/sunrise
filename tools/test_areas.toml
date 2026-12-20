@@ -507,6 +507,7 @@ paths = [
   "crates/sunrise-client/src/cut_layout/game/modding/native_entity_refs/parked_entities_tests.rs",
   "crates/sunrise-client/src/cut_layout/game/modding/native_datapack_values_tests.rs",
   "crates/sunrise-client/src/cut_layout/game/modding/native_falling_tests.rs",
+  "crates/sunrise-client/src/cut_layout/game/modding/soil_query_guard_tests.rs",
   "crates/sunrise-client/src/cut_layout/game/modding/native_text_json_tests.rs",
   "crates/sunrise-client/src/cut_layout/game/modding/container_refusal_tests.rs",
   "crates/sunrise-client-gameplay/src/game/interface/native_client_input.rs",

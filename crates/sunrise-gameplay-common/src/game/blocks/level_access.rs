@@ -970,22 +970,22 @@ impl LevelAccess for GameLevel<'_> {
         &self,
         ticks: &Ticks,
         preview: Option<&sunrise_world::level::PreviewBlocks>,
-        state: BlockStateId,
-        ground: BlockStateId,
-        ground_pos: BlockPos,
+        query: sunrise_world::level::SoilQuery,
         sustains: &mut Option<bool>,
     ) -> bool {
         let mut inert = false;
         let level = self.view(ticks).previewing(preview);
         super::native_hooks::LevelView::new(&level, self.world).native_can_sustain_plant(
             self.dimension,
-            state,
-            ground,
-            ground_pos,
+            query,
             sustains,
             &mut inert,
         );
         inert
+    }
+    #[inline]
+    fn asks_can_sustain_plant(&self) -> bool {
+        mod_api::__private::has_part_hook(mod_api::HookId::CanSustainPlant)
     }
     #[inline]
     fn asks_is_fertile(&self) -> bool {

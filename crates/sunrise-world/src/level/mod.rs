@@ -162,6 +162,8 @@ mod piston_carry_tests;
 #[cfg(test)]
 mod sculk_vein_water_tests;
 #[cfg(test)]
+mod soil_survival_bench;
+#[cfg(test)]
 #[path = "tests/state_change.rs"]
 mod state_change_tests;
 #[cfg(test)]
@@ -474,6 +476,22 @@ pub use block_entity_neighbors::BlockEntityNeighbors;
 /// The blocks a preview standing in for a level changed (a client's guess at a click), which a
 /// placement or survival hook asked from inside it reads over that level.
 pub type PreviewBlocks = HashMap<BlockPos, BlockStateId>;
+
+/// `IBlockExtension.canSustainPlant`'s question: whether the soil `ground` at `ground_pos`
+/// holds the plant `plant` on its `facing` side. `facing` is the soil's face the plant is
+/// on: `Up` for a plant standing on it, the side of the log for a cocoa pod, `Down` for a
+/// hanging mangrove propagule. `plant_pos` is where the plant itself is, which a chorus
+/// plant's shape update, a crop's growth probes and a chorus flower's stalk probe don't pass
+/// to the soil; only the engine's re-entry guard reads it.
+// exhaustive: NeoForge's four inputs and the plant's position; a new one is a new question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoilQuery {
+    pub plant: BlockStateId,
+    pub plant_pos: BlockPos,
+    pub ground: BlockStateId,
+    pub ground_pos: BlockPos,
+    pub facing: Direction,
+}
 
 /// The world as seen by block behaviour. Implemented by the game and tests.
 pub trait LevelAccess: BlockEntityNeighbors {
@@ -944,20 +962,25 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn fence_gate_in_wall(&self, _state: BlockStateId) -> Option<bool> {
         None
     }
-    /// `IBlockExtension.canSustainPlant` for the soil `ground` at `ground_pos`
-    /// and the plant `state` above it, before the plant answers `mayPlaceOn`.
-    /// An answer put in `sustains` is the result. `ticks` and `preview` are as for
-    /// `before_state_for_placement`. Returns the same inert signal as
-    /// `before_can_survive` (false by default).
+    /// `IBlockExtension.canSustainPlant` for `query`, before the plant's own rule
+    /// reads its ground. An answer put in `sustains` is the result. `ticks` and
+    /// `preview` are as for `before_state_for_placement`. Returns the same inert
+    /// signal as `before_can_survive` (false by default).
     fn before_can_sustain_plant(
         &self,
         _ticks: &Ticks,
         _preview: Option<&PreviewBlocks>,
-        _state: BlockStateId,
-        _ground: BlockStateId,
-        _ground_pos: BlockPos,
+        _query: SoilQuery,
         _sustains: &mut Option<bool>,
     ) -> bool {
+        false
+    }
+    /// Whether a part may answer `IBlockExtension.canSustainPlant`, read once per block
+    /// operation before its first soil question: with none, `before_can_sustain_plant` is not
+    /// called and the reads only the soil needs (a crop's own survival rule) are skipped. A
+    /// level that answers `before_can_sustain_plant` must return true here. The default is
+    /// false.
+    fn asks_can_sustain_plant(&self) -> bool {
         false
     }
     /// Whether a part may answer `IBlockExtension.isFertile`: asked once per
@@ -2313,6 +2336,8 @@ pub(crate) struct Sim<'a, L: LevelAccess + ?Sized> {
     /// `RedstoneWireBlock.shouldSignal` is false while a wire samples its
     /// neighbours (`getBlockSignal`).
     pub wire_signal_off: std::cell::Cell<bool>,
+    /// `LevelAccess::asks_can_sustain_plant`, read once on the first soil question.
+    soil_listens: std::cell::Cell<Option<bool>>,
 }
 /// A read-only view of a level for the queries that change nothing: `SignalGetter`,
 /// and the block, shape and moving-piston reads its wire connections ask. `Sim`
@@ -2414,6 +2439,7 @@ impl Behaviours {
             landing_block: None,
             placement_refusal: None,
             wire_signal_off: std::cell::Cell::new(false),
+            soil_listens: std::cell::Cell::new(None),
         }
     }
 }
