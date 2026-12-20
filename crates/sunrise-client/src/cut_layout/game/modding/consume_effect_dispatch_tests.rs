@@ -1,7 +1,6 @@
 //! Explicit living consume effects reach real native listeners, including nested kinds.
 #![cfg(test)]
 use mod_api::prelude::ScoreboardServerHost as _;
-use mod_api::prelude::{EntitiesHost as _, KeysHost as _, LivingHost as _};
 use mod_api::{
     __private::{HookPanicReport, game::CallbackOwner, take_hook_panics},
     ConsumeEffectEvent, EntityId, Hooks, HostTransaction, ModEntry, ObjectiveRenderType,
@@ -1202,6 +1201,14 @@ fn a_respawned_players_consume_and_totem_effects_reach_their_live_body() {
                 let user = game.entity(lp, 12).unwrap();
                 assert_ne!(user, first, "the respawn must have replaced the body");
                 assert_ne!(user.incarnation(), mod_api::Incarnation::ENTITY);
+                // A body still loading its first chunks takes no damage.
+                game.server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .guests
+                    .update_all(|guest| guest.load_timeout = 0);
 
                 let mut totem = ItemStack::new("minecraft:stick", 1);
                 totem.data_mut().set_other(
@@ -1220,30 +1227,24 @@ fn a_respawned_players_consume_and_totem_effects_reach_their_live_body() {
                     "on_consume_effects": [{"type": "rebody_meal:finish"}]
                 }))
                 .unwrap();
-                let afflict =
-                    |game: &mut sunrise_gameplay::game::ServerGame<'_>,
-                     lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
-                        let mut host =
-                            sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
-                        let user = host.entity(12).unwrap();
-                        let living = host.living(user).unwrap();
-                        for (id, amplifier) in [("minecraft:poison", 0), ("minecraft:speed", 0)] {
-                            let key = host.effect_key(id).unwrap();
-                            let effect =
-                                mod_api::ActiveEffect::new(key, 600, amplifier, false, true, true);
-                            assert!(living.add_effect(&mut host, &effect));
-                        }
-                    };
+                let afflict = |lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
+                    for id in ["poison", "speed"] {
+                        lp.common
+                            .pl
+                            .potion_effects
+                            .add(sunrise_level::effects::EffectInstance::new(id, 600, 0));
+                    }
+                };
 
                 game.as_player(lp, 12, |game, lp| {
-                    afflict(game, lp);
+                    afflict(lp);
                     lp.common.pl.creative = false;
                     lp.common.pl.inventory[lp.common.pl.selected] = Some(apple.clone());
                     game.finish_consuming(lp, &info, &consumable, &apple);
                 })
                 .unwrap();
                 game.guest_struck_by(lp, 12, |game, lp| {
-                    afflict(game, lp);
+                    afflict(lp);
                     lp.common.pl.inventory[lp.common.pl.selected] = Some(totem.clone());
                     assert!(game.hurt_player_from(
                         lp,

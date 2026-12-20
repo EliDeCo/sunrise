@@ -46,7 +46,7 @@ impl crate::game::ServerGame<'_> {
         } else {
             self.own_entity_id(lp) as u32
         };
-        if let Some(minted) = self.server_mint_entity(lp, id) {
+        if let Some(minted) = self.server_acting_body_entity(lp, id) {
             return Some(minted);
         }
         if self.common.native_lifecycle.epoch().is_some() {
