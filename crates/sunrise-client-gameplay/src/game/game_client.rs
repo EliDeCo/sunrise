@@ -4367,6 +4367,7 @@ impl crate::game::ClientGame<'_> {
                 }
                 // Client piston replay emits notification-only GameEvents (block_destroy).
                 LevelEvent::GameEvent { .. }
+                | LevelEvent::ContextualGameEvent { .. }
                 | LevelEvent::Sound { .. }
                 | LevelEvent::DropResources { .. }
                 | LevelEvent::BlockEvent {

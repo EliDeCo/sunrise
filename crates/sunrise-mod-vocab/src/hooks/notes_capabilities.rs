@@ -172,6 +172,11 @@ pub trait Notes {
   `Level.setBlock`. It accepts vanilla's neighbour and shape flags and returns whether a block changed; a block with a
   block entity gets one. `UPDATE_CLIENTS` sends the update; `UPDATE_INVISIBLE` suppresses notification only on the client, as in `Level.setBlock`. Hooks holding only `GameLevel` cannot call it yet.
 
+- `LevelWriteHost::game_event` emits `Level.gameEvent(event, at, context)` in the level's dimension from a block
+  hook, with the position, source entity and affected-state checks of `LevelRef::game_event`. The event posts once the
+  write that runs the hook is done (at the commit of an open transaction), and the source must be live then. A
+  malformed or unknown event key, a position outside the world and a client are refused.
+
 - `LevelWriteHost::play_sound` queues a sound for nearby players in the level's dimension, including during a
   guest's turn. Pass a valid namespaced event key, a `SOUND_SOURCES` index, position, volume and pitch.
   Registered events are sent by ID and other valid keys by name, regardless of namespace. A malformed key

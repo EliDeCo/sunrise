@@ -2340,6 +2340,17 @@ pub trait LevelTicksHost: LevelHost {
 
 /// Mutable level services, like vanilla's `ServerLevel`.
 pub trait LevelWriteHost: LevelTicksHost + LevelRandomHost {
+    /// Emit a gameplay event in this level, using the same position, source and affected-state
+    /// validation and dispatch as `LevelRef::game_event`. Returns false if rejected or on a client.
+    fn game_event(
+        &mut self,
+        _event: &str,
+        _at: [f64; 3],
+        _context: crate::GameEventContext,
+    ) -> bool {
+        unimplemented!("LevelWriteHost::game_event")
+    }
+
     /// Replace the block at `pos` with `state` through `Level.setBlock(pos, state, flags)`, as
     /// `LevelRef::set_block` does: the old block's block entity goes and the new block's is
     /// created in the write, its neighbour and shape updates run per `flags`, and its level events
