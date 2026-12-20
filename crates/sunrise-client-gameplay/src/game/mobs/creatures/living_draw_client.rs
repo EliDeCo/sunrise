@@ -195,6 +195,8 @@ impl crate::game::ClientGame<'_> {
             return;
         };
         let entity_start = out.len();
+        let nested_mark =
+            outline.map(|_| crate::game::native_block_entity_draw::nested_draws_mark());
         self.mark_motion(entity_start, (1 << 32) | u64::from(wire));
         self.mark_entity(entity_start, &mob.kind.id);
         self.client
@@ -538,8 +540,8 @@ impl crate::game::ClientGame<'_> {
             packed,
             out,
         );
-        if let Some(rgb) = outline {
-            self.mark_outline(&out[entity_start..], rgb);
+        if let (Some(rgb), Some(nested_mark)) = (outline, nested_mark) {
+            self.mark_entity_outline(out, entity_start, nested_mark, rgb);
             if let Some(((first, _, _), _)) = skinned {
                 let color = sunrise_client::mobs::render::abgr(rgb);
                 self.client
@@ -548,7 +550,11 @@ impl crate::game::ClientGame<'_> {
                     .outline_since(first, color);
             }
             if vis.outline_only() {
-                out.truncate(entity_start);
+                crate::game::native_block_entity_draw::dropping_additive(
+                    out,
+                    entity_start,
+                    |out| out.truncate(entity_start),
+                );
                 return;
             }
         }

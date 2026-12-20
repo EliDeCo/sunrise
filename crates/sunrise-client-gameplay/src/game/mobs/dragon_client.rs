@@ -3,14 +3,17 @@ use crate::game::client_side::api_values_client::mod_bar_value;
 use crate::game::client_side::replicas::{ReplicaColumn, ReplicaId};
 use mod_api::EntityId;
 use sunrise_client::{hud::HudBatch, hud_layout, hud_overlays, mesher::Vertex};
-use sunrise_client_gameplay::dragon_render::{dissolve_color, dissolve_mask, dragon_rays};
+use sunrise_client_gameplay::dragon_render::{
+    dissolve_color, dissolve_mask, dragon_ray_count, dragon_rays,
+};
 use sunrise_core::{
     geometry::{Aabb, Vec3, trig},
     jmath,
     random::{EntityRandom, RandomSource},
 };
 use sunrise_gameplay_common::game::dragon_common::{
-    Dragon, PART_SIZES, Phase, dragon_part_id, dragon_part_index, saved_dragon_phase,
+    Dragon, PART_SIZES, Phase, dragon_part_id, dragon_part_index, saved_dragon_death_time,
+    saved_dragon_phase,
 };
 use sunrise_level::particle_options::{ParticleOptions, ParticleType};
 use sunrise_sim::store::entity_store::FamilyBody;
@@ -107,6 +110,28 @@ pub(in crate::game) struct DragonPreview {
     flap: f32,
     sitting: bool,
     hurt_time: i32,
+    death_time: i32,
+    posed: Option<PosedDragon>,
+}
+
+const DRAGON_DEATH_TICKS: i32 = 200;
+
+fn posed_death(preview: &DragonPreview, existing: bool, partial: f32) -> f32 {
+    match preview.death_time {
+        ..=0 => 0.0,
+        ticks if existing => ticks as f32 + partial,
+        ticks => ticks.min(DRAGON_DEATH_TICKS) as f32 + partial,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PosedDragon {
+    light: u32,
+    death: f32,
+}
+
+fn model_quads(part: &sunrise_client::mobs::Part) -> usize {
+    part.polygons.len() + part.children.iter().map(model_quads).sum::<usize>()
 }
 
 impl DragonPreview {
@@ -115,6 +140,8 @@ impl DragonPreview {
             flap: d.flap,
             sitting: d.phase.sitting(),
             hurt_time: d.hurt_time,
+            death_time: d.death_time,
+            posed: None,
         }
     }
 
@@ -123,10 +150,16 @@ impl DragonPreview {
         let phase =
             saved_dragon_phase(data.get(&sunrise_core::nbt::JavaString::from("DragonPhase")))
                 .unwrap_or(Phase::Hover { target: None });
+        let death_time = saved_dragon_death_time(
+            data.get(&sunrise_core::nbt::JavaString::from("DragonDeathTime")),
+        )
+        .unwrap_or(0);
         Self {
             flap: 0.0,
             sitting: phase.sitting(),
             hurt_time: 0,
+            death_time,
+            posed: None,
         }
     }
 }
@@ -224,6 +257,109 @@ impl ClientGame<'_> {
         );
     }
 
+    /// Posed GUI draw; callers use `posed_dragon_quads` before allocating either vertex buffer.
+    pub(in crate::game) fn posed_dragon_geometry(
+        &self,
+        lp: &crate::game::ClientTurn,
+        preview: DragonPreview,
+        existing: Option<(EntityKey, &Dragon)>,
+        partial: f64,
+        light: u32,
+        out: &mut Vec<Vertex>,
+        additive: &mut Vec<Vertex>,
+    ) {
+        let partial = partial as f32;
+        let death = posed_death(&preview, existing.is_some(), partial);
+        let posed = PosedDragon { light, death };
+        let world = existing.and_then(|(key, d)| self.dragon_pose(key).map(|pose| (d, pose)));
+        self.dragon_geometry_as::<true>(
+            lp,
+            world,
+            DragonPreview {
+                posed: Some(posed),
+                hurt_time: 0,
+                ..preview
+            },
+            (glam::DVec3::ZERO, f64::from(partial)),
+            GuiDragonLook::default(),
+            out,
+            additive,
+        );
+        if let Some((d, pose)) = world
+            && let Some(k) = d.nearest_crystal
+            && let Some(c) = lp.common.lv.bodies.crystals.get(k)
+            && let Some(cb) = self.client.replica_store.view().base(k)
+        {
+            let p = cb.position();
+            let at = pose.old_pos.lerp(pose.pos, f64::from(partial));
+            let bob = f64::from(sunrise_client::end_crystal::y(c.time as f32 + partial));
+            let to = glam::DVec3::new(p.x - at.x, p.y + bob - at.y, p.z - at.z);
+            self.crystal_beam(
+                glam::DVec3::ZERO,
+                to,
+                d.ticks as f32 + partial,
+                glam::DVec3::ZERO,
+                out,
+            );
+        }
+    }
+
+    /// Exact upper bound used by posed callers before reserving scratch vertex buffers.
+    pub(in crate::game) fn posed_dragon_quads(
+        &self,
+        lp: &crate::game::ClientTurn,
+        preview: &DragonPreview,
+        existing: Option<(EntityKey, &Dragon)>,
+        partial: f64,
+    ) -> (usize, usize) {
+        let Some(model) = self.client.dragon_model.as_ref() else {
+            return (0, 0);
+        };
+        let death = posed_death(preview, existing.is_some(), partial as f32);
+        let model = model_quads(model);
+        let glow = self.dragon_emissive_sprite().is_some()
+            && !(death > 0.0
+                && self
+                    .dragon_sprite("entity/enderdragon/dragon_exploding")
+                    .is_some());
+        let beam = existing.is_some_and(|(_, d)| {
+            d.nearest_crystal.is_some_and(|i| {
+                lp.common.lv.bodies.crystals.get(i).is_some()
+                    && self.client.replica_store.view().base(i).is_some()
+            })
+        });
+        let rays = if death > 0.0 {
+            dragon_ray_count(death / 200.0).saturating_mul(3)
+        } else {
+            0
+        };
+        (
+            model
+                .saturating_mul(1 + usize::from(glow))
+                .saturating_add(8 * usize::from(beam)),
+            model.saturating_add(rays),
+        )
+    }
+
+    fn dragon_sprite(&self, name: &str) -> Option<[f32; 4]> {
+        self.client
+            .gui
+            .atlas
+            .sprites
+            .get(name)
+            .map(|r| [r.u0, r.v0, r.u1, r.v1])
+    }
+
+    fn dragon_emissive_sprite(&self) -> Option<[f32; 4]> {
+        self.client_res()
+            .client_mob_data()
+            .emissive
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .overlay("entity/enderdragon/dragon")
+            .and_then(|name| self.dragon_sprite(name))
+    }
+
     /// The replica pose of the dragon at `key`, for drawing it in the world.
     fn dragon_pose(&self, key: EntityKey) -> Option<DragonPose> {
         let store = self.client.replica_store.view();
@@ -252,6 +388,7 @@ impl ClientGame<'_> {
         additive: &mut Vec<Vertex>,
     ) {
         let (camera, alpha) = view;
+        let posed = preview.posed;
         let Some(model) = self.client.dragon_model.as_ref() else {
             return;
         };
@@ -306,7 +443,7 @@ impl ClientGame<'_> {
         let rays_base = base * glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.0, -2.0));
         // setupAnim.
         let flap = match world {
-            Some((d, _)) if !GUI => {
+            Some((d, _)) if !GUI || posed.is_some() => {
                 (d.old_flap + (d.flap - d.old_flap) * a) * std::f32::consts::TAU
             }
             _ => preview.flap * std::f32::consts::TAU,
@@ -431,11 +568,13 @@ impl ClientGame<'_> {
                 (u32::from(l >> 4) * 16) | ((u32::from(l & 15) * 16) << 8)
             }
             // `renderEntityInInventory`: LightTexture.FULL_BRIGHT.
-            _ => sunrise_client::mobs::render::FULL_BRIGHT,
+            _ => posed.map_or(sunrise_client::mobs::render::FULL_BRIGHT, |posed| {
+                posed.light
+            }),
         };
         let death = match world {
             Some((d, _)) if !GUI && d.death_time > 0 => d.death_time as f32 + a,
-            _ => 0.0,
+            _ => posed.map_or(0.0, |posed| posed.death),
         };
         // Dying: DYING_RENDER_TYPE, `entityCutoutDissolve` of the skin with dragon_exploding as
         // the mask, white at `ARGB.white(1 - deathTime / 200)` and no overlay.
@@ -455,14 +594,7 @@ impl ClientGame<'_> {
             dissolve_mask(&mut out[first..], skin, mask);
         }
         // The skin's OptiFine emissive overlay, full bright.
-        let glow = self
-            .client_res()
-            .client_mob_data()
-            .emissive
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .overlay("entity/enderdragon/dragon")
-            .and_then(sprite);
+        let glow = self.dragon_emissive_sprite();
         if let Some(glow) = glow.filter(|_| mask.is_none()) {
             let full = sunrise_client::mobs::render::FULL_BRIGHT;
             sunrise_client::mobs::render::draw(model, base, &poses, glow, color, full, 0, out);
@@ -488,7 +620,7 @@ impl ClientGame<'_> {
         // `RenderTypes.eyes` has an `OitPipelineSet`: improved transparency
         // moves the tagged quads into its stages (the HDR tier is the eyes'
         // shine, `mobs::render::EYES_TIER`).
-        if GUI {
+        if GUI && posed.is_none() {
             return;
         }
         for v in &mut additive[first_eye..] {
@@ -503,8 +635,9 @@ impl ClientGame<'_> {
                 v.layer |= u32::from(sunrise_client::mesher::VERY_BRIGHT) << 16;
             }
         }
-        // The healing beam to the nearest crystal.
+        // The healing beam to the nearest crystal; a posed draw adds its own.
         if let Some((d, _)) = world
+            && posed.is_none()
             && let Some(k) = d.nearest_crystal
             && let Some(c) = lp.common.lv.bodies.crystals.get(k)
             && let Some(cb) = self.client.replica_store.view().base(k)

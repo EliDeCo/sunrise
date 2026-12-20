@@ -47,6 +47,22 @@ fn block_transform(base: glam::Mat4, baby: bool) -> glam::Mat4 {
         * glam::Mat4::from_translation(glam::Vec3::new(-0.5, -0.518, -0.5))
 }
 
+/// The swallowed block's overlay: the fuse's white flash, else the hurt red. A display copy
+/// (`no_overlay`, read only once there is a flash) takes `NO_OVERLAY`.
+fn swallowed_block_overlay(
+    fuse_ticks: i32,
+    alpha: f32,
+    hurt: bool,
+    no_overlay: impl FnOnce() -> bool,
+) -> u32 {
+    let overlay = block_overlay(fuse_ticks, alpha, hurt);
+    if overlay != 0 && no_overlay() {
+        0
+    } else {
+        overlay
+    }
+}
+
 fn block_overlay(fuse_ticks: i32, alpha: f32, hurt: bool) -> u32 {
     let fuse = if fuse_ticks >= 0 {
         fuse_ticks as f32 - alpha + 1.0
@@ -340,6 +356,40 @@ impl ClientGame<'_> {
         skin: Option<&mut super::creatures::Skinned>,
         out: &mut Vec<Vertex>,
     ) {
+        let Some(old) = self.client.replicas.old_living(base.key()) else {
+            return;
+        };
+        let offset = self.mob_render_offset(mob, base, view.alpha as f32);
+        self.mob_block_geometry_at(
+            lp,
+            wire,
+            pose,
+            mob,
+            base,
+            synced,
+            old,
+            offset,
+            view,
+            hidden_layers,
+            skin,
+            out,
+        );
+    }
+    pub(in crate::game::client_side) fn mob_block_geometry_at(
+        &self,
+        lp: &crate::game::ClientTurn,
+        wire: u32,
+        pose: &OwnedPose,
+        mob: &Mob,
+        base: &EntityBase,
+        synced: MobSyncedRef<'_>,
+        old: OldLiving,
+        offset: glam::DVec3,
+        view: MobView,
+        hidden_layers: StockLayerMask,
+        skin: Option<&mut super::creatures::Skinned>,
+        out: &mut Vec<Vertex>,
+    ) {
         let MobView {
             camera,
             alpha,
@@ -349,10 +399,6 @@ impl ClientGame<'_> {
         if draw_head {
             self.captain_banner_geometry(lp, wire, mob, base, synced, camera, alpha, light, out);
         }
-        let Some(old) = self.client.replicas.old_living(base.key()) else {
-            return;
-        };
-        let offset = self.mob_render_offset(mob, base, alpha as f32);
         self.held_item_geometry(
             lp,
             wire,
@@ -373,6 +419,8 @@ impl ClientGame<'_> {
             mob,
             base,
             synced,
+            old,
+            offset,
             camera,
             alpha,
             light,
@@ -384,8 +432,8 @@ impl ClientGame<'_> {
                 lp, wire, pose, mob, base, old, synced, camera, offset, alpha, light, true, out,
             );
         }
-        self.golem_flower_geometry(lp, mob, base, synced, camera, alpha, light, out);
-        self.antenna_block_geometry(lp, mob, base, synced, camera, alpha, light, out);
+        self.golem_flower_geometry(lp, mob, base, synced, old, camera, alpha, light, out);
+        self.antenna_block_geometry(lp, mob, base, synced, old, camera, alpha, light, out);
         if mob.species() == Species::Enderman
             && let Some(state) = synced
                 .species()
@@ -422,6 +470,7 @@ impl ClientGame<'_> {
         mob: &Mob,
         base: &EntityBase,
         synced: MobSyncedRef<'_>,
+        old: OldLiving,
         camera: glam::DVec3,
         alpha: f64,
         light: u32,
@@ -459,9 +508,6 @@ impl ClientGame<'_> {
                 }
             }
         }
-        let Some(old) = self.client.replicas.old_living(base.key()) else {
-            return;
-        };
         let Some(head) = render::part_transform(
             mob,
             base,
@@ -515,10 +561,11 @@ impl ClientGame<'_> {
             true,
             out,
         );
-        let overlay = block_overlay(
+        let overlay = swallowed_block_overlay(
             sunrise_sim::mobs::sulfur_cube::fuse(mob),
             alpha,
-            mob.hurt_time > 0 || mob.death_time > 0,
+            render::red_overlay(mob),
+            || mob.extra.no_overlay,
         );
         if overlay != 0 {
             for vertex in &mut out[start..] {
@@ -534,6 +581,7 @@ impl ClientGame<'_> {
         mob: &Mob,
         base: &EntityBase,
         synced: MobSyncedRef<'_>,
+        old: OldLiving,
         camera: glam::DVec3,
         alpha: f64,
         light: u32,
@@ -550,9 +598,6 @@ impl ClientGame<'_> {
             .registry
             .default_state("minecraft:poppy")
         else {
-            return;
-        };
-        let Some(old) = self.client.replicas.old_living(base.key()) else {
             return;
         };
         let Some(arm) = render::part_transform(
@@ -583,6 +628,7 @@ impl ClientGame<'_> {
         mob: &Mob,
         base: &EntityBase,
         synced: MobSyncedRef<'_>,
+        old: OldLiving,
         camera: glam::DVec3,
         alpha: f64,
         light: u32,
@@ -603,9 +649,6 @@ impl ClientGame<'_> {
         else {
             return;
         };
-        let Some(old) = self.client.replicas.old_living(base.key()) else {
-            return;
-        };
         let Some(head) = render::part_transform(
             mob,
             base,
@@ -623,8 +666,8 @@ impl ClientGame<'_> {
             * Mat4::from_rotation_y(180.0f32.to_radians())
             * Mat4::from_scale(Vec3::new(0.625, -0.625, -0.625))
             * Mat4::from_translation(Vec3::splat(-0.5));
-        // The hurt tint reaches these blocks as it does the body.
-        let overlay = sunrise_client::overlay::living(0.0, mob.hurt_time > 0 || mob.death_time > 0);
+        // The hurt tint reaches these blocks as it does the body (`hasRedOverlay`).
+        let overlay = sunrise_client::overlay::living(0.0, render::red_overlay(mob));
         let start = out.len();
         self.block_layer_vertices(state, 0, t, light, out);
         for vertex in &mut out[start..] {
@@ -640,6 +683,8 @@ impl ClientGame<'_> {
         mob: &Mob,
         base: &EntityBase,
         synced: MobSyncedRef<'_>,
+        old: OldLiving,
+        offset: glam::DVec3,
         camera: glam::DVec3,
         alpha: f64,
         light: u32,
@@ -650,7 +695,9 @@ impl ClientGame<'_> {
         match mob.species() {
             Species::SnowGolem => {
                 if !hidden_layers.contains(StockLayer::SnowGolemHead) {
-                    self.snow_golem_head_geometry(lp, mob, base, synced, camera, alpha, light, out);
+                    self.snow_golem_head_geometry(
+                        lp, mob, base, synced, old, camera, alpha, light, out,
+                    );
                 }
                 return;
             }
@@ -667,9 +714,6 @@ impl ClientGame<'_> {
             return;
         };
         let alpha = alpha as f32;
-        let Some(old) = self.client.replicas.old_living(base.key()) else {
-            return;
-        };
         let Some(head) = render::part_transform(
             mob,
             base,
@@ -687,7 +731,6 @@ impl ClientGame<'_> {
         let at = |x: f32, y: f32, z: f32| Mat4::from_translation(Vec3::new(x, y, z));
         let spin = |degrees: f32| Mat4::from_rotation_y(degrees.to_radians());
         let riding = self.mob_riding(base.id.get());
-        let offset = self.mob_render_offset(mob, base, alpha);
         let root = render::base_transform(mob, base, old, synced, riding, alpha, camera, offset);
         let transforms = [
             root * at(0.2, -0.35, 0.5) * spin(-48.0) * flip * unit,
@@ -699,8 +742,8 @@ impl ClientGame<'_> {
                 * unit,
             head * at(0.0, -0.7, -0.2) * spin(-78.0) * flip * unit,
         ];
-        // The hurt tint reaches these blocks as it does the body.
-        let overlay = sunrise_client::overlay::living(0.0, mob.hurt_time > 0 || mob.death_time > 0);
+        // The hurt tint reaches these blocks as it does the body (`hasRedOverlay`).
+        let overlay = sunrise_client::overlay::living(0.0, render::red_overlay(mob));
         for t in transforms {
             let start = out.len();
             self.block_layer_vertices(state, 0, t, light, out);
@@ -1436,6 +1479,18 @@ mod tests {
         assert_eq!(block_overlay(9, 0.5, false), 0);
         assert_eq!(block_overlay(9, 0.5, true), 1);
         assert_eq!(block_overlay(0, 0.5, false), white);
+    }
+
+    /// A display copy's swallowed block flashes neither white nor red.
+    #[test]
+    fn a_swallowed_block_drawn_with_no_overlay_flashes_neither_white_nor_red() {
+        assert_eq!(swallowed_block_overlay(0, 0.5, false, || true), 0);
+        assert_eq!(swallowed_block_overlay(-1, 0.0, true, || true), 0);
+        assert_eq!(
+            swallowed_block_overlay(0, 0.5, false, || false),
+            sunrise_client::overlay::WHITE + 15
+        );
+        assert_eq!(swallowed_block_overlay(-1, 0.0, true, || false), 1);
     }
 
     #[test]

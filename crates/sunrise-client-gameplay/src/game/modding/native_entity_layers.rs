@@ -220,6 +220,15 @@ static LAYER_OWNERS: LazyLock<Mutex<LayerOwners>> =
 /// when none was registered.
 static ANY: AtomicBool = AtomicBool::new(false);
 
+pub(in crate::game) fn any_registered_layers() -> bool {
+    #[cfg(test)]
+    if let Some(any) = TEST_TABLE.with_borrow(|table| table.as_ref().map(|table| !table.is_empty()))
+    {
+        return any;
+    }
+    ANY.load(Ordering::Relaxed)
+}
+
 /// The table the last resource load resolved; none before the first.
 static TABLE: RwLock<Option<LayerTable>> = RwLock::new(None);
 
@@ -674,6 +683,7 @@ impl StockLayerDraw for StockDraw<'_, '_> {
                     self.mob,
                     self.base,
                     self.synced,
+                    self.old,
                     self.ctx.camera,
                     self.ctx.alpha,
                     self.ctx.light,

@@ -501,6 +501,7 @@ impl crate::game::ClientGame<'_> {
         dimension: &str,
     ) {
         self.fire_client_level_unload(lp, dimension);
+        crate::game::client_side::gui_entity::clear_world_entity_previews();
     }
     /// Render-thread notification after a resource-pack reload has applied successfully.
     /// Atlas, models, renderer and client caches already refer to the new resources.

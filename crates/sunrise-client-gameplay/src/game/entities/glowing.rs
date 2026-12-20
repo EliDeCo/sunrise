@@ -68,6 +68,35 @@ impl crate::game::ClientGame<'_> {
         self.entity_outline(lp, wire, &m.kind.id, vanilla)
     }
 
+    /// [`Self::mark_outline`] of `out[start..]`, a glowing entity's draw, leaving out the
+    /// entities its renderer or layers nested in it (`BlockEntityDrawContext::entity`, recorded
+    /// since `mark`): they take their own outline colour, none, as `LivingEntityRenderer.submit`
+    /// submits each model with its own render state's `outlineColor` (`submitModel`), which
+    /// `EntityRenderDispatcher.submit` passes on unchanged. Out of line: only a glowing entity
+    /// reaches it, and the stock entity draws that call it keep their own code as small as before.
+    #[inline(never)]
+    pub(in crate::game::client_side) fn mark_entity_outline(
+        &self,
+        out: &[Vertex],
+        start: usize,
+        mark: usize,
+        rgb: u32,
+    ) {
+        let end = out.len();
+        let at = crate::game::native_block_entity_draw::with_nested_draws_since(mark, |nested| {
+            let mut at = start.min(end);
+            for &(from, to) in nested {
+                let (from, to) = (from.clamp(at, end), to.min(end));
+                if from > at {
+                    self.mark_outline(&out[at..from], rgb);
+                }
+                at = at.max(to);
+            }
+            at
+        });
+        self.mark_outline(&out[at..], rgb);
+    }
+
     /// Adds one glowing entity's geometry to the outline pass in `rgb`, the textures'
     /// alpha kept (`OutlineBufferSource`'s team-coloured copy of each draw).
     pub(in crate::game::client_side) fn mark_outline(&self, vertices: &[Vertex], rgb: u32) {
@@ -77,6 +106,7 @@ impl crate::game::ClientGame<'_> {
                 .iter()
                 .filter(|v| {
                     v.layer & 0xffff != sunrise_client_render::gfx::ARMOR_GLINT_ONLY_OVERLAY
+                        && v.layer & sunrise_client_render::gfx::ADDITIVE_PASS == 0
                 })
                 .map(|v| Vertex {
                     color,

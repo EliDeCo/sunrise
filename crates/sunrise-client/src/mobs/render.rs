@@ -1445,19 +1445,27 @@ fn creeper_swelling(m: &Mob, alpha: f32) -> f32 {
         / (m.max_swell - 2) as f32
 }
 /// LivingEntityRenderer.getOverlayCoords for the body: the hurt red, or a
-/// swelling creeper's white flash. Layers take the red only (progress 0).
+/// swelling creeper's white flash. Layers take the red only (progress 0). A display
+/// copy (`extra.no_overlay`) takes `OverlayTexture.NO_OVERLAY`, read only once it would
+/// take an overlay.
 fn body_overlay(m: &Mob, alpha: f32) -> u32 {
     let white = if m.species() == Species::Creeper {
         crate::overlay::creeper_progress(creeper_swelling(m, alpha))
     } else {
         0.0
     };
-    crate::overlay::living(white, red_overlay(m))
+    let overlay = crate::overlay::living(white, red_overlay(m));
+    if overlay != 0 && m.extra.no_overlay {
+        0
+    } else {
+        overlay
+    }
 }
 /// LivingEntityRenderState.hasRedOverlay: hurt or dying (not a creaking
-/// tearing down).
+/// tearing down), and not a display copy (`extra.no_overlay`).
 pub fn red_overlay(m: &Mob) -> bool {
-    m.hurt_time > 0 || (m.death_time > 0 && !super::creaking::tearing_down(m))
+    (m.hurt_time > 0 || (m.death_time > 0 && !super::creaking::tearing_down(m)))
+        && !m.extra.no_overlay
 }
 fn species_scale(m: &Mob, alpha: f32) -> glam::Mat4 {
     if avatar(m) {
@@ -4260,6 +4268,60 @@ mod tests {
         mob.previous_swell = 0;
         mob.swell = 0;
         assert!(creeper_swelling(&mob, 0.5).is_nan());
+    }
+
+    /// A display copy (`extra.no_overlay`) that is hurt or dying takes no red and a swelling one
+    /// no white flash, while its hurt, death and swell state stay as they were; the same mobs
+    /// that are not display copies take them.
+    #[test]
+    fn a_display_copy_draws_no_red_and_no_white_flash_and_keeps_the_state() {
+        let mut hurt = Mob::new(
+            1,
+            crate::mobs::sensor_scan_tests::kind(),
+            sunrise_core::geometry::Vec3::ZERO,
+            0.0,
+        );
+        hurt.hurt_time = 5;
+        let mut dying = hurt.clone();
+        dying.hurt_time = 0;
+        dying.death_time = 3;
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let creeper = std::sync::Arc::make_mut(&mut kind);
+        creeper.id = "minecraft:creeper".into();
+        creeper.species = Species::Creeper;
+        let mut swelling = Mob::new(2, kind, sunrise_core::geometry::Vec3::ZERO, 0.0);
+        // (15 + 0.4) / 28 = 0.55: CreeperRenderer.getWhiteOverlayProgress 0.55, column 8.
+        swelling.previous_swell = 15;
+        swelling.swell = 16;
+        let flash = crate::overlay::WHITE + 8;
+        assert_eq!(
+            [&hurt, &dying].map(red_overlay),
+            [true, true],
+            "hurt and dying are red"
+        );
+        assert_eq!(body_overlay(&swelling, 0.4), flash);
+        let display_copy = |m: &Mob| {
+            let mut copy = m.clone();
+            copy.extra.no_overlay = true;
+            copy
+        };
+        let (hurt_copy, dying_copy, swelling_copy) = (
+            display_copy(&hurt),
+            display_copy(&dying),
+            display_copy(&swelling),
+        );
+        assert_eq!([&hurt_copy, &dying_copy].map(red_overlay), [false, false]);
+        assert_eq!(
+            [&hurt_copy, &dying_copy].map(|m| body_overlay(m, 0.4)),
+            [0, 0],
+            "no red"
+        );
+        assert_eq!(body_overlay(&swelling_copy, 0.4), 0, "no white flash");
+        assert_eq!(creeper_swelling(&swelling_copy, 0.4), 15.4 / 28.0);
+        assert_eq!((hurt_copy.hurt_time, dying_copy.death_time), (5, 3));
+        assert_eq!((hurt.hurt_time, dying.death_time), (5, 3));
+        assert_eq!([&hurt, &dying].map(red_overlay), [true, true]);
+        assert_eq!(body_overlay(&swelling, 0.4), flash);
     }
 
     #[test]

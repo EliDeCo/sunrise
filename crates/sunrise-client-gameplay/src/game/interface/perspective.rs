@@ -952,7 +952,12 @@ impl crate::game::ClientGame<'_> {
         let start = out.len();
         self.mark_player(start, !body_in_view);
         self.mark_motion(start, sunrise_gameplay_common::game::MOTION_OWN_PLAYER);
-        self.player_model_geometry(lp, camera, self.common.clock.camera_fraction(), out);
+        {
+            let _off = (!body_in_view
+                && crate::game::native_block_entity_draw::additive_pass_routed())
+            .then(crate::game::native_block_entity_draw::AdditivePassRouted::off);
+            self.player_model_geometry(lp, camera, self.common.clock.camera_fraction(), out);
+        }
         // A native pack's shadow pass alone gets the first-person model (no per-entity draws).
         if self.client.pack_ids.is_none() && !body_in_view {
             self.client
@@ -1017,6 +1022,7 @@ impl crate::game::ClientGame<'_> {
         let atlas = &self.client.gui.atlas;
         let lookup = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
         let start = out.len();
+        let nested_mark = crate::game::native_block_entity_draw::nested_draws_mark();
         let body = self.own_body_visible(lp);
         // The mods' pre hooks (`render_player_pre`, then `render_living_pre`), as for the other
         // players: a cancel skips the rest of this player's drawing and its post hooks, and the
@@ -1270,7 +1276,7 @@ impl crate::game::ClientGame<'_> {
                 );
                 self.mark_outline(&silhouette, color);
             }
-            self.mark_outline(&out[start..], color);
+            self.mark_entity_outline(out, start, nested_mark, color);
         }
     }
     /// `extractEntityInInventoryFollowsMouse`: the player in the box

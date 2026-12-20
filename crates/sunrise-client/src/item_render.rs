@@ -819,7 +819,8 @@ impl FaceNormals {
             faces: [None; 6],
         }
     }
-    fn transform(&self, n: Vec3) -> Vec3 {
+    /// `PoseStack.Pose.transformNormal` of `n`: the normal matrix, renormalized.
+    pub fn transform(&self, n: Vec3) -> Vec3 {
         (self.normal * n).normalize_or_zero()
     }
     /// The pose's normal of a face pointing `d`.
