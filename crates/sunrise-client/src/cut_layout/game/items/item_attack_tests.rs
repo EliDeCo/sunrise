@@ -6,7 +6,7 @@ use mod_api::{
 };
 use std::sync::{Arc, Mutex};
 use sunrise_core::geometry::Vec3;
-use sunrise_gameplay::game::native_entity_refs::tests::with_game;
+use sunrise_gameplay::game::native_entity_refs::tests::{with_game, with_game_at};
 use sunrise_gameplay::game::native_guest_turn_tests::with_guests;
 use sunrise_gameplay_common::game::creatures::SpawnSite;
 use sunrise_sim::store::key::EntityKey;
@@ -253,16 +253,15 @@ fn inventory_tick_edits_the_acting_guests_live_slot() {
     });
 }
 
-/// `hurt_enemy` hears a blow that lands on an Ender Dragon part as a hit on the dragon itself
-/// (`Player.itemAttackInteraction` hands `hurtEnemy` the part's `parentMob`), and still hears a
-/// blow on a mob as before.
+/// `hurt_enemy` hears a hit on an Ender Dragon part as the dragon (`parentMob`), and a hit on a mob as before.
 #[test]
 #[ignore = "daily"]
 fn hurt_enemy_hears_a_hit_on_a_dragon_part_as_the_dragon() {
     use sunrise_gameplay_common::game::dragon_common::{Crystal, Dragon, Phase};
     let probe = Probe::default();
     with_probe(&probe, || {
-        with_game(|game| {
+        let root = crate::prepared_test_root::prepared_root(&[]);
+        with_game_at(root, |game| {
             game.with_turn(|game, lp| {
                 let mut player = PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5));
                 player.entity_id = 7;

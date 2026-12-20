@@ -18,15 +18,13 @@ impl ClientGame<'_> {
             self.client.titles.set_overlay(line, animate_color);
         }
     }
-    /// `Hud.setTitle(title)` on this window's HUD, outside a borrowed server
-    /// guest's turn: no chat, narration or packet, as the direct setter does none.
+    /// `Hud.setTitle(title)` on this window's HUD, outside a borrowed server guest's turn: no chat, narration or packet.
     pub(in crate::game) fn set_title(&mut self, title: Text) {
         if self.common.native_window() {
             self.client.titles.set_title(title);
         }
     }
-    /// `Hud.setSubtitle(subtitle)` on this window's HUD, outside a borrowed
-    /// server guest's turn: no chat, narration or packet, as the direct setter does none.
+    /// `Hud.setSubtitle(subtitle)` on this window's HUD, outside a borrowed server guest's turn: no chat, narration or packet.
     pub(in crate::game) fn set_subtitle(&mut self, subtitle: Text) {
         if self.common.native_window() {
             self.client.titles.set_subtitle(subtitle);

@@ -586,18 +586,16 @@ impl ClientGame<'_> {
             menu.merchant_select(env, index);
             Some(true)
         });
-        // `MerchantScreen.shopItem` moves with the press whether or not a
-        // server is told; only the packet needs a remote connection.
-        if let Some(m) = lp
-            .common
-            .pl
-            .station
-            .as_mut()
-            .and_then(|s| s.merchant.as_mut())
-        {
-            m.session.selection_hint = index;
-        }
         if self.client.remote.is_some() {
+            if let Some(m) = lp
+                .common
+                .pl
+                .station
+                .as_mut()
+                .and_then(|s| s.merchant.as_mut())
+            {
+                m.session.selection_hint = index;
+            }
             self.send(
                 lp,
                 sunrise_protocol::packets::play::Serverbound::SelectTrade(

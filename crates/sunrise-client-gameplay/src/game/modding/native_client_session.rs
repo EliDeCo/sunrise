@@ -226,16 +226,11 @@ impl crate::game::ClientGame<'_> {
         Ok(Some(bars))
     }
 
-    /// The server dialog open now, in sent order. No logged-in gate: a dialog
-    /// can open during the configuration phase, before login completes, and
-    /// the read answers then too. None when no dialog is open. A text the API
-    /// cannot carry is returned as an error, never as plain words.
+    /// The open server dialog in sent order (including during configuration), or `None` when none is open; unconvertible text errors rather than falling back to plain words.
     pub(in crate::game) fn native_client_dialog_view(
         &self,
     ) -> Result<Option<mod_api::ClientDialogView>, ClientSessionReadError> {
-        self.open_dialog_content()
-            .map(|dialog| dialog_view(&dialog))
-            .transpose()
+        self.open_dialog_content().map(dialog_view).transpose()
     }
 
     pub(in crate::game) fn native_local_status(&self, player: PlayerRef) -> Option<()> {
@@ -405,12 +400,11 @@ fn player_skins(skins: &[(u128, String, bool)]) -> mod_api::ClientPlayerSkins {
     mod_api::ClientPlayerSkins::new(entries)
 }
 
-/// The open dialog as a `ClientDialogView`: title, body, inputs and button
-/// labels in sent order, with no current input values.
+/// Projects the open dialog into a `ClientDialogView` (title, body, inputs, and button labels in sent order, excluding current input values).
 fn dialog_view(
     dialog: &sunrise_sim::dialog::Dialog,
 ) -> Result<mod_api::ClientDialogView, ClientSessionReadError> {
-    use sunrise_sim::dialog::{Body, Control, Kind};
+    use sunrise_sim::dialog::{Body, Control};
     let text = |text: &sunrise_game_data::text::Text| text.try_into_api();
     let body = dialog
         .body
@@ -455,39 +449,11 @@ fn dialog_view(
             ))
         })
         .collect::<Result<Vec<_>, ClientSessionReadError>>()?;
-    let mut buttons = Vec::new();
-    let mut push = |button: &sunrise_sim::dialog::Button| -> Result<(), ClientSessionReadError> {
-        buttons.push(text(&button.label)?);
-        Ok(())
-    };
-    match &dialog.kind {
-        Kind::Notice(button) => push(button)?,
-        Kind::Confirmation { yes, no } => {
-            push(yes)?;
-            push(no)?;
-        }
-        Kind::MultiAction { actions, exit, .. } => {
-            for button in actions {
-                push(button)?;
-            }
-            if let Some(button) = exit {
-                push(button)?;
-            }
-        }
-        Kind::ServerLinks { exit, .. } => {
-            if let Some(button) = exit {
-                push(button)?;
-            }
-        }
-        Kind::DialogList { entries, exit, .. } => {
-            for button in entries {
-                push(button)?;
-            }
-            if let Some(button) = exit {
-                push(button)?;
-            }
-        }
-    }
+    let buttons = dialog
+        .buttons()
+        .into_iter()
+        .map(|button| text(&button.label).map_err(ClientSessionReadError::from))
+        .collect::<Result<Vec<_>, ClientSessionReadError>>()?;
     Ok(mod_api::ClientDialogView::new(
         text(&dialog.title)?,
         body,
@@ -524,8 +490,7 @@ pub mod tests {
             .fold(own.to_owned(), |all, c| all + &c)
     }
 
-    /// The dialog read: title, body, inputs and buttons in sent order, with
-    /// kinds and no current values.
+    /// Verifies `dialog_view` preserves title, body, input kinds, and button order without exposing current values.
     #[cfg(test)]
     #[test]
     fn the_dialog_view_reads_content_in_sent_order() {

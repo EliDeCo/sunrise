@@ -285,9 +285,7 @@ impl ClientGame<'_> {
         Ok(Some(&merchant.session.offers))
     }
 
-    /// The selected offer index of the local player's open merchant menu
-    /// (`MerchantScreen.shopItem`): the session's selection hint, while it
-    /// still names a synchronized offer.
+    /// Selected offer index (`MerchantScreen.shopItem`) while it still names a synchronized offer.
     pub(in crate::game) fn menu_selected_trade(
         &self,
         lp: &crate::game::ClientTurn,
@@ -306,8 +304,7 @@ impl ClientGame<'_> {
         (session.selection_hint < session.offers.len()).then_some(session.selection_hint)
     }
 
-    /// Select an offer on the local player's open merchant menu as its trade
-    /// button does, through the same prediction and `SelectTrade` send.
+    /// Select an offer on the open merchant menu via the same prediction and `SelectTrade` send path.
     pub(in crate::game) fn menu_select_trade(
         &mut self,
         lp: &mut crate::game::ClientTurn,

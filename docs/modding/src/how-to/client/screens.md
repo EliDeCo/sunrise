@@ -148,8 +148,10 @@ merchant menu. An open merchant menu can return `Ok(Some(vec![]))` before the of
 an offer, buy anything, or send packets; the server still decides every trade.
 
 `menu.selected_trade(host)` reads which offer is selected on that menu, and
-`menu.select_trade(host, index)` selects one as pressing its trade button does, predicting the
-payment move and sending the select packet; an index past the offers is refused.
+`menu.select_trade(host, index)` selects one as pressing its trade button does, moving the
+selection hint, predicting the payment move, and attempting the normal `SelectTrade` send path
+(a packet hook can still cancel sending, and server corrections win); an index past the offers
+is refused.
 
 ## Frame coordinates
 

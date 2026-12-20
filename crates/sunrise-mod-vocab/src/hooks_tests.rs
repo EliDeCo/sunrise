@@ -1338,6 +1338,14 @@ fn level_world_controls_take_a_server_host(server: &mut dyn ServerHost, level: L
     let _ = server.set_tick_rate(40.0);
 }
 
+#[test]
+fn fake_host_declines_world_border_damage_and_warning() {
+    let host = FakeHost::default();
+    let level = LevelRef::new(WorldEpoch::new(1), DimensionKey::OVERWORLD);
+    assert_eq!(level.world_border_damage(&host), None);
+    assert_eq!(level.world_border_warning(&host), None);
+}
+
 /// Compile-only: mob spawning and the spawn policy as a mod calls them, the reads on any host
 /// and the writes, which change what the level spawns, on a server host.
 #[allow(dead_code)]

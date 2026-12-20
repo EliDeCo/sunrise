@@ -716,6 +716,9 @@ impl crate::game::ClientGame<'_> {
         // attack strength starts again.
         self.stop_remote_mining(lp);
         self.set_client_mining(lp, None);
+        if !had_player {
+            self.recipe_book_changed_now(lp);
+        }
         Ok(())
     }
     /// `MultiPlayerGameMode.handleCreativeModeItemAdd`, shared by each creative slot sender.

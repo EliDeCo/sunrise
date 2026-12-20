@@ -176,14 +176,7 @@ pub trait MenusClientBackend {
         &self,
         menu: MenuRef,
     ) -> Result<Option<Vec<MerchantOffer>>, LevelReadError>;
-    /// Side: client.
-    /// The offer index currently selected on the local player's open merchant menu
-    /// (`MerchantScreen.shopItem`, the menu's selection hint), in the display order
-    /// [`MenuRef::merchant_offers`] returns. A freshly opened menu selects the first
-    /// offer once offers arrive, as vanilla's screen does. Returns `None` when the
-    /// menu is stale, foreign, closed or not a merchant menu, and while no offers
-    /// have arrived or the selected index no longer names an offer. Reading does
-    /// not select or take a trade or send a packet.
+    /// Selected offer index (`MerchantScreen.shopItem`) in [`MenuRef::merchant_offers`] order, or `None` if stale, foreign, closed, non-merchant, empty, or out of range; opens on offer 0 once offers arrive and never selects, trades, or sends packets. Side: client.
     fn menu_selected_trade(&self, menu: MenuRef) -> Option<usize>;
     /// Side: client.
     /// The number of slots currently accepted into the local player's open container or creative
@@ -241,17 +234,7 @@ pub trait MenusClientBackendMut {
     /// stale menus, non-client hosts and the inventory menu, which no server
     /// opened. True means sent, not that the menu took it.
     fn menu_click_button(&mut self, menu: MenuRef, button: i32) -> bool;
-    /// Side: client.
-    /// Select offer `index` on the local player's open merchant menu as pressing
-    /// its trade button does (`MerchantScreen.postButtonClick`): the local
-    /// selection hint moves, payment items are predicted into the payment slots
-    /// (`MerchantMenu.tryMoveItems`), and `ServerboundSelectTradePacket` goes
-    /// through the normal play connection. No button sound and no focus or scroll
-    /// change; those belong to the screen's press. Refuses, changing and sending
-    /// nothing, for a stale, foreign or non-merchant menu and for an index past
-    /// the synchronized offers. True means submitted, not accepted by the
-    /// server: its corrections win. Read the result back with
-    /// [`MenuRef::selected_trade`].
+    /// Select offer `index` like `MerchantScreen.postButtonClick` (moving the selection hint and predicting `MerchantMenu.tryMoveItems`, without sound/focus/scroll changes); returns `false` unchanged for stale, foreign, non-merchant, or out-of-range menus, and `true` when handled locally and the normal `SelectTrade` send path was attempted (a packet hook can still cancel sending; server corrections win; read back with [`MenuRef::selected_trade`]). Side: client.
     fn menu_select_trade(&mut self, menu: MenuRef, index: usize) -> bool;
     /// Side: client.
     /// Abandons the local player's open container or creative screen's active quick-craft drag

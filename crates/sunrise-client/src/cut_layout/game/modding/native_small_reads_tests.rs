@@ -617,8 +617,9 @@ fn client_merchant_offers_follow_the_open_menu() {
                     "no offers yet, nothing selected"
                 );
                 let player = menu.fields().player;
+                let foreign_record = mod_api::PlayerRecord::new(player.record().get() + 1).unwrap();
                 let foreign = mod_api::__private::game::menu_ref(
-                    mod_api::__private::game::player_ref(player.epoch(), player.record(), 99),
+                    mod_api::__private::game::player_ref(player.epoch(), foreign_record, 99),
                     window,
                     menu.fields().generation,
                 );
@@ -709,9 +710,7 @@ fn client_merchant_offers_follow_the_open_menu() {
                 assert!(exhausted.cost_b.is_none());
                 assert!(exhausted.out_of_stock());
 
-                // The screen opens on the first offer; selecting moves the
-                // hint, and an index past the offers or a foreign handle
-                // changes nothing.
+                // Starts on offer 0; selecting moves the hint, while out-of-range indices and foreign handles are no-ops.
                 macro_rules! at_ref {
                     () => {
                         sunrise_client_gameplay::game::client_side::ClientAtRef {

@@ -373,4 +373,21 @@ pub(crate) mod tests {
             },
         );
     }
+
+    #[test]
+    fn unavailable_host_refuses_titles_and_ignores_times_and_clear() {
+        let mut host =
+            sunrise_gameplay_common::game::entity_sections::LiveSectionHost::new(None, true);
+        let host: &mut dyn ClientHost = &mut host;
+        assert_eq!(
+            host.set_title(Text::literal("Hi")),
+            Err(TextFormError::Unavailable)
+        );
+        assert_eq!(
+            host.set_subtitle(Text::literal("Sub")),
+            Err(TextFormError::Unavailable)
+        );
+        host.set_title_times(5, 10, 5);
+        host.clear_titles();
+    }
 }

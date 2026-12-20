@@ -887,15 +887,8 @@ impl crate::game::ClientGame<'_> {
     ) {
         self.fire_recipes_received(lp, recipe_types);
     }
-    /// The player's recipe book changed: the server added, replaced or
-    /// removed entries, including the book sync at join. Payload-free:
-    /// re-query `known_recipes` and `recipe_book_ids`, which return the
-    /// new numbering. Once per applied update; updates before the window
-    /// has its player fire once when it does. Client-side.
-    pub(in crate::game) fn native_recipe_book_changed(
-        &mut self,
-        lp: &mut crate::game::ClientTurn,
-    ) {
+    /// Fires after an applied recipe book update once the player exists; re-query `known_recipes` and `recipe_book_ids`.
+    pub(in crate::game) fn native_recipe_book_changed(&mut self, lp: &mut crate::game::ClientTurn) {
         self.fire_recipe_book_changed(lp);
     }
     /// The client's own commands (`RegisterClientCommandsEvent`), which

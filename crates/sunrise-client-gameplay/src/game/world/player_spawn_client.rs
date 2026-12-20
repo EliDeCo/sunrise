@@ -34,6 +34,7 @@ impl crate::game::ClientGame<'_> {
         lp.common.pl.eye = 1.62;
         self.common.clock.reset();
         self.capture_loaded_world(lp);
+        self.recipe_book_changed_now(lp);
     }
 }
 

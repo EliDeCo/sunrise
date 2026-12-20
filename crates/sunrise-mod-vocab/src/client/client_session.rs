@@ -136,10 +136,7 @@ impl ClientBossBarEntry {
     }
 }
 
-/// The server dialog open now, read with `ClientSession::client_dialog_view`:
-/// what this client has been sent, changing as the server opens, replaces and
-/// clears dialogs. Content only: current input values are not exposed, so a
-/// password field's contents stay unreadable.
+/// Snapshot of the open server dialog from `ClientSession::client_dialog_view` (content and input metadata only; current input values are excluded).
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 #[derive(sunrise_mod_api_macros::Wire)]
@@ -150,10 +147,7 @@ pub struct ClientDialogView {
     pub body: Vec<ClientDialogBody>,
     /// The inputs in sent order.
     pub inputs: Vec<ClientDialogInput>,
-    /// The button labels in dialog order: a notice dialog's button, a
-    /// confirmation's yes then no, a multi-action dialog's actions then its
-    /// exit button, a dialog list's entries then its exit button, and a
-    /// server-links dialog's exit button when it has one.
+    /// The button labels in dialog order (notice, confirmation yes/no, multi-action/dialog-list entries then exit, or server-links exit).
     pub buttons: Vec<Text>,
 }
 
@@ -181,16 +175,14 @@ impl ClientDialogView {
 pub enum ClientDialogBody {
     /// A plain message (`PlainMessage`): its contents.
     Message(Text),
-    /// An item body (`ItemBody`): its description text when the server sent
-    /// one. The item itself is not exposed.
+    /// An item body (`ItemBody`): its optional description text (the item itself is not exposed).
     Item {
         /// The description beside the item, when sent.
         description: Option<Text>,
     },
 }
 
-/// One input of the open server dialog (`Input`): the key its value goes by,
-/// its label and its control kind. The current value is not exposed.
+/// One input of the open server dialog (`Input`): its key, label, and control kind (current value is excluded).
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 #[derive(sunrise_mod_api_macros::Wire)]
