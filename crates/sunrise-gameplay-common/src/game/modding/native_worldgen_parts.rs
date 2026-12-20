@@ -1,6 +1,9 @@
-//! Server worldgen tables published atomically at world open and `/reload`: resolved Parts, block-state index, merged block tags, and worldgen context.
+//! Server worldgen tables published atomically at world open and `/reload`, owned by the publishing world until it closes.
 use super::api_values::block_state::Index;
+use mod_api::__private::game::PartsLookup;
+use mod_api::HookId;
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use sunrise_core::fast_hash::{FxHashMap, FxHashSet};
 use sunrise_core::identifier::validate as validate_identifier;
@@ -56,12 +59,70 @@ impl BlockTagTables {
     }
 }
 
-/// One coherent server worldgen generation: block-state index, registry, merged block tags, and context.
+/// One coherent server worldgen generation: index, registry, block tags, context, feature flags and survival listeners.
 pub struct Published {
+    owner: u64,
     pub index: Arc<Index>,
     pub registry: &'static BlockRegistry,
     pub block_tags: Option<Arc<BlockTagTables>>,
     pub context: Option<Arc<WorldgenContext>>,
+    /// The world's effective feature flags (`LevelReader.enabledFeatures`).
+    pub features: mod_api::FeatureFlags,
+    survival: u8,
+    #[cfg(test)]
+    parts: Option<mod_api::Parts>,
+}
+
+/// The survival questions a published Part can answer, one bit each.
+const SURVIVAL_HOOKS: [HookId; 3] = [
+    HookId::CanSurvive,
+    HookId::CanSustainPlant,
+    HookId::MayPlaceOn,
+];
+
+impl Published {
+    /// Whether a Part of this generation answers `hook`, one of `SURVIVAL_HOOKS`.
+    pub(in crate::game) fn survival_listens(&self, hook: HookId) -> bool {
+        (SURVIVAL_HOOKS
+            .iter()
+            .position(|&asked| asked as usize == hook as usize))
+        .is_some_and(|bit| self.survival & (1 << bit) != 0)
+    }
+    /// Whether a Part of this generation answers any survival question.
+    pub(in crate::game) fn listens_survival(&self) -> bool {
+        self.survival != 0
+    }
+}
+
+fn survival_mask(parts: Option<&mod_api::Parts>) -> u8 {
+    parts.map_or(0, |parts| {
+        (SURVIVAL_HOOKS.iter().enumerate()).fold(0, |mask, (bit, &hook)| {
+            mask | (u8::from(parts.for_hook(hook).is_some()) << bit)
+        })
+    })
+}
+
+/// A world's ownership of the published tables; dropping it, as the world closes, retires its publication.
+pub struct Publisher(u64);
+
+impl Default for Publisher {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        let mut slot = PUBLISHED.write().unwrap_or_else(PoisonError::into_inner);
+        if slot
+            .as_ref()
+            .is_some_and(|published| published.owner == self.0)
+        {
+            mod_api::__private::publish_worldgen_parts(None);
+            *slot = None;
+        }
+    }
 }
 
 static PUBLISHED: RwLock<Option<Arc<Published>>> = RwLock::new(None);
@@ -77,19 +138,55 @@ thread_local! {
 #[cfg(any(test, feature = "test-support"))]
 pub static PUBLISHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Publish one coherent server worldgen generation (Parts, block-state index, registry, merged block tags, and context).
+/// A test's hold on the published tables: restores the previous publication on drop.
+#[cfg(test)]
+pub(in crate::game) struct TestPublication {
+    previous: Option<Arc<Published>>,
+    _publishing: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+pub(in crate::game) fn publishing() -> TestPublication {
+    let publishing = PUBLISHING.lock().unwrap_or_else(PoisonError::into_inner);
+    let previous = PUBLISHED
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    TestPublication {
+        previous,
+        _publishing: publishing,
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestPublication {
+    fn drop(&mut self) {
+        let mut slot = PUBLISHED.write().unwrap_or_else(PoisonError::into_inner);
+        let parts = self.previous.as_ref().and_then(|p| p.parts.clone());
+        mod_api::__private::publish_worldgen_parts(parts);
+        *slot = self.previous.take();
+    }
+}
+
+/// Publish `publisher`'s world as one coherent worldgen generation.
 pub(in crate::game) fn publish(
+    publisher: &Publisher,
     parts: Option<&mod_api::Parts>,
     index: &Arc<Index>,
     registry: &'static BlockRegistry,
     block_tags: Option<Arc<BlockTagTables>>,
+    features: Arc<[String]>,
 ) {
-    let context = sunrise_world::native_worldgen_hooks::context();
     let next = Arc::new(Published {
+        owner: publisher.0,
         index: index.clone(),
         registry,
         block_tags,
-        context,
+        context: sunrise_world::native_worldgen_hooks::context(),
+        features: mod_api::FeatureFlags::new(features),
+        survival: survival_mask(parts),
+        #[cfg(test)]
+        parts: parts.cloned(),
     });
     let mut slot = PUBLISHED.write().unwrap_or_else(PoisonError::into_inner);
     mod_api::__private::publish_worldgen_parts(parts.cloned());
@@ -108,7 +205,8 @@ pub fn index() -> Option<Arc<Index>> {
         .map(|p| p.index.clone())
 }
 
-fn current_published() -> Option<Arc<Published>> {
+/// The active worldgen generation (pinned inside a feature, latest outside).
+pub(in crate::game) fn current_published() -> Option<Arc<Published>> {
     if IN_FEATURE.get() {
         return FEATURE_SNAPSHOT.with_borrow(Clone::clone);
     }
@@ -118,8 +216,7 @@ fn current_published() -> Option<Arc<Published>> {
         .clone()
 }
 
-/// Whether the active worldgen generation's block tag `tag` has the block `block_id`; None before
-/// the server's tags load.
+/// Whether the active generation's block tag `tag` has `block_id`; None before the server's tags load.
 pub(in crate::game) fn block_id_in_tag(block_id: &str, tag: &str) -> Option<bool> {
     let published = current_published()?;
     let tags = published.block_tags.as_ref()?;
@@ -246,19 +343,11 @@ mod tests {
 
     #[test]
     fn worldgen_host_block_in_tag_reads_merged_tags_on_workers_and_follows_reload() {
-        let _publishing = PUBLISHING.lock().unwrap_or_else(PoisonError::into_inner);
-        struct RestorePublished(Option<Arc<Published>>);
-        impl Drop for RestorePublished {
-            fn drop(&mut self) {
-                *PUBLISHED.write().unwrap_or_else(PoisonError::into_inner) = self.0.take();
-            }
-        }
-        let _restore = RestorePublished(
-            PUBLISHED
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
-        );
+        let _publishing = publishing();
+        let publisher = Publisher::default();
+        let publish = |parts: Option<&mod_api::Parts>, index: &Arc<Index>, registry, tags| {
+            publish(&publisher, parts, index, registry, tags, Arc::from([]));
+        };
         let registry = test_registry();
 
         // Capture a stale BlockKey whose slot does not exist after the table is replaced.
@@ -417,5 +506,27 @@ mod tests {
             assert_eq!(host.block_in_tag(stone, "dirt"), Some(true));
         })
         .expect("context published");
+    }
+
+    #[test]
+    fn a_closed_world_retires_only_its_own_publication() {
+        let _publishing = publishing();
+        let registry = test_registry();
+        crate::game::api_values::install_parts(&[]).unwrap();
+        crate::game::api_values::resolve_block_definitions(registry).unwrap();
+        let index = block_state::prepare(registry).unwrap();
+        let publish = |publisher: &Publisher| {
+            publish(publisher, None, &index, registry, None, Arc::from([]));
+        };
+        let (old, new) = (Publisher::default(), Publisher::default());
+        publish(&old);
+        publish(&new);
+        drop(old);
+        assert!(
+            current_published().is_some(),
+            "the new world keeps publishing"
+        );
+        drop(new);
+        assert!(current_published().is_none());
     }
 }

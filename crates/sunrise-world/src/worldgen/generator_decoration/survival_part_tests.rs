@@ -14,6 +14,7 @@ use crate::{
         terrain::TerrainChunk,
     },
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use sunrise_core::{level_key::LevelKey, random::LegacyRandom};
 
 fn name(level: &dyn SurvivalRead, state: BlockStateId) -> &'static str {
@@ -81,36 +82,13 @@ const PLANTS: [(&str, &str); 7] = [
     ("minecraft:soul_fire", "minecraft:soul_sand"),
 ];
 
-/// Places each of `PLANTS` with a `minecraft:simple_block` feature in a decorating region. Each
-/// answer is whether it was placed, None where its survival could not be answered.
-fn placed() -> Vec<Option<bool>> {
-    let blocks = blocks();
-    let states = PLANTS.map(|(plant, ground)| (blocks.state(plant), blocks.state(ground)));
-    let Blocks {
-        registry,
-        properties,
-        support,
-        collision,
-        survival,
-    } = blocks;
-    let behavior = BlockBehavior {
-        properties,
-        support,
-        collision,
-        survival,
-        double_plants: BTreeSet::new(),
-        mossy_carpets: BTreeSet::new(),
-    };
-    let placement = BlockPlacementBindings::new(
-        registry,
-        &behavior.properties,
-        &behavior.double_plants,
-        &behavior.mossy_carpets,
-    )
-    .unwrap();
-    let providers =
-        StateProviderBindings::new(registry, BTreeSet::new(), &BTreeMap::new()).unwrap();
-    let providers_by_name = StateProviderCatalog::from_resources(&BTreeMap::new()).unwrap();
+/// Runs `test` over an empty End region of `registry`, survival read from `blocks` or else `behaviours`.
+fn with_region<T>(
+    registry: &'static crate::registry::BlockRegistry,
+    blocks: Option<&BlockBehavior>,
+    behaviours: Option<&crate::level::Behaviours>,
+    test: impl FnOnce(&mut World<'_>) -> T,
+) -> T {
     let gen_states = GenBlockStates::new(
         (0..registry.len())
             .map(|id| {
@@ -159,7 +137,8 @@ fn placed() -> Vec<Option<bool>> {
     let center = ChunkPos::new(0, 0);
     let biome_quarts = biomes[4].quart_range();
     let mut random = LegacyRandom::new(0);
-    let mut world = World {
+    test(&mut World {
+        pinned_hooks: None,
         full: Vec::new(),
         dependencies: None,
         block_entities: Vec::new(),
@@ -170,7 +149,7 @@ fn placed() -> Vec<Option<bool>> {
         biome_names: &[],
         biome_keys: Arc::new(mod_api::__private::BiomeKeys::new(0, [])),
         monster_room_mobs: None,
-        blocks: Some(&behavior),
+        blocks,
         region: TerrainRegion::new(chunks, WorldGenerationContext::new(-64, 128, 0))
             .unwrap()
             .with_level_key(Some(LevelKey::END)),
@@ -181,14 +160,57 @@ fn placed() -> Vec<Option<bool>> {
         biome_quarts,
         decoration: &decoration,
         temperatures: &mut [],
-        behaviours: None,
+        behaviours,
         build: (-64, 64),
         shape_ticks: std::cell::RefCell::new(crate::level::Ticks::new(0)),
         last_tag: None,
         floor_bounds: [None; 9],
         shape_capture: Default::default(),
         ore_scratch: None,
+    })
+}
+
+/// Places each of `PLANTS` with a `minecraft:simple_block` feature; None where survival could not be answered.
+fn placed() -> Vec<Option<bool>> {
+    let blocks = blocks();
+    let states = PLANTS.map(|(plant, ground)| (blocks.state(plant), blocks.state(ground)));
+    let Blocks {
+        registry,
+        properties,
+        support,
+        collision,
+        survival,
+    } = blocks;
+    let behavior = BlockBehavior {
+        properties,
+        support,
+        collision,
+        survival,
+        double_plants: BTreeSet::new(),
+        mossy_carpets: BTreeSet::new(),
     };
+    let placement = BlockPlacementBindings::new(
+        registry,
+        &behavior.properties,
+        &behavior.double_plants,
+        &behavior.mossy_carpets,
+    )
+    .unwrap();
+    let providers =
+        StateProviderBindings::new(registry, BTreeSet::new(), &BTreeMap::new()).unwrap();
+    let providers_by_name = StateProviderCatalog::from_resources(&BTreeMap::new()).unwrap();
+    with_region(registry, Some(&behavior), None, |world| {
+        place_each(world, states, &placement, &providers, &providers_by_name)
+    })
+}
+
+fn place_each(
+    world: &mut World<'_>,
+    states: [(BlockStateId, BlockStateId); PLANTS.len()],
+    placement: &BlockPlacementBindings<'_>,
+    providers: &StateProviderBindings<'_>,
+    providers_by_name: &StateProviderCatalog,
+) -> Vec<Option<bool>> {
     let mut answers = Vec::new();
     for (x, ((plant, _), (state, ground))) in (0..).zip(PLANTS.into_iter().zip(states)) {
         let pos = [x, 1, 0];
@@ -198,17 +220,15 @@ fn placed() -> Vec<Option<bool>> {
             state,
             offset: [0; 3],
         };
-        let would_survive = predicate.test(&mut world, pos).ok();
+        let would_survive = predicate.test(world, pos).ok();
         let feature = SimpleBlockFeature::from_json(
             &format!(r#"{{"to_place":{{"type":"minecraft:simple","state":{{"id":"{plant}"}}}}}}"#),
-            &providers,
-            &providers_by_name,
-            &placement,
+            providers,
+            providers_by_name,
+            placement,
         )
         .unwrap();
-        let placed = feature
-            .place(&mut world, &mut LegacyRandom::new(1), pos)
-            .ok();
+        let placed = feature.place(world, &mut LegacyRandom::new(1), pos).ok();
         assert_eq!(placed, would_survive, "{plant}");
         assert_eq!(
             world.block(pos).unwrap() == state,
@@ -242,4 +262,90 @@ fn a_decorating_region_without_survival_parts_keeps_its_rules() {
     ];
     assert_eq!(with_test_hooks(SILENT, placed), expected);
     assert_eq!(placed(), expected);
+}
+
+#[test]
+#[ignore = "daily"]
+fn shape_reads_answer_only_loaded_positions_with_either_backend() {
+    let Blocks {
+        registry,
+        properties,
+        support,
+        collision,
+        survival,
+    } = blocks();
+    let behavior = BlockBehavior {
+        properties,
+        support,
+        collision,
+        survival,
+        double_plants: BTreeSet::new(),
+        mossy_carpets: BTreeSet::new(),
+    };
+    let unloaded = [[0, 64, 0], [0, -65, 0], [512, 0, 0]];
+    let reads_nothing = |world: &World<'_>| {
+        for pos in unloaded {
+            let sturdy = SurvivalRead::face_sturdy(world, pos, Direction::Up, SupportType::Full);
+            assert_eq!(sturdy, None, "{pos:?}");
+            let shape = SurvivalRead::collision_shape(world, pos);
+            assert!(shape.is_none(), "{pos:?}");
+        }
+    };
+    with_region(registry, Some(&behavior), None, |world| {
+        reads_nothing(world)
+    });
+
+    let root =
+        crate::prepared_test_root::prepared_root(&[&["facts.json", "block-behaviours.json"]]);
+    let registry: &'static _ =
+        Box::leak(Box::new(crate::level::data::load_registry(&root).unwrap()));
+    let behaviours = crate::level::Behaviours::load(registry, &root).unwrap();
+    let stone = registry.default_state("minecraft:stone").unwrap();
+    with_region(registry, None, Some(&behaviours), |world| {
+        assert!(world.set_block([0, 0, 0], stone, 2).unwrap());
+        for support in [SupportType::Full, SupportType::Center, SupportType::Rigid] {
+            let sturdy = SurvivalRead::face_sturdy(world, [0; 3], Direction::Up, support);
+            assert_eq!(sturdy, Some(true));
+        }
+        let shape = SurvivalRead::collision_shape(world, [0; 3]);
+        assert!(shape.is_some_and(|shape| !shape.is_empty()));
+        reads_nothing(world);
+    });
+}
+
+#[test]
+fn a_running_feature_reads_its_listeners_once() {
+    static READ: AtomicUsize = AtomicUsize::new(0);
+    const COUNTING: NativeSurvivalHooks = NativeSurvivalHooks {
+        listened: || {
+            READ.fetch_add(1, Ordering::Relaxed);
+            false
+        },
+        ..SILENT
+    };
+    let Blocks {
+        registry,
+        properties,
+        support,
+        collision,
+        survival,
+    } = blocks();
+    let behavior = BlockBehavior {
+        properties,
+        support,
+        collision,
+        survival,
+        double_plants: BTreeSet::new(),
+        mossy_carpets: BTreeSet::new(),
+    };
+    with_test_hooks(COUNTING, || {
+        with_region(registry, Some(&behavior), None, |world| {
+            world.pinned(|world| {
+                for _ in 0..3 {
+                    assert!(!SurvivalWorld::asks_parts(world));
+                }
+            });
+        });
+    });
+    assert_eq!(READ.load(Ordering::Relaxed), 1);
 }

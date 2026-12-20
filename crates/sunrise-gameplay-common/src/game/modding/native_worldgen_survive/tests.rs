@@ -4,9 +4,9 @@ use mod_api::{
     BlockPart, CanSurviveEvent, CanSustainPlantEvent, Hooks, MayPlaceOnEvent, ModEntry, Mods,
     Registrar, RegistrationContext,
 };
-use native_worldgen_parts::PUBLISHING;
+use native_worldgen_parts::{Publisher, publishing};
 use std::collections::BTreeMap;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use sunrise_core::geometry::{Direction, VoxelShape};
 use sunrise_world::fluid::{FluidKind, FluidState as EngineFluid};
 use sunrise_world::native_load_context::{DataLoadOrigin, LoadContext, LoadInputs};
@@ -89,6 +89,8 @@ impl BlockPart for ReadsRegion {
         assert_eq!(level.raw_brightness(at, 0), 0);
         assert_eq!(level.brightness(LightLayer::Sky, at), 0);
         assert_eq!(level.can_see_sky(at), Some(false));
+        assert!(level.enabled_features().contains("vanilla"));
+        assert!(!level.enabled_features().contains("redstone_experiments"));
         assert!(!level.is_raining_at(at));
         assert_eq!(level.fluid_state([64, 64, 0]), None);
         assert!(level.collision_shape(at).is_none());
@@ -165,10 +167,9 @@ impl Hooks for Desert {
     }
 }
 
-/// Runs `test` over the blocks of `FACTS` with both mods' Parts published as a server does. The
-/// `desert` mod owns the cactus.
+/// Runs `test` over `FACTS` with both mods' Parts published as a server does; `desert` owns the cactus.
 fn with_published(test: impl FnOnce(&'static BlockRegistry)) {
-    let _publishing = PUBLISHING.lock().unwrap_or_else(PoisonError::into_inner);
+    let _publishing = publishing();
     let mods: Mods = vec![
         ModEntry::new("garden", Box::new(Garden)),
         ModEntry::new("desert", Box::new(Desert)),
@@ -204,13 +205,16 @@ fn with_published(test: impl FnOnce(&'static BlockRegistry)) {
             [],
         );
         sunrise_world::native_worldgen_hooks::publish_context(Arc::new(load.worldgen_context([])));
+        let publisher = Publisher::default();
         native_worldgen_parts::publish(
+            &publisher,
             parts.as_ref(),
             &block_state::current().unwrap(),
             registry,
             Some(Arc::new(native_worldgen_parts::BlockTagTables::from_map(
                 &tags,
             ))),
+            Arc::from(["minecraft:vanilla".to_owned()]),
         );
         test(registry);
     });
@@ -322,3 +326,6 @@ fn a_disabled_mods_rule_never_allows_a_new_placement() {
         assert_eq!(cactus(), SurvivalAnswer::Answer(true));
     });
 }
+
+#[path = "reload_tests.rs"]
+mod reload;

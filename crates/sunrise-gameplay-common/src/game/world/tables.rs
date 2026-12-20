@@ -479,12 +479,16 @@ pub trait WorldTablesExt<'__sg>: crate::game::SideGame<'__sg> {
                 .side_publish_cauldron_registrations(&prepared.cauldrons);
         }
         cauldron_interactions::install(prepared.cauldrons);
-        if self.is_logical_server() {
+        if self.is_logical_server()
+            && let Some(publisher) = self.side_state().side_worldgen_publisher()
+        {
             native_worldgen_parts::publish(
+                publisher,
                 prepared.parts.as_ref(),
                 &prepared.block_states,
                 self.pack.assets.registry,
                 prepared.block_tags,
+                self.level.enabled_features.as_arc().clone(),
             );
         }
         api_values::install_block_states(&self.tick, prepared.block_states);

@@ -1291,6 +1291,9 @@ pub struct ServerState {
     pub structure_templates: HashMap<String, Option<structure_blocks::TemplateEntry>>,
     pub(in crate::game::server_side) structure_spawns:
         sunrise_sim::mobs::spawn_selection::StructureSpawns,
+    /// This world's ownership of the published worldgen tables, retired as the server drops.
+    pub(in crate::game) worldgen_publisher:
+        sunrise_gameplay_common::game::native_worldgen_parts::Publisher,
     /// The natural spawning policy mods set on each level (`LevelRef::set_spawn_limits`,
     /// `set_spawn_flags`); a level with none spawns as vanilla. Kept while the world is open.
     pub(in crate::game::server_side) spawn_policies:
@@ -1768,6 +1771,7 @@ impl ServerState {
             settings,
             profile,
             structure_spawns,
+            worldgen_publisher: Default::default(),
             vehicle_contact_hurts: Vec::new(),
             vehicle_walk: std::cell::Cell::default(),
             broken_cart: None,

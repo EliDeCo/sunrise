@@ -77,8 +77,7 @@ pub struct SurvivalDefinitions {
     pub fence_gates: BTreeSet<String>,         // LOOKUP
     /// Blocks of `VegetationBlock`'s class: a `TagBelow` rule of theirs is a `mayPlaceOn`.
     pub vegetation: BTreeSet<String>, // LOOKUP
-    /// Mod blocks that declare vegetation rules whatever their template: `VegetationBlock`'s
-    /// own rule replaces the one in `rules`.
+    /// Mod blocks declaring vegetation rules whatever their template: `VegetationBlock`'s rule replaces the one in `rules`.
     pub declared_vegetation: BTreeSet<String>, // LOOKUP
 }
 #[derive(Clone, Copy)]
@@ -146,8 +145,7 @@ pub trait SurvivalWorld: DynamicCollisionWorld {
     fn fluid_state(&mut self, position: [i32; 3]) -> Result<FluidState, Self::Error>;
     fn raw_brightness(&mut self, position: [i32; 3], sky_darken: i32) -> Result<i32, Self::Error>;
     fn block_state(&mut self, position: [i32; 3]) -> Result<BlockStateId, Self::Error>;
-    /// Whether a mod's Part may answer a survival question here. With none (the default) only
-    /// the rules below decide, and none of the questions after this one is asked.
+    /// Whether a mod's Part may answer a survival question here; if not (the default), none of the questions below is asked.
     #[inline]
     fn asks_parts(&mut self) -> bool {
         false
@@ -732,8 +730,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
     ) -> Result<bool, SurvivalError<W::Error>> {
         Ok(self.same_block(self.read(world, position)?, state))
     }
-    /// `VegetationBlock.mayPlaceOn` for the plant `state` over `ground`: the soil's Part, then
-    /// the plant's, then the plant's own `rule`, as `level::survive` asks them on a live level.
+    /// `VegetationBlock.mayPlaceOn`: the soil's Part, the plant's, then `rule`, in the order `level::survive` asks them.
     fn may_place_on<W: SurvivalWorld>(
         &self,
         world: &mut W,
@@ -761,8 +758,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
         }
         rule(world)
     }
-    /// `BlockState.canSurvive` of `state` at `position`: the block's Part first, even for a
-    /// state with no rule here, then the rule.
+    /// `BlockState.canSurvive`: the block's Part first (even for a state with no rule here), then the rule.
     pub fn can_survive<W: SurvivalWorld>(
         &self,
         world: &mut W,

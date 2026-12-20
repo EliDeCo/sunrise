@@ -519,9 +519,7 @@ pub trait NativeSurviveGameExt<'g>: crate::game::SideGame<'g> {
         Ok(self.native_world_can_survive(lp, level, (world, ticks), pos, state))
     }
 
-    /// `BlockState.canSurvive` of `state` at `pos` in `level`, whose world and signal ticks are
-    /// at hand, asking its survival Parts. Reads only. Each Part call is guarded against asking
-    /// the same question again.
+    /// `BlockState.canSurvive` in `level` with its survival Parts; reads only, each Part call guarded against re-asking.
     fn native_world_can_survive(
         &self,
         lp: &crate::game::Turn<Self::TurnSide>,

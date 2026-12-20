@@ -29,6 +29,11 @@ impl SideOps for crate::game::server_side::ServerState {
             );
         }
     }
+    fn side_worldgen_publisher(
+        &self,
+    ) -> Option<&sunrise_gameplay_common::game::native_worldgen_parts::Publisher> {
+        Some(&self.worldgen_publisher)
+    }
     fn side_remote_enchantments(&self) -> Option<&Arc<Enchantments>> {
         None
     }

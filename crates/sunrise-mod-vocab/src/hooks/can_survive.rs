@@ -17,9 +17,7 @@ pub trait Hooks {
     /// its default: never answer from those as if they were the server's.
     /// Answer `None` on a client where only a server can decide: the template's
     /// rule then predicts, and the server still decides.
-    /// World generation asks it too, on its worker threads, before a feature or a placement
-    /// predicate uses the block's own rule: the level is then the region being generated, without
-    /// light, weather or item tags, and a position outside that region answers `None`.
+    /// World generation asks it too on worker threads, before the block's own rule: the level is the generating region, without light, weather or item tags; outside it reads are `None`.
     /// Version 2 is catalog metadata; rebuild for the `LevelSide` signature.
     /// A disabled owner's subscribed rule keeps that block type where it is already present
     /// or settling after a piston move or fall, but refuses a new placement.

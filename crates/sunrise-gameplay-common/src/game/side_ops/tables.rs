@@ -106,6 +106,7 @@ pub trait SideOps: Sized + crate::game::HasTurn {
     fn side_remote_tags_present(&self) -> bool;
     fn side_remote_limited_crafting(&self) -> bool;
     fn side_publish_cauldron_registrations(&self, table: &cauldron_interactions::Table);
+    fn side_worldgen_publisher(&self) -> Option<&crate::game::native_worldgen_parts::Publisher>;
     fn side_remote_enchantments(&self) -> Option<&Arc<Enchantments>>;
     fn side_remote_item_registry(&self) -> Option<Option<&Ids>>;
     fn side_install_lan_loop_context(&mut self, context: &Arc<LoopContext>);

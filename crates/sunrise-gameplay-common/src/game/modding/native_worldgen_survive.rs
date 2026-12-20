@@ -1,7 +1,4 @@
-//! The engine side of the survival Parts (`can_survive`, `can_sustain_plant`, `may_place_on`)
-//! while a region generates, on the worldgen workers. It reads the Parts and tags the server
-//! published (`native_worldgen_parts`), never a game thread's tables; a live level asks through
-//! `LevelView` instead.
+//! The survival Parts while a region generates, read from the server's published generation (`native_worldgen_parts`), never a game thread's tables.
 use super::native_world_read_common::{api_fluid_state, block_face_direction, engine_fluid_kind};
 use super::native_worldgen::WorkerResources;
 use super::{native_block_states, native_hooks, native_worldgen_parts};
@@ -23,15 +20,9 @@ pub const HOOKS: NativeSurvivalHooks = NativeSurvivalHooks {
     may_place_on,
 };
 
-/// Whether any Part answers a survival question, so a game without one reads nothing more.
+/// Whether any Part of the active generation answers a survival question.
 pub fn listened() -> bool {
-    [
-        HookId::CanSurvive,
-        HookId::CanSustainPlant,
-        HookId::MayPlaceOn,
-    ]
-    .into_iter()
-    .any(mod_api::__private::has_part_hook)
+    native_worldgen_parts::current_published().is_some_and(|p| p.listens_survival())
 }
 
 fn can_survive(level: &dyn SurvivalRead, state: EngineState, pos: [i32; 3]) -> SurvivalAnswer {
@@ -99,29 +90,29 @@ fn may_place_on(
     })
 }
 
-/// Dispatches `hook` to the published Parts of `asked`'s block. The dispatch contains a Part
-/// that panics and goes on as if it had not answered.
+/// Dispatches `hook` to the published Parts of `asked`'s block; a panicking Part counts as no answer.
 fn ask(
     level: &dyn SurvivalRead,
     hook: HookId,
     asked: EngineState,
     dispatch: impl FnOnce(&WorkerLevel<'_>, &mut Option<bool>, &mut bool),
 ) -> SurvivalAnswer {
-    if !mod_api::__private::has_part_hook(hook) {
-        return SurvivalAnswer::Unanswered;
-    }
     let registry = level.registry();
     let Ok(resources) = WorkerResources::get(registry) else {
         return SurvivalAnswer::Unanswered;
     };
     native_worldgen_parts::in_feature(|| {
-        if !resources.index.worldgen_listens(hook, asked) {
+        let Some(published) = native_worldgen_parts::current_published() else {
+            return SurvivalAnswer::Unanswered;
+        };
+        if !published.survival_listens(hook) || !resources.index.worldgen_listens(hook, asked) {
             return SurvivalAnswer::Unanswered;
         }
         let view = WorkerLevel {
             level,
             registry,
             resources,
+            features: published.features.clone(),
         };
         let (mut answer, mut inert) = (None, false);
         mod_api::__private::with_worldgen_parts(|| dispatch(&view, &mut answer, &mut inert));
@@ -137,13 +128,12 @@ fn block_pos([x, y, z]: [i32; 3]) -> BlockPos {
     BlockPos::new(x, y, z)
 }
 
-/// The region being generated, as a Part reads a server's level. It answers every read: what a
-/// region without light, block entities, weather and time cannot tell is dark, absent, dry or
-/// unknown.
+/// The region being generated as a server's level: without light, block entities, weather or time it reads dark, absent, dry or unknown.
 struct WorkerLevel<'a> {
     level: &'a dyn SurvivalRead,
     registry: &'static BlockRegistry,
     resources: &'static WorkerResources,
+    features: FeatureFlags,
 }
 
 impl WorkerLevel<'_> {
@@ -190,8 +180,7 @@ impl LevelHost for WorkerLevel<'_> {
     fn state_block(&self, state: BlockState) -> Option<&str> {
         Some(&*self.registry.state(self.engine_state(state)?)?.name)
     }
-    /// `minecraft:oak_stairs[facing=east]`, the properties left out at their default. A property
-    /// the block lacks, or a value it cannot take, is refused.
+    /// `minecraft:oak_stairs[facing=east]`, unnamed properties at default; an unknown property or value is refused.
     fn block_state_id(&self, name: &str) -> Option<BlockState> {
         let (block, properties) = match name.split_once('[') {
             Some((block, rest)) => (block, rest.strip_suffix(']')?),
@@ -257,7 +246,7 @@ impl LevelHost for WorkerLevel<'_> {
             .map(|key| mod_api::__private::dimension_key(key.id()))
     }
     fn enabled_features(&self) -> FeatureFlags {
-        FeatureFlags::new(Vec::new().into())
+        self.features.clone()
     }
     fn collision_shape(&self, pos: [i32; 3]) -> Option<mod_api::VoxelShape> {
         self.level
@@ -266,8 +255,7 @@ impl LevelHost for WorkerLevel<'_> {
     }
 }
 
-/// The block tags the server published and the region's fluid tags. The other registries' tags
-/// are not at hand on a worker.
+/// The published block tags and the region's fluid tags; a worker has no other registry's tags.
 impl Tags for WorkerLevel<'_> {
     fn key(&self, id: &Identifier) -> Option<TagKey> {
         mod_api::__private::tag_key(id)

@@ -336,8 +336,7 @@ pub fn worldgen_feature<T>(feature: impl FnOnce() -> T) -> T {
     feature()
 }
 
-/// Run `dispatch`, a level hook's (`can_survive`), for a region being generated: its Parts come
-/// from the table the server published, as [`worldgen_parts`] reads it, whatever thread this is.
+/// Run `dispatch`, a level hook's (`can_survive`), for a generating region: its Parts come from the server's published table.
 pub fn with_worldgen_parts<T>(dispatch: impl FnOnce() -> T) -> T {
     struct Leave(bool);
     impl Drop for Leave {

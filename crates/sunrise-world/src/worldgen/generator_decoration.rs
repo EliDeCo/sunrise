@@ -34,7 +34,7 @@ use crate::{
     dynamic_support::DynamicSupportWorld,
     fluid::{FluidKind, FluidState},
     heightmap::{HeightmapState, HeightmapType},
-    native_survival_hooks::{self, SurvivalAnswer},
+    native_survival_hooks::{self, NativeSurvivalHooks, SurvivalAnswer},
     registry::BlockStateId,
 };
 use serde_json::Value;
@@ -418,6 +418,7 @@ impl Decoration {
             block_entities.append(&mut chunk.block_entities);
         }
         let mut world = World {
+            pinned_hooks: None,
             block_entities,
             entities: Vec::new(),
             level_random,
@@ -486,17 +487,18 @@ impl Decoration {
                              pos: [i32; 3]| {
                                 self.place_piece_feature(world, random, feature, pos)
                             };
-                        if place_in_chunk(
-                            start,
-                            world,
-                            &structures.resources,
-                            &tree_blocks,
-                            random,
-                            chunk_box,
-                            &mut place_feature,
-                        )
-                        .is_err()
-                        {
+                        let placed = world.pinned(|world| {
+                            place_in_chunk(
+                                start,
+                                world,
+                                &structures.resources,
+                                &tree_blocks,
+                                random,
+                                chunk_box,
+                                &mut place_feature,
+                            )
+                        });
+                        if placed.is_err() {
                             structure_errors += 1;
                         }
                     }
@@ -513,14 +515,16 @@ impl Decoration {
                     return Ok(false);
                 };
                 stats.placed += 1;
-                let placed = placer.place_with_biome_check(
-                    &feature.placement,
-                    world,
-                    random,
-                    origin,
-                    id,
-                    |world, random, p| feature.feature.place(world, random, p, blocks),
-                );
+                let placed = world.pinned(|world| {
+                    placer.place_with_biome_check(
+                        &feature.placement,
+                        world,
+                        random,
+                        origin,
+                        id,
+                        |world, random, p| feature.feature.place(world, random, p, blocks),
+                    )
+                });
                 if placed.is_err() {
                     stats.failed += 1;
                     stats.skipped.insert(self.names[id.0 as usize].clone());
@@ -730,6 +734,8 @@ struct World<'a> {
     shape_capture: std::cell::RefCell<Vec<crate::level::ticks::CapturedTick>>,
     /// The worker's ore buffers, lent to ore placements and handed back after the region.
     ore_scratch: Option<super::ore_feature::OreScratch>,
+    /// The survival listeners of the running feature's generation; None outside a feature.
+    pinned_hooks: Option<Option<NativeSurvivalHooks>>,
 }
 /// Read-only `LevelAccess` view of the decoration region for
 /// `BlockState.updateShape` (writes go through `World::set_block`).
@@ -819,10 +825,27 @@ fn take_answer(out: &mut Option<bool>, ask: impl FnOnce() -> SurvivalAnswer) -> 
 }
 /// The survival Parts' questions about this region, on the worker that generates it.
 impl World<'_> {
-    fn can_survive_answer(&self, state: BlockStateId, position: [i32; 3]) -> SurvivalAnswer {
-        native_survival_hooks::listening().map_or(SurvivalAnswer::Unanswered, |hooks| {
-            (hooks.can_survive)(self, state, position)
+    /// Runs one feature or structure start in one worldgen generation, reading its survival listeners once.
+    fn pinned<T>(&mut self, place: impl FnOnce(&mut Self) -> T) -> T {
+        crate::native_worldgen_hooks::feature(|| {
+            let outer = self
+                .pinned_hooks
+                .replace(native_survival_hooks::listening());
+            let placed = place(self);
+            self.pinned_hooks = outer;
+            placed
         })
+    }
+    #[inline]
+    fn survival_hooks(&self) -> Option<NativeSurvivalHooks> {
+        self.pinned_hooks
+            .unwrap_or_else(native_survival_hooks::listening)
+    }
+    fn can_survive_answer(&self, state: BlockStateId, position: [i32; 3]) -> SurvivalAnswer {
+        self.survival_hooks()
+            .map_or(SurvivalAnswer::Unanswered, |hooks| {
+                (hooks.can_survive)(self, state, position)
+            })
     }
     fn can_sustain_plant_answer(
         &self,
@@ -830,9 +853,10 @@ impl World<'_> {
         ground: BlockStateId,
         ground_position: [i32; 3],
     ) -> SurvivalAnswer {
-        native_survival_hooks::listening().map_or(SurvivalAnswer::Unanswered, |hooks| {
-            (hooks.can_sustain_plant)(self, state, ground, ground_position)
-        })
+        self.survival_hooks()
+            .map_or(SurvivalAnswer::Unanswered, |hooks| {
+                (hooks.can_sustain_plant)(self, state, ground, ground_position)
+            })
     }
     fn may_place_on_answer(
         &self,
@@ -840,9 +864,10 @@ impl World<'_> {
         ground: BlockStateId,
         ground_position: [i32; 3],
     ) -> SurvivalAnswer {
-        native_survival_hooks::listening().map_or(SurvivalAnswer::Unanswered, |hooks| {
-            (hooks.may_place_on)(self, state, ground, ground_position)
-        })
+        self.survival_hooks()
+            .map_or(SurvivalAnswer::Unanswered, |hooks| {
+                (hooks.may_place_on)(self, state, ground, ground_position)
+            })
     }
 }
 /// The region as a survival Part reads it, with the bounds and the light of the rules themselves.
@@ -871,18 +896,37 @@ impl native_survival_hooks::SurvivalRead for World<'_> {
         self.build
     }
     fn face_sturdy(&self, pos: [i32; 3], face: Direction, support: SupportType) -> Option<bool> {
-        let state = self.read_block(pos).ok()?;
-        self.blocks?
-            .support
-            .is_face_sturdy(&mut NoBlockEntities, state, pos, face, support)
-            .ok()
+        let state = self.loaded_block(pos)?;
+        if let Some(blocks) = self.blocks {
+            return blocks
+                .support
+                .is_face_sturdy(&mut NoBlockEntities, state, pos, face, support)
+                .ok();
+        }
+        let behaviours = self.behaviours?;
+        behaviours.has_cached_support(state).then(|| match support {
+            SupportType::Full => behaviours.is_face_sturdy(state, face),
+            SupportType::Center => behaviours.is_face_sturdy_center(state, face),
+            SupportType::Rigid => behaviours.is_face_sturdy_rigid(state, face),
+        })
     }
     fn collision_shape(&self, pos: [i32; 3]) -> Option<VoxelShape> {
-        let state = self.read_block(pos).ok()?;
-        self.blocks?
-            .collision
-            .collision_shape(&mut NoBlockEntities, state, pos)
-            .ok()
+        let state = self.loaded_block(pos)?;
+        if let Some(blocks) = self.blocks {
+            return blocks
+                .collision
+                .collision_shape(&mut NoBlockEntities, state, pos)
+                .ok();
+        }
+        self.behaviours?.collision_shape(state).cloned()
+    }
+}
+impl World<'_> {
+    /// The block a shape read sees: none outside the region or the build height.
+    fn loaded_block(&self, pos: [i32; 3]) -> Option<BlockStateId> {
+        native_survival_hooks::SurvivalRead::is_loaded(self, pos)
+            .then(|| self.read_block(pos).ok())
+            .flatten()
     }
 }
 /// The dynamic shapes of a region, whose proto chunks hold no block entities to shape a block.
@@ -1326,7 +1370,7 @@ impl SurvivalWorld for World<'_> {
     }
     #[inline]
     fn asks_parts(&mut self) -> bool {
-        native_survival_hooks::listening().is_some()
+        self.survival_hooks().is_some()
     }
     fn part_can_survive(&mut self, state: BlockStateId, position: [i32; 3]) -> SurvivalAnswer {
         self.can_survive_answer(state, position)
@@ -2200,6 +2244,7 @@ mod tests {
         let mut random = LegacyRandom::new(0);
         let biome_keys = Arc::new(mod_api::__private::BiomeKeys::new(0, []));
         let mut world = World {
+            pinned_hooks: None,
             full: vec![ChunkPos::new(-1, 0)],
             dependencies: None,
             block_entities: Vec::new(),
@@ -2364,6 +2409,7 @@ mod tests {
             .unwrap();
         let biome_keys = Arc::new(mod_api::__private::BiomeKeys::new(0, []));
         let mut world = World {
+            pinned_hooks: None,
             full: Vec::new(),
             dependencies: Some(&outer),
             block_entities: Vec::new(),

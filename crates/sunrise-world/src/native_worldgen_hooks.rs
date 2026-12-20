@@ -171,14 +171,41 @@ pub(crate) fn rotate(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_FEATURE: std::cell::Cell<Option<fn(&mut dyn FnMut())>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run `with` while this thread's features run through a test's own feature callback.
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_test_feature<T>(run: fn(&mut dyn FnMut()), with: impl FnOnce() -> T) -> T {
+    struct Restore(Option<fn(&mut dyn FnMut())>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_FEATURE.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_FEATURE.replace(Some(run)));
+    with()
+}
+
+fn callback() -> Option<fn(&mut dyn FnMut())> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(run) = TEST_FEATURE.get() {
+        return Some(run);
+    }
+    HOOKS.get().map(|hooks| hooks.feature)
+}
+
 /// Run one feature with the Part tables published when it started.
 pub(crate) fn feature<T>(place: impl FnOnce() -> T) -> T {
-    let Some(hooks) = HOOKS.get() else {
+    let Some(run) = callback() else {
         return place();
     };
     let mut place = Some(place);
     let mut placed = None;
-    (hooks.feature)(&mut || placed = place.take().map(|place| place()));
+    run(&mut || placed = place.take().map(|place| place()));
     match (placed, place) {
         (Some(placed), _) => placed,
         // The callback did not run it: run it here, with the tables at hand.

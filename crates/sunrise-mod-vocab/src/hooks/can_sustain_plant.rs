@@ -35,9 +35,8 @@ pub trait Hooks {
     /// `BlockEntityPartState::state_in` gives its default: never answer from those as if they
     /// were the server's. Answer `None` on a client where only a server can decide: the
     /// template's rule then predicts, and the server still decides.
-    /// World generation asks it too, on its worker threads, before a feature or a placement
-    /// predicate uses the block's own rule: the level is then the region being generated, without
-    /// light, weather or item tags, and a position outside that region answers `None`.
+    /// World generation asks it too on worker threads, before the block's own rule: the level is
+    /// the generating region, without light, weather or item tags; outside it reads are `None`.
     /// Version 3 adds `facing`; version 2 is catalog metadata for the `LevelSide` signature.
     /// A disabled owner's subscribed soil rule supports plants of this type already beside or
     /// above it or settling there, but does not authorize a new planting; outside survival

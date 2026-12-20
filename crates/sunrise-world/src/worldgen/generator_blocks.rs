@@ -88,59 +88,40 @@ fn rule(name: &str) -> Option<SurvivalRule> {
         _ => return None,
     })
 }
-/// Decode placement classes at the resource boundary. Mod registration copies
-/// the template's class chain into the resolved block-behaviour table.
-pub(super) fn double_plant_blocks(behaviours: &Value) -> Result<BTreeSet<String>, GeneratorError> {
-    #[derive(serde::Deserialize)]
-    struct BlockClasses {
-        name: String,
-        class: Vec<String>,
-    }
-    use crate::level::classes::Class;
-    let blocks: Vec<BlockClasses> = serde_json::from_value(behaviours["blocks"].clone())?;
-    Ok(blocks
-        .into_iter()
-        .filter(|block| {
-            block
-                .class
-                .iter()
-                .any(|name| Class::from_java(name) == Some(Class::DoublePlant))
-        })
-        .map(|block| block.name)
-        .collect())
-}
-/// The blocks whose `canSurvive` asks `VegetationBlock.mayPlaceOn`.
+/// The block sets read from the resolved block-behaviour table, where mod registration copies a template's class chain.
 #[derive(Debug, Default, PartialEq)]
-pub(super) struct PlantBlocks {
-    /// Of `VegetationBlock`'s class, vanilla's or a mod's made from such a template.
-    pub(super) inherited: BTreeSet<String>, // LOOKUP
-    /// Mod blocks of another class that declare vegetation rules (`BlockData`'s
-    /// `declared_vegetation`).
-    pub(super) declared: BTreeSet<String>, // LOOKUP
+pub(super) struct BlockSets {
+    /// Of `DoublePlantBlock`'s class.
+    pub(super) double_plants: BTreeSet<String>, // LOOKUP
+    /// Of `VegetationBlock`'s class, whose `canSurvive` asks `mayPlaceOn`.
+    pub(super) vegetation: BTreeSet<String>, // LOOKUP
+    /// Mod blocks of another class that declare vegetation rules (`declared_vegetation`).
+    pub(super) declared_vegetation: BTreeSet<String>, // LOOKUP
 }
-pub(super) fn plant_blocks(behaviours: &Value) -> Result<PlantBlocks, GeneratorError> {
+pub(super) fn block_sets(behaviours: &Value) -> Result<BlockSets, GeneratorError> {
+    use serde::Deserialize;
     #[derive(serde::Deserialize)]
-    struct Plant {
+    struct Block {
         name: String,
         class: Vec<String>,
         #[serde(default)]
         declared_vegetation: bool,
     }
     use crate::level::classes::Class;
-    let blocks: Vec<Plant> = serde_json::from_value(behaviours["blocks"].clone())?;
-    let mut plants = PlantBlocks::default();
+    let blocks = Vec::<Block>::deserialize(&behaviours["blocks"])?;
+    let mut sets = BlockSets::default();
     for block in blocks {
-        if block
-            .class
-            .iter()
-            .any(|name| Class::from_java(name) == Some(Class::Vegetation))
-        {
-            plants.inherited.insert(block.name);
+        let is = |class| (block.class.iter()).any(|name| Class::from_java(name) == Some(class));
+        if is(Class::DoublePlant) {
+            sets.double_plants.insert(block.name.clone());
+        }
+        if is(Class::Vegetation) {
+            sets.vegetation.insert(block.name);
         } else if block.declared_vegetation {
-            plants.declared.insert(block.name);
+            sets.declared_vegetation.insert(block.name);
         }
     }
-    Ok(plants)
+    Ok(sets)
 }
 impl BlockBehavior {
     /// Files: `block-properties.nbt`, `cached-collision.nbt`,
@@ -199,21 +180,20 @@ impl BlockBehavior {
             })
             .collect::<Result<_, _>>()?;
         let extra = json("survival-extra-definitions.json")?;
-        // `dir` is <resolved resources>/worldgen/blocks. Class chains live
-        // at that resolved root, where mod registration merges its blocks.
+        // `dir` is <resolved resources>/worldgen/blocks; class chains are at the resolved root, with mod blocks merged.
         let root = dir
             .parent()
             .and_then(Path::parent)
             .ok_or_else(|| resource("missing worldgen resource root"))?;
         let behaviours: Value =
             serde_json::from_str(&fs::read_to_string(root.join("block-behaviours.json"))?)?;
-        let plants = plant_blocks(&behaviours)?;
+        let sets = block_sets(&behaviours)?;
         let definitions = SurvivalDefinitions {
             rules,
             ignition_odds: serde_json::from_value(extra["ignition_odds"].clone())?,
             fence_gates: serde_json::from_value(extra["fence_gates"].clone())?,
-            vegetation: plants.inherited,
-            declared_vegetation: plants.declared,
+            vegetation: sets.vegetation,
+            declared_vegetation: sets.declared_vegetation,
         };
         let survival = BlockSurvivalRegistry::new(
             registry,
@@ -226,7 +206,7 @@ impl BlockBehavior {
         )?;
         let placement = json("placement-definitions.json")?;
         Ok(Some(Self {
-            double_plants: double_plant_blocks(&behaviours)?,
+            double_plants: sets.double_plants,
             mossy_carpets: serde_json::from_value(placement["mossy_carpets"].clone())?,
             properties,
             support,
@@ -242,20 +222,23 @@ mod tests {
 
     #[test]
     fn plants_are_found_by_class_and_by_declaration() {
-        let plants = plant_blocks(&serde_json::json!({"blocks": [
+        let sets = block_sets(&serde_json::json!({"blocks": [
             {"name": "minecraft:dandelion", "class": ["FlowerBlock", "VegetationBlock", "Block"]},
             {"name": "test:tulip", "class": ["FlowerBlock", "VegetationBlock", "Block"],
                 "declared_vegetation": true},
             {"name": "test:reed", "class": ["Block"], "declared_vegetation": true},
+            {"name": "minecraft:sunflower",
+                "class": ["TallFlowerBlock", "DoublePlantBlock", "VegetationBlock", "Block"]},
             {"name": "minecraft:soul_fire", "class": ["SoulFireBlock", "BaseFireBlock", "Block"]},
         ]}))
         .unwrap();
         let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
         assert_eq!(
-            plants,
-            PlantBlocks {
-                inherited: names(&["minecraft:dandelion", "test:tulip"]),
-                declared: names(&["test:reed"]),
+            sets,
+            BlockSets {
+                double_plants: names(&["minecraft:sunflower"]),
+                vegetation: names(&["minecraft:dandelion", "test:tulip", "minecraft:sunflower"]),
+                declared_vegetation: names(&["test:reed"]),
             }
         );
     }

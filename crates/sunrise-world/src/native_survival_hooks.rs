@@ -1,6 +1,4 @@
-//! Callbacks into the executable for the survival Parts (`can_survive`, `can_sustain_plant`,
-//! `may_place_on`) while a region generates: a placement or a predicate on a worldgen worker
-//! asks whether a block survives where no game and no live level is at hand.
+//! Callbacks for the survival Parts (`can_survive`, `can_sustain_plant`, `may_place_on`) while a region generates on worker threads.
 use crate::{
     block_support::SupportType,
     fluid::{FluidKind, FluidState},
@@ -12,8 +10,7 @@ use sunrise_core::{
     level_key::LevelKey,
 };
 
-/// What a survival Part reads of the region being generated. Reads only: a Part can neither
-/// write the region nor draw from the feature's random.
+/// What a survival Part reads of the generating region; reads only, no writes and no feature random.
 pub trait SurvivalRead {
     /// The registry the region's states belong to.
     fn registry(&self) -> &'static BlockRegistry;
@@ -42,8 +39,7 @@ pub enum SurvivalAnswer {
     Unanswered,
     /// A Part's answer, in place of the rule's.
     Answer(bool),
-    /// The rule belongs to a disabled mod: the block stays where it already is, and a new
-    /// placement is refused.
+    /// A disabled mod's rule: the block stays where it is, and a new placement is refused.
     Inert,
 }
 
@@ -54,8 +50,7 @@ pub type GroundQuestion =
 /// Survival questions of world generation, installed before any world opens.
 #[derive(Clone, Copy)]
 pub struct NativeSurvivalHooks {
-    /// Whether any Part answers one of the questions below. Asked before each, so a game without
-    /// such a mod keeps the plain rules.
+    /// Whether any Part of the active generation answers one of the questions below.
     pub listened: fn() -> bool,
     /// `can_survive`: the candidate state, which need not be in the region yet, at a position.
     pub can_survive: fn(&dyn SurvivalRead, BlockStateId, [i32; 3]) -> SurvivalAnswer,
@@ -67,7 +62,7 @@ pub struct NativeSurvivalHooks {
 
 static HOOKS: OnceLock<NativeSurvivalHooks> = OnceLock::new();
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// The hooks a test installs on its own thread, in place of the process-wide ones.
     static TEST_HOOKS: std::cell::Cell<Option<NativeSurvivalHooks>> =
@@ -80,8 +75,8 @@ pub fn install(hooks: NativeSurvivalHooks) -> Result<(), NativeSurvivalHooks> {
 }
 
 /// Run `with` while this thread asks a test's own `hooks`.
-#[cfg(test)]
-pub(crate) fn with_test_hooks<T>(hooks: NativeSurvivalHooks, with: impl FnOnce() -> T) -> T {
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_test_hooks<T>(hooks: NativeSurvivalHooks, with: impl FnOnce() -> T) -> T {
     struct Restore(Option<NativeSurvivalHooks>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -95,7 +90,7 @@ pub(crate) fn with_test_hooks<T>(hooks: NativeSurvivalHooks, with: impl FnOnce()
 /// The hooks to ask, or None while no Part answers a survival question.
 #[inline]
 pub(crate) fn listening() -> Option<NativeSurvivalHooks> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(hooks) = TEST_HOOKS.get() {
         return (hooks.listened)().then_some(hooks);
     }

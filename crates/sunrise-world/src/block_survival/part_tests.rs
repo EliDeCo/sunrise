@@ -10,8 +10,7 @@ use sunrise_core::{
     nbt::{Compound, Tag},
 };
 
-/// The plants and grounds of the tests. `test:lily` has no rule at all, `test:reed` only declares
-/// vegetation rules, and soul fire's rule is no plant's.
+/// The tests' plants and grounds: `test:lily` has no rule, `test:reed` only declares vegetation rules.
 const BLOCKS: [&str; 15] = [
     "minecraft:air",
     "minecraft:cave_air",
@@ -165,8 +164,7 @@ const POS: [i32; 3] = [0, 1, 0];
 const BELOW: [i32; 3] = [0, 0, 0];
 const NOTHING: [SurvivalAnswer; 3] = [Unanswered; 3];
 
-/// The Parts' answers to `can_survive`, `can_sustain_plant` and `may_place_on`, and the order the
-/// rules asked them in. None is a game without such Parts.
+/// The Parts' answers to the three survival questions and the order asked; None is a game without such Parts.
 struct Level {
     blocks: BTreeMap<[i32; 3], BlockStateId>,
     air: BlockStateId,
@@ -230,8 +228,7 @@ impl SurvivalWorld for Level {
     }
 }
 
-/// Whether `plant` survives on `ground` with these answers (None: a state without a rule), and
-/// which questions were asked.
+/// Whether `plant` survives on `ground` (None: no rule for the state), and which questions were asked.
 fn survives(
     blocks: &Blocks,
     plant: &str,
