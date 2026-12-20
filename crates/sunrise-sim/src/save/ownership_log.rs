@@ -3922,6 +3922,28 @@ mod tests {
     }
 
     #[test]
+    fn an_unchanged_dat_republished_keeps_its_backup_and_retires() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut world = WorldOwnership::open(dir.path()).unwrap();
+        let path = dir.path().join("data/minecraft/world_clocks.dat");
+        let file = world.layout().data_file(&path).unwrap();
+        for round in 0..4 {
+            let published = world.publisher().publish_file(&file, Some(b"clocks"), None);
+            assert!(
+                matches!(published.outcome, WriteOutcome::Durable { .. }),
+                "publication {round}: {:?}",
+                published.outcome
+            );
+            assert!(world.publisher().drain().is_empty(), "publication {round}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"clocks");
+        assert_eq!(
+            fs::read(playerdata::dat_old_path(&path)).unwrap(),
+            b"clocks"
+        );
+    }
+
+    #[test]
     fn compaction_waits_for_the_log_repair() {
         let dir = tempfile::tempdir().unwrap();
         let (mut log, _) = OwnershipLog::open(&dir.path().join("ownership.log")).unwrap();

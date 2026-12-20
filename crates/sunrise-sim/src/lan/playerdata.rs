@@ -184,7 +184,11 @@ pub fn keeps_backup(file: &Path) -> bool {
 }
 
 /// Forces a file and its folder through fresh handles, so a backup found in place is on the disk before its input goes.
+/// Windows `FlushFileBuffers` requires write access on the handle; other platforms keep a read-only handle so a read-only backup still syncs.
 pub fn force_file(file: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    sunrise_world::region::sync_file(file)?;
+    #[cfg(not(windows))]
     std::fs::File::open(file)?.sync_all()?;
     sunrise_world::region::sync_parent(file)
 }
@@ -1762,6 +1766,33 @@ mod tests {
     use crate::lan::{Joined, PlayerSender, TestRecord, ThreadSlab};
     use std::sync::{Arc, atomic::AtomicI32, mpsc};
     use sunrise_protocol::packets::configuration::ClientInformation;
+
+    #[test]
+    fn force_file_syncs_an_existing_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("world_clocks.dat_old");
+        std::fs::write(&file, b"backup").unwrap();
+        force_file(&file).unwrap();
+        assert_eq!(
+            force_file(&dir.path().join("missing.dat"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_file_syncs_a_read_only_file_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("world_clocks.dat_old");
+        std::fs::write(&file, b"backup").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        force_file(&file).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
 
     mod departure_order_tests {
         use super::*;
