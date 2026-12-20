@@ -1236,12 +1236,23 @@ class DailyWorkflowTests(unittest.TestCase):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as folder:
                 git, (_, _, later) = self.versioned_repository(folder, version)
                 release_ref = f"refs/heads/release/{version}"
-                git("push", "-q", "origin", f"{later}:{release_ref}")
+                git("push", "-q", "origin", f"{later}:refs/heads/dev/{version}",
+                    f"{later}:refs/heads/nightly/{version}", f"{later}:{release_ref}")
                 result, out = self.resolve_commit(folder, release_ref, later, later[:12])
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(dict(line.split("=", 1) for line in out.splitlines()),
                                  {"commit": later, "skip": "false", "dry_run": "false",
                                   "parity_required": "true", "branch": f"release/{version}"})
+        # VERSION_ID = 26.4 with only release/26.4 (missing dev/26.4 and nightly/26.4) downgrades release/26.4 to dry run.
+        with tempfile.TemporaryDirectory() as folder:
+            git, (_, _, later) = self.versioned_repository(folder, "26.4")
+            release_ref = "refs/heads/release/26.4"
+            git("push", "-q", "origin", f"{later}:{release_ref}")
+            result, out = self.resolve_commit(folder, release_ref, later, later[:12])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(dict(line.split("=", 1) for line in out.splitlines()),
+                             {"commit": later, "skip": "false", "dry_run": "true",
+                              "parity_required": "false", "branch": ""})
         # VERSION_ID = 26.4 with no nightly/26.4 on origin downgrades main to a dry run.
         with tempfile.TemporaryDirectory() as folder:
             _, (_, _, later) = self.versioned_repository(folder, "26.4")
@@ -1303,7 +1314,7 @@ class DailyWorkflowTests(unittest.TestCase):
     def test_writing_resolution_still_requires_the_live_branch(self):
         with tempfile.TemporaryDirectory() as folder:
             git, (older, tested, source) = self.versioned_repository(folder, "26.3")
-            git("push", "-q", "origin", f"{source}:{RELEASE}")
+            git("push", "-q", "origin", f"{source}:{DEV}", f"{source}:{NIGHTLY}", f"{source}:{RELEASE}")
             # The clone and the dispatch still contain tested, but the refreshed branch does not.
             git_in(Path(folder, "origin"))("update-ref", RELEASE, older)
             result, out = self.resolve_commit(folder, RELEASE, source, tested)

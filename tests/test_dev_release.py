@@ -810,6 +810,59 @@ class RecoveryWalGuardTests(unittest.TestCase):
                 nightly.rotate(tag="nightly-26.4")
         self.assertFalse(any(c[:2] in (("release", "edit"), ("release", "delete")) for c in dated_calls))
 
+    def test_prune_and_prune_dev_skip_recovery_wal_and_api_errors(self):
+        wal_asset = {"name": nightly.ATTACH_RECOVERY_ASSET}
+        cases = (
+            (
+                "prune_dev",
+                lambda: nightly.prune_dev(7, target="26.4"),
+                [
+                    {"tagName": "dev-26.4-2026-01-01-aaaaaaa", "isPrerelease": True, "isDraft": False},
+                    {"tagName": "dev-26.4-2026-01-02-bbbbbbb", "isPrerelease": True, "isDraft": False},
+                    {"tagName": "dev-26.4-2026-01-03-ccccccc", "isPrerelease": True, "isDraft": False},
+                    {"tagName": "dev-26.4-2026-01-04-ddddddd", "isPrerelease": True, "isDraft": False},
+                ],
+                "dev-26.4-2026-01-01-aaaaaaa",
+                "dev-26.4-2026-01-02-bbbbbbb",
+                "dev-26.4-2026-01-03-ccccccc",
+            ),
+            (
+                "prune",
+                lambda: nightly.prune(7, tag="nightly-26.4"),
+                [
+                    {"tagName": "nightly-26.4-2026-01-01", "isPrerelease": True},
+                    {"tagName": "nightly-26.4-2026-01-02", "isPrerelease": True},
+                    {"tagName": "nightly-26.4-2026-01-03", "isPrerelease": True},
+                ],
+                "nightly-26.4-2026-01-01",
+                "nightly-26.4-2026-01-02",
+                "nightly-26.4-2026-01-03",
+            ),
+        )
+        for name, run_prune, listing, wal_tag, clean_tag, error_tag in cases:
+            with self.subTest(fn=name):
+                deleted = []
+
+                def fake_gh(*args, check=True):
+                    if args[:2] == ("release", "list"):
+                        return json.dumps(listing)
+                    if args[:2] == ("release", "delete"):
+                        deleted.append(args[2])
+                        return ""
+                    if args[0] == "api" and "/releases/tags/" in args[-1]:
+                        tag = args[-1].rsplit("/", 1)[1]
+                        if tag == wal_tag:
+                            return json.dumps({"assets": [wal_asset]})
+                        if tag == clean_tag:
+                            return json.dumps({"assets": [{"name": "sunrise-release.json"}]})
+                        if tag == error_tag:
+                            raise SystemExit("gh api: HTTP 500 Internal Server Error")
+                    raise AssertionError(f"unexpected gh call: {args}")
+
+                with mock.patch.object(nightly, "gh", side_effect=fake_gh):
+                    run_prune()
+                self.assertEqual(deleted, [clean_tag])
+
 
 if __name__ == "__main__":
     unittest.main()

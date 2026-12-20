@@ -728,19 +728,9 @@ def require_ref(ref, kind, *, target=None):
 def cutover_branches(ref: str, kind: str, target: str) -> tuple[str, ...]:
     """Protected origin branches that must exist at `target` before publishing `kind` from `ref`."""
     actual = _resolve_target(target)
-    parsed = parse_branch_ref(ref)
-    if parsed is None:
+    if not publishes(ref, kind, target=actual):
         return ()
-    channel, branch_mc = parsed
-    if channel != "main":
-        return (f"{channel}/{branch_mc}",) if branch_mc == actual else ()
-    if kind in ("daily", "sdk"):
-        return (dev_branch_for(actual), nightly_branch_for(actual), release_branch_for(actual))
-    if kind == "dev":
-        return (dev_branch_for(actual),)
-    if kind == "nightly":
-        return (nightly_branch_for(actual),)
-    return ()
+    return (dev_branch_for(actual), nightly_branch_for(actual), release_branch_for(actual))
 
 
 def cutover_branch(ref: str, kind: str, target: str) -> str:
@@ -748,9 +738,12 @@ def cutover_branch(ref: str, kind: str, target: str) -> str:
     branches = cutover_branches(ref, kind, target)
     if not branches:
         return ""
-    if kind in ("daily", "sdk") and parse_branch_ref(ref) == ("main", None):
-        return nightly_branch_for(_resolve_target(target))
-    return branches[0]
+    parsed = parse_branch_ref(ref)
+    if parsed is not None and parsed[0] != "main":
+        return f"{parsed[0]}/{parsed[1]}"
+    if kind == "dev":
+        return dev_branch_for(_resolve_target(target))
+    return nightly_branch_for(_resolve_target(target))
 
 
 def origin_branch_exists(branch: str) -> bool:
@@ -1095,7 +1088,7 @@ def channel_head(channel, head=None, exception="", daily_run="", branch=None, *,
     else:
         nb, nightly_head, check_branch, green = "", "", branch or "main", ""
     head = head or green
-    tip = run("git", "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{check_branch}", check=False).strip()
+    tip = run("git", "show-ref", "--verify", "--hash", f"refs/remotes/origin/{check_branch}", check=False).strip()
     if not tip:
         raise SystemExit(f"::error::refused: origin/{check_branch} is not available locally; fetch refs/heads/{check_branch} first")
     if channel == "nightly" and exception and check_branch == "main":

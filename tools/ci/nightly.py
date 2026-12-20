@@ -1945,6 +1945,11 @@ def prune(days: int, *, tag: str | None = None) -> None:
     rolling_tag = train.channel_tag("nightly", _active_target()) if tag is None else tag
     tags = json.loads(gh("release", "list", "--limit", "200", "--json", "tagName,isPrerelease"))
     for dated_tag in stale(tags, dt.datetime.now(dt.timezone.utc).date(), days, tag=rolling_tag):
+        try:
+            require_no_recovery_wal(dated_tag)
+        except SystemExit as err:
+            print(f"::warning::skipping prune of {dated_tag}: {err}")
+            continue
         gh("release", "delete", dated_tag, "--cleanup-tag", "--yes")
         print(f"deleted {dated_tag}")
 
@@ -1980,6 +1985,11 @@ def stale_dev_builds(tags: list[dict], today: dt.date, days: int, *, target: str
 def prune_dev(days: int, *, target: str | None = None) -> None:
     tags = json.loads(gh("release", "list", "--limit", "200", "--json", "tagName,isPrerelease,isDraft"))
     for tag in stale_dev_builds(tags, dt.datetime.now(dt.timezone.utc).date(), days, target=target):
+        try:
+            require_no_recovery_wal(tag)
+        except SystemExit as err:
+            print(f"::warning::skipping prune of {tag}: {err}")
+            continue
         gh("release", "delete", tag, "--cleanup-tag", "--yes")
         print(f"deleted {tag}")
 
