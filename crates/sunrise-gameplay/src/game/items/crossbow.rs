@@ -101,7 +101,23 @@ impl crate::game::ServerGame<'_> {
         else {
             return arrow;
         };
-        Self::arrow_from_ammo(&ammo, arrow)
+        Self::mob_arrow_from_ammo(&ammo, arrow)
+    }
+    /// `arrow_from_ammo` for a mob's shot: the mob's own base damage stays, whatever the ammo's.
+    pub(in crate::game::server_side) fn mob_arrow_from_ammo(
+        ammo: &ItemStack,
+        arrow: Projectile,
+    ) -> Projectile {
+        let damage = match arrow.kind {
+            ProjectileKind::Arrow { base_damage, .. } => Some(base_damage),
+            _ => None,
+        };
+        let mut arrow = Self::arrow_from_ammo(ammo, arrow);
+        if let (Some(damage), ProjectileKind::Arrow { base_damage, .. }) = (damage, &mut arrow.kind)
+        {
+            *base_damage = damage;
+        }
+        arrow
     }
     /// `Monster.getProjectile`: the projectile `weapon` supports in the off
     /// hand, then the main hand (`getHeldProjectile`), else a new arrow.
@@ -134,9 +150,7 @@ impl crate::game::ServerGame<'_> {
             // Stray.getArrow and Bogged.getArrow add their effect to the tipped arrow.
             *effect = Some(tipped);
         }
-        if let Some(a) = arrow.arrow.as_mut() {
-            a.set_item(&sunrise_sim::entities::arrows::drawn_ammo(ammo, false));
-        }
+        arrow.set_arrow_item(&sunrise_sim::entities::arrows::drawn_ammo(ammo, false));
         arrow
     }
     /// `CrossbowItem.onUseTick`'s `getProjectile` for a mob that finished
@@ -368,8 +382,8 @@ impl crate::game::ServerGame<'_> {
                     Some(Who::Player),
                 );
                 let pierce = self.projectile_pierce(lp, &weapon, ammo);
+                arrow.set_arrow_item(ammo);
                 if let Some(a) = arrow.arrow.as_mut() {
-                    a.set_item(ammo);
                     a.set_owner(Some(Who::Player));
                     a.fired_from_weapon = Some(weapon.clone());
                     a.crossbow_hit_sound = true;
@@ -522,6 +536,48 @@ pub(in crate::game) mod tests {
         assert_eq!(slot("minecraft:bow", &None, &inventory), None);
     }
 
+    /// A content arrow drawn by a mob keeps the mob's damage, while the same ammo in a player's or dispenser's shot sets its own.
+    #[test]
+    fn a_mob_drawing_a_content_arrow_keeps_its_own_damage() {
+        let key = mod_api::__private::parts_installation::entity_type_key(u32::MAX);
+        let _ = sunrise_sim::projectiles::register_arrow_types([(
+            "ruby:dart".into(),
+            "ruby:shaft".into(),
+            3.5,
+        )]);
+        let _ =
+            sunrise_sim::projectiles::bind_arrow_type_keys(|id| (id == "ruby:dart").then_some(key));
+        let dart = sunrise_sim::projectiles::arrow_type("ruby:dart").unwrap();
+        let mob_arrow = || {
+            Projectile::new(
+                ProjectileKind::Arrow {
+                    base_damage: 4.0,
+                    critical: false,
+                    effect: None,
+                },
+                Vec3::ZERO,
+                None,
+            )
+        };
+        let ammo = ItemStack::new("ruby:shaft", 1);
+        let base_damage = |arrow: &Projectile| match arrow.kind {
+            ProjectileKind::Arrow { base_damage, .. } => base_damage,
+            _ => panic!("not an arrow"),
+        };
+        let own = crate::game::ServerGame::arrow_from_ammo(&ammo, mob_arrow());
+        assert_eq!(base_damage(&own), dart.base_damage);
+        let mob = crate::game::ServerGame::mob_arrow_from_ammo(&ammo, mob_arrow());
+        assert_eq!(base_damage(&mob), 4.0);
+        for arrow in [&own, &mob] {
+            assert_eq!(arrow.entity_type(), "ruby:dart");
+            assert_eq!(arrow.type_key(), dart.key);
+            assert_eq!(
+                &*arrow.arrow.as_ref().unwrap().pickup_item.item,
+                "ruby:shaft"
+            );
+        }
+    }
+
     #[test]
     fn mob_spectral_ammo_makes_a_spectral_arrow() {
         let arrow = Projectile::new(
@@ -543,7 +599,7 @@ pub(in crate::game) mod tests {
             }
         ));
         assert_eq!(
-            arrow.kind.type_key(),
+            arrow.type_key(),
             mod_api::__private::entity_types::SPECTRAL_ARROW
         );
         assert_eq!(

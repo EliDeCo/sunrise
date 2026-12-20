@@ -5,7 +5,7 @@ use mod_api::{__private::entity_types as vt, EntityId};
 fn projectile_base(p: &Projectile, uuid: [i32; 4]) -> EntityBase {
     EntityBase::new(
         EntityId::new(1).unwrap(),
-        p.kind.type_key(),
+        p.type_key(),
         uuid,
         p.previous,
         DEFAULT_MAX_AIR,
@@ -45,6 +45,94 @@ fn summoned(id: &str, extra: &[(&str, Tag)]) -> Tag {
     ];
     c.extend(extra.iter().cloned());
     Tag::compound(c)
+}
+
+#[test]
+fn a_registered_arrow_round_trips_without_changing_type_for_a_spectral_pickup_item() {
+    use crate::projectiles::{ArrowTexture, register_test_arrow_types};
+
+    let custom_key = register_test_arrow_types();
+
+    let raw = summoned("ruby:dart", &[]);
+    let (mut projectile, _) = arrow_from_nbt(&raw, None, |_| None).unwrap();
+    assert!(matches!(
+        projectile.kind,
+        ProjectileKind::Arrow {
+            base_damage: 3.5,
+            ..
+        }
+    ));
+    assert_eq!(
+        &*projectile.arrow.as_ref().unwrap().pickup_item.item,
+        "ruby:shaft"
+    );
+    projectile.arrow.as_mut().unwrap().pickup_item =
+        crate::items::ItemStack::new("minecraft:spectral_arrow", 1);
+    assert_eq!(projectile.entity_type(), "ruby:dart");
+    assert_eq!(projectile.type_key(), custom_key);
+    let base = projectile_base(&projectile, [1; 4]);
+    assert_eq!(base.kind, custom_key);
+    let tag = arrow_to_nbt(
+        &projectile,
+        &base,
+        None,
+        None,
+        Some(&raw),
+        &Default::default(),
+    )
+    .unwrap();
+    let (restored, _) = arrow_from_nbt(&tag, None, |_| None).unwrap();
+    assert_eq!(kind(&tag).as_deref(), Some("ruby:dart"));
+    assert!(!restored.is_spectral_arrow());
+    assert_eq!(
+        restored.arrow_texture(),
+        ArrowTexture::Custom("ruby:entity/projectiles/dart")
+    );
+}
+
+/// `set_arrow_item` is the one place ammo decides a content arrow, and `Projectile` itself then answers for it.
+#[test]
+fn ammo_decides_the_arrow_identity_every_reader_sees() {
+    use crate::projectiles::{ArrowTexture, register_test_arrow_types};
+    let dart = register_test_arrow_types();
+    let mut arrow = Projectile::new(
+        ProjectileKind::Arrow {
+            base_damage: 2.0,
+            critical: false,
+            effect: None,
+        },
+        Vec3::ZERO,
+        None,
+    );
+    assert_eq!(arrow.type_key(), vt::ARROW);
+    assert_eq!(
+        arrow.set_arrow_item(&crate::items::ItemStack::new("ruby:shaft", 1)),
+        dart
+    );
+    assert_eq!((arrow.entity_type(), arrow.type_key()), ("ruby:dart", dart));
+    assert!(matches!(
+        arrow.kind,
+        ProjectileKind::Arrow {
+            base_damage: 3.5,
+            ..
+        }
+    ));
+    assert_eq!(
+        arrow.arrow_texture(),
+        ArrowTexture::Custom("ruby:entity/projectiles/dart")
+    );
+    // The same arrow reloaded with stock ammo is a stock arrow again.
+    assert_eq!(
+        arrow.set_arrow_item(&crate::items::ItemStack::new("minecraft:arrow", 1)),
+        vt::ARROW
+    );
+    assert_eq!(
+        (arrow.entity_type(), arrow.arrow_texture()),
+        (
+            "minecraft:arrow",
+            ArrowTexture::Stock("entity/projectiles/arrow")
+        )
+    );
 }
 
 /// Four summoned kinds had no loader and stayed inert (a spectral arrow, a shulker bullet, a llama's spit and an experience bottle never fell).

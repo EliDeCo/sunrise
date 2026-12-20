@@ -2130,6 +2130,22 @@ pub(in crate::game) mod tests {
         assert!(summonable.contains(&"minecraft:breeze_wind_charge".to_string()));
     }
 
+    /// A content mod's arrow type is summonable, as its thrown types are.
+    #[test]
+    fn summonable_entities_includes_a_content_arrow_type() {
+        let key = mod_api::__private::parts_installation::entity_type_key(u32::MAX);
+        let _ = sunrise_sim::projectiles::register_arrow_types([(
+            "ruby:dart".into(),
+            "ruby:shaft".into(),
+            3.5,
+        )]);
+        let _ =
+            sunrise_sim::projectiles::bind_arrow_type_keys(|id| (id == "ruby:dart").then_some(key));
+        let summonable = summonable_entities(&["minecraft:cow".to_string()], &[] as &[&str]);
+        assert!(summonable.contains(&"ruby:dart".to_string()));
+        assert!(summonable.contains(&"minecraft:cow".to_string()));
+    }
+
     /// Non-summonables `minecraft:player` and `minecraft:fishing_bobber` are
     /// never included in `reg.summonable`.
     #[test]

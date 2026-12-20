@@ -797,13 +797,9 @@ impl crate::game::ServerGame<'_> {
                 let uuid = self.uuid_for(lp, id);
                 let key = entity_key(lp, id).ok_or_else(stale)?;
                 let shot = lp.common.lv.bodies.projectiles.get(key).ok_or_else(stale)?;
-                if let Some(spectral) = shot.arrow.as_ref().map(|_| {
-                    matches!(
-                        shot.kind,
-                        sunrise_sim::projectiles::ProjectileKind::SpectralArrow { .. }
-                    )
-                }) {
-                    self.load_resident_arrow(lp, key, spectral, &tag)
+                if shot.arrow.is_some() {
+                    let kind = shot.entity_type();
+                    self.load_resident_arrow(lp, key, kind, &tag)
                         .ok_or_else(stale)?;
                     let p = lp
                         .common

@@ -2982,7 +2982,7 @@ impl ServerEntity for FallingBlock {
 impl ServerEntity for Projectile {
     #[inline(always)]
     fn type_key(&self) -> mod_api::EntityTypeKey {
-        self.kind.type_key()
+        Projectile::type_key(self)
     }
     fn portal_after_move(&self) -> bool {
         !matches!(
@@ -3009,6 +3009,9 @@ impl ServerEntity for Projectile {
     ) -> Result<(), Tag> {
         match kind {
             "minecraft:arrow" | "minecraft:spectral_arrow" => {
+                game.load_arrow(lp, kind, tag, uuid, player_uuid);
+            }
+            id if sunrise_sim::projectiles::arrow_type(id).is_some() => {
                 game.load_arrow(lp, kind, tag, uuid, player_uuid);
             }
             "minecraft:llama_spit" | "minecraft:shulker_bullet" => {

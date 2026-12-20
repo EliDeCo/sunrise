@@ -3234,11 +3234,12 @@ impl crate::game::ServerGame<'_> {
         let owner = p
             .owner_ref
             .map(|owner| sunrise_sim::store::base::u128_to_uuid(owner.uuid()));
-        // Throwables own their typed Item and use id-keyed memory, never a position-keyed entry.
-        let raw = if p.kind.is_throwable_item() {
+        let mod_arrow = p.arrow_type.is_some();
+        // Throwables and registered mod arrows keep id-keyed memory.
+        let raw = if p.kind.is_throwable_item() || mod_arrow {
             lp.common.lv.store.raw(key).cloned()
         } else {
-            anon_raw(&lp.common.lv.persist, p.kind.id(), at)
+            anon_raw(&lp.common.lv.persist, p.entity_type(), at)
         };
         let in_block = p
             .arrow
@@ -3264,7 +3265,8 @@ impl crate::game::ServerGame<'_> {
         // overlay also serves entity types whose fields are still opaque.
         let shot = tag.get("HasBeenShot").cloned();
         let fire = tag.get("Fire").cloned();
-        let mut tag = with_raw(tag, lp.common.lv.store.raw(key));
+        let overlay = (!mod_arrow).then(|| lp.common.lv.store.raw(key)).flatten();
+        let mut tag = with_raw(tag, overlay);
         entity_nbt::set_no_gravity_tag(&mut tag, p.no_gravity || base.synced().no_gravity());
         if let Tag::Compound(map) = &mut tag {
             if let Some(shot) = shot {

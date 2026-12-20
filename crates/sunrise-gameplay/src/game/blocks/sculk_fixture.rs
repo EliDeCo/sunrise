@@ -695,7 +695,7 @@ impl crate::game::ServerGame<'_> {
                     let at = base.position();
                     lines.push(format!(
                         "projectile {}",
-                        serde_json::json!({"kind": p.kind.id(), "pos": [at.x, at.y, at.z]})
+                        serde_json::json!({"kind": p.entity_type(), "pos": [at.x, at.y, at.z]})
                     ));
                 }
                 for (_, event) in lp.lv.lan_queues.entity_events.drain(..) {
