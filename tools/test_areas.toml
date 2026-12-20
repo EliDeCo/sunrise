@@ -404,6 +404,7 @@ paths = [
   "crates/sunrise-level/src/containers.rs", "crates/sunrise-world/src/simple_container.rs",
   "crates/sunrise-client-gameplay/src/game/interface/container_hooks.rs", "crates/sunrise-client-gameplay/src/game/interface/container_layout.rs", "crates/sunrise-client/src/cut_layout/game/interface/container_hooks.rs",
   "extras/mods/inventory/*", "crates/sunrise-official/src/inventory_tweaks_tests.rs",
+  "crates/sunrise-client/src/cut_layout/game/world/container_loot/tests.rs",
 ]
 cargo = [
   { package = "sunrise-sim", target = "lib", filter = "menu::" },
@@ -416,6 +417,7 @@ cargo = [
   { package = "sunrise-client", target = "lib", filter = "cut_layout::game::client_side::screen_build::tests::room_on_the_left_moves_the_window_right_and_clears_the_book" },
   { package = "sunrise-client-gameplay", target = "lib", filter = "game::client_side::recipe_book::tests::screen_room_keeps_a_mod_menus_book_toggle_painted_and_reachable" },
   { package = "sunrise-level", target = "lib", filter = "containers::" },
+  { package = "sunrise-client", target = "lib", filter = "cut_layout::game::server_side::container_loot::tests::player_and_world_triggers" },
   { package = "sunrise-official", target = "lib", filter = "inventory_tweaks_tests::" },
 ]
 harnesses = [

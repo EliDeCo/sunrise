@@ -910,6 +910,30 @@ impl crate::game::ServerGame<'_> {
         }
         inventory
     }
+    fn count_block_container_use(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        name: &str,
+    ) {
+        let stat = match name {
+            "minecraft:chest" => "open_chest",
+            "minecraft:trapped_chest" => "trigger_trapped_chest",
+            "minecraft:barrel" => "open_barrel",
+            "minecraft:hopper" => "inspect_hopper",
+            "minecraft:dropper" => "inspect_dropper",
+            "minecraft:dispenser" => "inspect_dispenser",
+            n if sunrise_gameplay_common::chests::is_shulker_box(n) => "open_shulker_box",
+            _ => "",
+        };
+        if !stat.is_empty() {
+            self.award_custom_stat(lp, stat, 1);
+        }
+        // Opening a piglin-guarded container angers the piglins who see it.
+        if self.guarded_by_piglins(name) {
+            self.anger_piglins(lp, true);
+        }
+    }
+
     /// Menus opened by PlayerEffect::OpenMenu.
     pub fn open_block_effect_menu(
         &mut self,
@@ -933,8 +957,15 @@ impl crate::game::ServerGame<'_> {
         }
         // BaseContainerBlockEntity.createMenu: a lock the opener cannot
         // unlock refuses the menu with vanilla's action bar and sound.
-        if self.refuse_locked_container(lp, key, &name) {
-            return;
+        if self.server.players.actor_conn().is_none() {
+            if self.container_fenced(lp, key) {
+                return;
+            }
+            // ChestBlock.useWithoutItem counts the use although the lock kept the menu.
+            if self.refuse_locked_container(lp, key, &name) {
+                self.count_block_container_use(lp, &name);
+                return;
+            }
         }
         if &*name == "minecraft:lectern" {
             self.server_request_lectern(lp, pos);
@@ -965,6 +996,15 @@ impl crate::game::ServerGame<'_> {
             lp.common.pl.craft_size = 3;
             lp.pl.craft_table = Some(pos);
         } else if &*name == "minecraft:ender_chest" {
+            if let Some(conn) = self.server.players.actor_conn() {
+                let (open, locked) = self.authorize_block_use(lp, conn, key);
+                if open != sunrise_gameplay_common::game::lan_actions::MenuOpen::Opened {
+                    if locked {
+                        self.count_block_container_use(lp, &name);
+                    }
+                    return;
+                }
+            }
             self.open_ender_chest(lp, key);
             // EnderChestBlock.useWithoutItem
             self.award_custom_stat(lp, "open_enderchest", 1);
@@ -1004,6 +1044,15 @@ impl crate::game::ServerGame<'_> {
                 .world
                 .block_entities
                 .get_or_insert_with(key, || entity);
+            if let Some(conn) = self.server.players.actor_conn() {
+                let (open, locked) = self.authorize_block_use(lp, conn, key);
+                if open != sunrise_gameplay_common::game::lan_actions::MenuOpen::Opened {
+                    if locked {
+                        self.count_block_container_use(lp, &name);
+                    }
+                    return;
+                }
+            }
             sunrise_level::spans::time("open_loot", || self.unpack_opened_loot(lp, key, &name));
             let centre = [
                 f64::from(key.0) + 0.5,
@@ -1029,27 +1078,20 @@ impl crate::game::ServerGame<'_> {
                     None,
                 );
             }
-            let stat = match &*name {
-                "minecraft:chest" => "open_chest",
-                "minecraft:trapped_chest" => "trigger_trapped_chest",
-                "minecraft:barrel" => "open_barrel",
-                "minecraft:hopper" => "inspect_hopper",
-                "minecraft:dropper" => "inspect_dropper",
-                "minecraft:dispenser" => "inspect_dispenser",
-                n if sunrise_gameplay_common::chests::is_shulker_box(n) => "open_shulker_box",
-                _ => "",
-            };
-            if !stat.is_empty() {
-                self.award_custom_stat(lp, stat, 1);
-            }
-            // Opening a piglin-guarded container angers the piglins who see it.
-            if self.guarded_by_piglins(&name) {
-                self.anger_piglins(lp, true);
-            }
+            self.count_block_container_use(lp, &name);
             if first {
                 self.container_edge_sound(lp, key, true);
             }
-        } else if self.common.open_mod_menu(&mut lp.common, key) {
+        } else if self.common.mod_menu_at(&lp.common, key).is_some() {
+            if let Some(conn) = self.server.players.actor_conn()
+                && self.authorize_block_use(lp, conn, key).0
+                    != sunrise_gameplay_common::game::lan_actions::MenuOpen::Opened
+            {
+                return;
+            }
+            if !self.common.open_mod_menu(&mut lp.common, key) {
+                return;
+            }
             // A mod block's container (`native_block_entity_container`).
             lp.common.pl.container = Some(key);
             if self.server.players.actor_conn().is_none() {

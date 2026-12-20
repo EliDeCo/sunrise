@@ -618,6 +618,31 @@ The inventory menu has no slot for body or saddle. All four player data writes
 are undone by an open transaction abort; equipment effects and overflow drops
 wait for the outermost commit.
 
+## Refusing a player's menu
+
+`player_container_open` tells that a menu opened and cannot stop it, as in NeoForge
+(`PlayerContainerEvent.Open` is not cancelable). To refuse a player a menu before it exists,
+for a permission or a claim, return `Flow::Cancel` from `container_opened`. It is asked on every
+route: a block container's use (chests, barrels, shulker boxes, furnaces, the ender chest), a
+chest minecart or boat, a horse's inventory, a villager's trade, the workstations and
+`PlayerRef::open_mod_menu`. A cancelled block container leaves no rolled loot table, statistic,
+piglin anger, lid animation, sound or viewer count; the player's current menu stays. A lock
+(`block_lock_check`) refuses before it is asked: the table stays and no menu opens, but the use
+counts its statistic and angers piglins as vanilla's does. A block that a listener takes away or
+replaces opens nothing. A chest menu your own mod opens with `PlayerRef::open_chest_menu` is not
+asked, because the mod chose to open it. With no listener the game asks nothing.
+
+```rust
+fn container_opened(
+    &self,
+    host: &mut dyn ServerHost,
+    event: &mut ContainerOpenedEvent<'_>,
+) -> Flow {
+    let player = host.players().acting_player().unwrap();
+    if may_open(host, player, event.kind) { Flow::Continue } else { Flow::Cancel }
+}
+```
+
 ## The client's open menu
 
 `Host::player_container_menu(player)` reads on both sides. On a client it returns only the

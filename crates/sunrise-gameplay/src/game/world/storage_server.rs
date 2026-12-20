@@ -233,6 +233,22 @@ impl ServerGame<'_> {
         }
     }
 
+    /// A carrier transfer fence holds this container's cell, or its double
+    /// chest partner's: the block entity's container does not open while the
+    /// operation runs, with no notice and no statistic.
+    pub fn container_fenced(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        key: (i32, i32, i32),
+    ) -> bool {
+        let fences = &lp.common.lv.world.carrier_fences;
+        fences.locks_cell(&[key.0, key.1, key.2])
+            || self
+                .common
+                .chest_partner(&lp.common, key)
+                .is_some_and(|(other, _)| fences.locks_cell(&[other.0, other.1, other.2]))
+    }
+
     /// `BaseContainerBlockEntity.createMenu` (and `ChestBlock`'s provider for
     /// a double chest, which asks both halves' `canOpen`): a `lock` the opener
     /// cannot unlock refuses the menu with `sendChestLockedNotifications` -
@@ -244,17 +260,6 @@ impl ServerGame<'_> {
         key: (i32, i32, i32),
         name: &str,
     ) -> bool {
-        // A carrier transfer fence holds this cell: its block entity's
-        // container does not open while the operation runs.
-        if lp
-            .common
-            .lv
-            .world
-            .carrier_fences
-            .locks_cell(&[key.0, key.1, key.2])
-        {
-            return true;
-        }
         let Some(default_key) = sunrise_level::containers::default_name_key(name) else {
             return false;
         };
