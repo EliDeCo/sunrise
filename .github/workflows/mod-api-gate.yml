@@ -1,13 +1,14 @@
 name: mod-api-gate
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, edited]
-  pull_request_review:
-    types: [submitted, dismissed]
+  workflow_run:
+    workflows: [mod-api-gate-trigger]
+    types: [completed]
+  push:
+    branches: ['dev/*', 'nightly/*', 'release/*']
   workflow_dispatch:
     inputs:
       pr:
-        description: Pull request number to evaluate for the branch mod-API gate
+        description: Pull request number to verify
         type: string
         required: true
 defaults:
@@ -15,183 +16,61 @@ defaults:
     shell: bash
 permissions:
   contents: read
-concurrency:
-  group: mod-api-gate-pr-${{ github.event.pull_request.number || inputs.pr }}
-  cancel-in-progress: true
 env:
   SUNRISE_TELEMETRY_URL: "off"
   CARGO_INCREMENTAL: 0
 jobs:
-  resolve:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (!github.event.pull_request.draft &&
-      (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base != null) &&
-      (startsWith(github.event.pull_request.base.ref, 'dev/') ||
-      startsWith(github.event.pull_request.base.ref, 'nightly/') ||
-      startsWith(github.event.pull_request.base.ref, 'release/')))
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      active: ${{ steps.resolve.outputs.active }}
-      pr_number: ${{ steps.resolve.outputs.pr_number }}
-      base_ref: ${{ steps.resolve.outputs.base_ref }}
-      base_sha: ${{ steps.resolve.outputs.base_sha }}
-      head_sha: ${{ steps.resolve.outputs.head_sha }}
-      same_repo: ${{ steps.resolve.outputs.same_repo }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Resolve live pull request metadata
-        id: resolve
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
-          EXPECTED_BASE_REF: ${{ github.event.pull_request.base.ref }}
-          EXPECTED_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          args=(resolve-pr --repository "$GITHUB_REPOSITORY" --pr "$PR_NUMBER")
-          if [ -n "$EXPECTED_BASE_REF" ]; then args+=(--expected-base-ref "$EXPECTED_BASE_REF"); fi
-          if [ -n "$EXPECTED_BASE_SHA" ]; then args+=(--expected-base-sha "$EXPECTED_BASE_SHA"); fi
-          if [ -n "$EXPECTED_HEAD_SHA" ]; then args+=(--expected-head-sha "$EXPECTED_HEAD_SHA"); fi
-          python3 tools/ci/branch_mod_api_gate.py "${args[@]}" >> "$GITHUB_OUTPUT"
-
-  mod-api-surface:
-    needs: resolve
-    if: needs.resolve.result == 'success' && needs.resolve.outputs.active == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    outputs:
-      verdict: ${{ steps.diff.outputs.verdict }}
-      base_hash: ${{ steps.diff.outputs.base_hash }}
-      head_hash: ${{ steps.diff.outputs.head_hash }}
-      diff_sha256: ${{ steps.diff.outputs.diff_sha256 }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install Rust toolchain and runner packages
-        run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends $(grep -v '^#' tools/ci/runner-packages.txt)
-          bash tools/ci/rustup_install.sh --profile minimal
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: mod-api-gate-deps
-          save-if: false
-      - name: Compute trusted base mod-API surface diff
-        id: diff
-        env:
-          BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
-          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
-        run: python3 tools/ci/surface_report.py --trusted-base-diff "$BASE_SHA" "$HEAD_SHA" --out-dir "$RUNNER_TEMP/mod-api-gate"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: mod-api-trusted-diff
-          path: ${{ runner.temp }}/mod-api-gate/trusted-diff.json
-          retention-days: 1
-          if-no-files-found: error
-
-  mod-api-gate:
-    needs: [resolve, mod-api-surface]
-    if: always() && !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.active == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      pull-requests: read
-    steps:
-      - name: Require trusted surface diff
-        if: needs.mod-api-surface.result != 'success'
-        run: exit 1
-      - uses: actions/checkout@v4
-        with:
-          ref: main
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: actions/download-artifact@v4
-        with:
-          name: mod-api-trusted-diff
-          path: ${{ runner.temp }}/mod-api-gate
-      - name: Enforce branch mod-API gate
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
-          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
-          BASE_REF: ${{ needs.resolve.outputs.base_ref }}
-          BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
-          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
-          BASE_HASH: ${{ needs.mod-api-surface.outputs.base_hash }}
-          HEAD_HASH: ${{ needs.mod-api-surface.outputs.head_hash }}
-          DIFF_SHA256: ${{ needs.mod-api-surface.outputs.diff_sha256 }}
-        run: |
-          git fetch -q --no-tags --depth 1 origin "$BASE_SHA"
-          python3 tools/ci/branch_mod_api_gate.py check \
-            --event "$EVENT" \
-            --base-ref "$BASE_REF" \
-            --pr "$PR_NUMBER" \
-            --base-sha "$BASE_SHA" \
-            --head-sha "$HEAD_SHA" \
-            --diff-json "$RUNNER_TEMP/mod-api-gate/trusted-diff.json" \
-            --expected-diff-sha256 "$DIFF_SHA256" \
-            --expected-old-hash "$BASE_HASH" \
-            --expected-new-hash "$HEAD_HASH"
-
-  mod-api-status:
-    needs: [resolve, mod-api-surface, mod-api-gate]
-    if: >-
-      always() && needs.resolve.result == 'success' && needs.resolve.outputs.active == 'true' &&
-      (github.event_name == 'workflow_dispatch' ||
-      ((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') &&
-      needs.resolve.outputs.same_repo == 'true'))
+  discover:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      statuses: write
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      prs: ${{ steps.discover.outputs.prs }}
+      has_prs: ${{ steps.discover.outputs.has_prs }}
     steps:
-      - env:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: tools/ci/
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Discover pull requests to verify
+        id: discover
+        env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
-          BASE_REF: ${{ needs.resolve.outputs.base_ref }}
-          BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
-          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
-          SURFACE_RESULT: ${{ needs.mod-api-surface.result }}
-          GATE_RESULT: ${{ needs.mod-api-gate.result }}
-          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVENT: ${{ github.event_name }}
+          PR_INPUT: ${{ inputs.pr }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          EVENT_PRS_JSON: ${{ toJSON(github.event.workflow_run.pull_requests) }}
+          PUSH_REF: ${{ github.ref }}
         run: |
-          python3 - <<'PY'
-          import json, os, urllib.request
-          passed = os.environ["SURFACE_RESULT"] == "success" and os.environ["GATE_RESULT"] == "success"
-          state = "success" if passed else "failure"
-          desc = (
-              f"PR #{os.environ['PR_NUMBER']} -> {os.environ['BASE_REF']} "
-              f"({os.environ['BASE_SHA'][:9]}..{os.environ['HEAD_SHA'][:9]}): {state}"
-          )[:140]
-          body = {"state": state, "context": "mod-api-gate", "description": desc, "target_url": os.environ["RUN"]}
-          req = urllib.request.Request(
-              f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/statuses/{os.environ['HEAD_SHA']}",
-              data=json.dumps(body).encode("utf-8"),
-              method="POST",
-              headers={
-                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
-                  "Accept": "application/vnd.github+json",
-                  "X-GitHub-Api-Version": "2022-11-28",
-              },
-          )
-          with urllib.request.urlopen(req, timeout=20):
-              pass
-          PY
+          args=(discover --repository "$GITHUB_REPOSITORY" --event "$EVENT")
+          if [ "$EVENT" = workflow_dispatch ]; then
+            args+=(--pr "$PR_INPUT")
+          elif [ "$EVENT" = workflow_run ]; then
+            args+=(--run-id "$RUN_ID" --event-prs-json "$EVENT_PRS_JSON")
+          elif [ "$EVENT" = push ]; then
+            args+=(--push-ref "$PUSH_REF")
+          fi
+          python3 tools/ci/mod_api_gate_cli.py "${args[@]}"
+
+  evaluate:
+    needs: discover
+    if: needs.discover.result == 'success' && needs.discover.outputs.has_prs == 'true'
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJson(needs.discover.outputs.prs) }}
+    uses: ./.github/workflows/mod-api-gate-pr.yml
+    with:
+      pr: ${{ matrix.pr }}

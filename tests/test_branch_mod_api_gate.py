@@ -206,19 +206,56 @@ class DiffAndOwnerUnitTests(unittest.TestCase):
             calls.append(args)
             if args == ("show", f"{BASE_SHA}:{gate.COUNCIL_PATH}"):
                 return BASE_COUNCIL
+            if args == ("show", f"{BASE_SHA}:{gate.FOUNDER_SOURCE_PATH}"):
+                raise subprocess.CalledProcessError(128, ["git", *args])
             raise AssertionError(f"unexpected git call: {args}")
 
         ids, err = gate.owner_ids_for_base(BASE_SHA, git_text)
         self.assertEqual(err, "")
         self.assertEqual(ids, frozenset({OWNER_1, OWNER_2}))
         self.assertNotIn(ATTACKER, ids)
-        self.assertEqual(calls, [("show", f"{BASE_SHA}:{gate.COUNCIL_PATH}")])
+        self.assertEqual(calls, [("show", f"{BASE_SHA}:{gate.COUNCIL_PATH}"),
+                                 ("show", f"{BASE_SHA}:{gate.FOUNDER_SOURCE_PATH}")])
         self.assertIn("invalid base commit SHA", gate.owner_ids_for_base("not-a-sha", git_text)[1])
 
         def fail_show(*_args):
             raise subprocess.CalledProcessError(128, ["git", "show"])
 
         self.assertIn("could not read", gate.owner_ids_for_base(BASE_SHA, fail_show)[1])
+
+    def test_owner_ids_for_base_adds_founder_id_from_base_only(self):
+        calls = []
+
+        def git_text(*args):
+            calls.append(args)
+            if args == ("show", f"{BASE_SHA}:{gate.COUNCIL_PATH}"):
+                return f"{OWNER_2} owner2\n"
+            if args == ("show", f"{BASE_SHA}:{gate.FOUNDER_SOURCE_PATH}"):
+                return f"# trusted base copy\nOWNER_ID: int | None = {OWNER_1}  # UMCEKO\n"
+            raise AssertionError(f"unexpected git call: {args}")
+
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("must not read checkout")):
+            ids, err = gate.owner_ids_for_base(BASE_SHA, git_text)
+        self.assertEqual(err, "")
+        self.assertEqual(ids, frozenset({OWNER_1, OWNER_2}))
+        self.assertEqual(calls, [("show", f"{BASE_SHA}:{gate.COUNCIL_PATH}"),
+                                 ("show", f"{BASE_SHA}:{gate.FOUNDER_SOURCE_PATH}")])
+
+    def test_parse_founder_id_handles_typing_comments_and_rejects_invalid(self):
+        for raw, want in (
+            (f"OWNER_ID: int | None = {OWNER_1}  # UMCEKO\n", OWNER_1),
+            ("OWNER_ID = 42\n", 42),
+            ("OWNER_ID:int|None=7 # inline\n", 7),
+            ("OWNER_ID: int | None = None\n", None),
+            ("OWNER_ID = 0\n", None),
+            ("OWNER_ID = 0123\n", None),
+            ("OWNER_ID = 'abc'\n", None),
+            ("OWNER_ID = -5\n", None),
+            (f"OWNER_ID = {OWNER_1}\nOWNER_ID = {OWNER_2}\n", None),
+            (None, None),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(gate.parse_founder_id(raw), want)
 
     def test_verify_owner_approval_records_ghost_and_dismissal_lifecycle(self):
         owners = frozenset({OWNER_1, OWNER_2})
@@ -319,7 +356,59 @@ class LoopbackApiTests(unittest.TestCase):
     def _council_git(*args):
         if args == ("show", f"{BASE_SHA}:{gate.COUNCIL_PATH}"):
             return BASE_COUNCIL
+        if args == ("show", f"{BASE_SHA}:{gate.FOUNDER_SOURCE_PATH}"):
+            raise subprocess.CalledProcessError(128, ["git", *args])
         raise AssertionError(f"unexpected git call: {args}")
+
+    def test_reviews_pagination_allows_matching_repo_id_and_rejects_mismatch(self):
+        repo_id, pr = 123456, "77"
+
+        def handler_for(next_path, page2_reviews):
+            def handler(path, base_url):
+                if path.startswith(f"/repos/{REPO}/pulls/{pr}/reviews?per_page=100"):
+                    link = f'<{base_url}{next_path}>; rel="next"'
+                    return 200, [("Content-Type", "application/json"), ("Link", link)], json.dumps(
+                        [review(OWNER_1, "owner1", "APPROVED")]).encode()
+                if path == next_path:
+                    return 200, [("Content-Type", "application/json")], json.dumps(page2_reviews).encode()
+                return 404, [], b"{}"
+            return handler
+
+        good_next = f"/repositories/{repo_id}/pulls/{pr}/reviews?per_page=100&page=2"
+        srv_ok = self.start_server(handler_for(good_next, [review(OWNER_2, "owner2", "APPROVED")]))
+        code, text = gate.enforce_branch_mod_api_gate(
+            event="pull_request", base_ref="dev/26.3", pr_number=pr, pr_head_sha=HEAD_SHA,
+            merge_head_sha=HEAD_SHA, base_sha=BASE_SHA, repository=REPO, repo_id=repo_id, token="tok",
+            diff_path=self._write_diff(DIFF_BREAKING), git_text=self._council_git, api_url=srv_ok.url,
+        )
+        self.assertEqual(code, 0, text)
+        srv_rev = self.start_server(handler_for(good_next, [review(OWNER_1, "owner1", "CHANGES_REQUESTED")]))
+        code, text = gate.enforce_branch_mod_api_gate(
+            event="pull_request", base_ref="dev/26.3", pr_number=pr, pr_head_sha=HEAD_SHA,
+            merge_head_sha=HEAD_SHA, base_sha=BASE_SHA, repository=REPO, repo_id=repo_id, token="tok",
+            diff_path=self._write_diff(DIFF_BREAKING), git_text=self._council_git, api_url=srv_rev.url,
+        )
+        self.assertEqual(code, 1, text)
+        self.assertIn("CHANGES_REQUESTED", text)
+        for bad_next in (f"/repositories/999999/pulls/{pr}/reviews?page=2",
+                         f"/repositories/{repo_id}/pulls/88/reviews?page=2"):
+            with self.subTest(bad_next=bad_next):
+                srv_bad = self.start_server(handler_for(bad_next, []))
+                code, text = gate.enforce_branch_mod_api_gate(
+                    event="pull_request", base_ref="dev/26.3", pr_number=pr, pr_head_sha=HEAD_SHA,
+                    merge_head_sha=HEAD_SHA, base_sha=BASE_SHA, repository=REPO, repo_id=repo_id, token="tok",
+                    diff_path=self._write_diff(DIFF_BREAKING), git_text=self._council_git, api_url=srv_bad.url,
+                )
+                self.assertEqual(code, 1, text)
+                self.assertIn("different path", text)
+
+    def test_reviews_same_origin_redirect_to_disallowed_path_fails_closed(self):
+        srv = self.start_server(lambda p, u: (
+            (302, [("Location", f"{u}/repos/{REPO}/pulls/88/reviews")], b"") if "/pulls/77/" in p
+            else (200, [("Content-Type", "application/json")], b"[]")))
+        with self.assertRaisesRegex(gate.ApiError, "disallowed path"):
+            gate.github_api_get(f"repos/{REPO}/pulls/77/reviews", token="tok", api_url=srv.url,
+                                paginate=True, allowed_paths=gate.review_allowed_paths(REPO, "77", 123456))
 
     def test_pagination_collects_page_two_approval_and_revocation(self):
         def page_handler(page1_reviews, page2_reviews):
@@ -425,6 +514,8 @@ class SurfaceReportIntegrationTests(unittest.TestCase):
                     return MERGE_COMMIT
                 if args == ("show", f"{BASE_SHA}:{gate.COUNCIL_PATH}"):
                     return BASE_COUNCIL
+                if args == ("show", f"{BASE_SHA}:{gate.FOUNDER_SOURCE_PATH}"):
+                    raise subprocess.CalledProcessError(128, ["git", *args])
                 raise AssertionError(f"unexpected git call (must not read head council): {args}")
 
             def fake_report(_tool, _base, _head, work, _gate_on, **_kwargs):

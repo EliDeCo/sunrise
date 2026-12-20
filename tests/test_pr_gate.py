@@ -339,21 +339,24 @@ class WorkflowTests(unittest.TestCase):
         return self.eval_job_expr(name, r"^    runs-on: \$\{\{ (.*) \}\}$", outputs, self_hosted_ci)
 
     def test_an_untrusted_head_never_gets_our_runners(self):
-        # Test both normal untrusted outputs and inconsistent routing (self_hosted=true with trusted=false).
+        # Test normal untrusted outputs, attacker hosted_label values, and inconsistent routing (self_hosted=true, trusted=false).
+        labels = ("dyna-xlarge", "dyna-large", "playsunrise-ci", "self-hosted", "boat", "boat-large", "")
         for name in ("lint", "verify", "verify-static"):
             for self_hosted, rust, forced, label, pool in itertools.product(
-                ("false", "true"), ("true", "false"), ("true", "false"), ("", "boat"), ("all", ""),
+                ("false", "true"), ("true", "false"), ("true", "false"), labels, ("all", ""),
             ):
                 outputs = {"rust_required": rust, "forced_github": forced, "hosted_label": label,
                            "self_hosted": self_hosted, "trusted": "false", "heavy": "true"}
                 with self.subTest(job=name, outputs=outputs, pool=pool):
                     runner = self.runs_on(name, outputs, pool)
-                    # verify-static, one of a contributor's two checks, never waits on a paid pool either.
-                    self.assertIn(runner, ("ubuntu-latest",) if name == "verify-static" else ("ubuntu-latest", "boat"))
+                    want = "boat-large" if name != "verify-static" and rust == "true" and label == "boat-large" else "ubuntu-latest"
+                    self.assertIn(runner, ("ubuntu-latest",) if name == "verify-static" else ("ubuntu-latest", "boat-large"))
+                    self.assertEqual(runner, want)
                     self.assertFalse(str(runner).startswith("dyna-"), runner)
                     self.assertNotIn("playsunrise-ci", str(runner))
                     kind = self.eval_job_expr(name, r"^      RUNNER_KIND: \$\{\{ (.*) \}\}$", outputs, pool)
                     self.assertNotIn(kind, ("dyna", "other"), kind)
+                    self.assertEqual(kind, "boat" if name != "verify-static" and label == "boat-large" else "github")
         # The control: the same expressions do reach our runners for a trusted head.
         trusted = {"rust_required": "true", "forced_github": "false", "hosted_label": "",
                    "self_hosted": "true", "trusted": "true", "heavy": "true"}

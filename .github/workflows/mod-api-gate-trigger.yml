@@ -1,0 +1,39 @@
+name: mod-api-gate-trigger
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  pull_request_review:
+    types: [submitted, dismissed]
+defaults:
+  run:
+    shell: bash
+permissions:
+  contents: read
+jobs:
+  signal:
+    if: >-
+      !github.event.pull_request.draft &&
+      (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base != null) &&
+      (startsWith(github.event.pull_request.base.ref, 'dev/') ||
+      startsWith(github.event.pull_request.base.ref, 'nightly/') ||
+      startsWith(github.event.pull_request.base.ref, 'release/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Record pull request number
+        run: |
+          python3 -I - <<'PY'
+          import json, os
+          from pathlib import Path
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+          pr = event["pull_request"]["number"]
+          if type(pr) is not int or pr <= 0:
+              raise SystemExit("invalid pull request number")
+          Path("pr-number.json").write_text(json.dumps({"pr": pr}) + "\n", encoding="utf-8")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mod-api-gate-pr
+          path: pr-number.json
+          retention-days: 1
+          if-no-files-found: error

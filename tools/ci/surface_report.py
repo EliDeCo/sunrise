@@ -679,16 +679,22 @@ def main(argv=None) -> int:
     parser.add_argument("--abi-only", action="store_true",
                         help="with --trees or --base: compare only the replacement ABI, exporting both trees "
                              "with the head's sunrise-stage")
-    parser.add_argument("--trusted-base-diff", nargs=2, metavar=("BASE_SHA", "HEAD_SHA"),
-                        help="export and diff BASE_SHA and HEAD_SHA using only BASE_SHA's sunrise-stage")
+    parser.add_argument("--trusted-base-diff", nargs=2, metavar=("BASE_SHA", "MERGE_SHA"),
+                        help="export and diff BASE_SHA and verified test merge MERGE_SHA using only BASE_SHA's sunrise-stage")
+    parser.add_argument("--expected-head-sha", metavar="HEAD_SHA",
+                        help="with --trusted-base-diff: expected PR head SHA (second parent of MERGE_SHA)")
     parser.add_argument("--out-dir", type=Path,
                         help="with --trusted-base-diff: directory to write trusted-diff.json")
     args = parser.parse_args(argv)
     if args.out_dir and not args.trusted_base_diff:
         parser.error("--out-dir requires --trusted-base-diff")
+    if args.expected_head_sha and not args.trusted_base_diff:
+        parser.error("--expected-head-sha requires --trusted-base-diff")
     if args.trusted_base_diff:
         if not args.out_dir:
             parser.error("--trusted-base-diff requires --out-dir")
+        if not args.expected_head_sha:
+            parser.error("--trusted-base-diff requires --expected-head-sha")
         if args.base or args.trees or args.build_tool or args.abi_only or args.build_base_tool:
             parser.error("--trusted-base-diff cannot be combined with --base, --trees, --build-tool, "
                          "--build-base-tool, or --abi-only")
@@ -702,19 +708,38 @@ def main(argv=None) -> int:
     if args.build_tool and (args.base or args.trees):
         parser.error("--build-tool only builds the tool; it goes with neither --base nor --trees")
     if args.trusted_base_diff:
-        base_sha, head_sha = args.trusted_base_diff
-        if not is_sha(base_sha) or not is_sha(head_sha):
-            text = f"Trusted surface diff: invalid commit SHA ({base_sha!r}, {head_sha!r}).\n"
+        base_sha, merge_sha = args.trusted_base_diff
+        head_sha = args.expected_head_sha
+        if not is_sha(base_sha) or not is_sha(merge_sha) or not is_sha(head_sha):
+            text = f"Trusted surface diff: invalid commit SHA ({base_sha!r}, {merge_sha!r}, {head_sha!r}).\n"
             print(text, end="")
             return 1
         with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as directory:
             work = Path(directory)
             base_dir, head_dir = work / "base", work / "head"
             try:
+                fetch_commit(merge_sha, 2)
+                parents = merge_parents(git("cat-file", "-p", merge_sha))
+            except (OSError, subprocess.CalledProcessError) as error:
+                text = f"Trusted surface diff failed to inspect merge commit {merge_sha}: {error}.\n"
+                print(text, end="")
+                if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
+                    with open(summary_path, "a") as out:
+                        out.write(summary(text))
+                return 1
+            if parents != (base_sha, head_sha):
+                text = (f"Trusted surface diff refused: merge commit {merge_sha} parents {parents!r} "
+                        f"do not match expected ({base_sha!r}, {head_sha!r}).\n")
+                print(text, end="")
+                if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
+                    with open(summary_path, "a") as out:
+                        out.write(summary(text))
+                return 1
+            try:
                 base_dir.mkdir()
                 head_dir.mkdir()
                 unpack(base_sha, base_dir)
-                unpack(head_sha, head_dir)
+                unpack(merge_sha, head_dir)
                 base_stage = base_tool(base_sha, work)
             except (OSError, RuntimeError, subprocess.CalledProcessError, KeyError, ValueError) as error:
                 text = f"Trusted surface diff failed during fetch/build: {error}.\n"

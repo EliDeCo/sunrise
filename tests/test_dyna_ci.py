@@ -351,12 +351,14 @@ class DynaRoutingTests(unittest.TestCase):
         self.assertEqual(route["env"]["EVENT"], "${{ github.event_name }}")
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", route["env"]["SAME_REPO"])
         self.assertIn("dyna_ci_route.sh", route["run"])
-        # verify is on dyna-xlarge only until sunrise#5839 brings sunrise-client's lib-test compile back under 12 GiB.
-        for name, label in (("verify", "dyna-xlarge"), ("verify-static", "dyna-medium")):
+        for name, label in (("lint", "dyna-large"), ("verify", "dyna-xlarge"), ("verify-static", "dyna-medium")):
             block = blocks[name]
             self.assertEqual(block["needs"], "changes")
-            guard = " && needs.changes.outputs.trusted == 'true'" if name == "verify" else ""
+            guard = " && needs.changes.outputs.trusted == 'true'" if name != "verify-static" else ""
             self.assertIn(f"needs.changes.outputs.self_hosted == 'true'{guard} && '{label}'", block["runs-on"])
+            self.assertIn("needs.changes.outputs.hosted_label == 'boat-large' && 'boat-large' || 'ubuntu-latest'", block["runs-on"])
+            self.assertNotIn("startsWith(needs.changes.outputs.hosted_label, 'boat')", block["env"]["RUNNER_KIND"])
+            self.assertIn("needs.changes.outputs.hosted_label == 'boat-large' && 'boat' || 'github'", block["env"]["RUNNER_KIND"])
             self.assertNotIn("secrets.", json.dumps(block))
         self.assertIn(
             "needs.changes.outputs.self_hosted == 'true' && needs.changes.outputs.trusted == 'true' && 'dyna'",
@@ -373,10 +375,12 @@ class DynaRoutingTests(unittest.TestCase):
         self.assertEqual(blocks["verify-static"]["permissions"], {"contents": "read", "pull-requests": "read"})
         self.assertNotIn("pool-watch", blocks)
         self.assertEqual(gate["permissions"], {"contents": "read"})
-        self.assertIn("edited", gate["on"]["pull_request"]["types"])
-        self.assertIn(
-            "(github.event.action != 'edited' || github.event.changes.base != null)",
+        self.assertEqual(gate["on"]["pull_request"]["types"], ["opened", "synchronize", "reopened", "ready_for_review"])
+        self.assertNotIn("edited", gate["on"]["pull_request"]["types"])
+        self.assertEqual(
             blocks["changes"]["if"],
+            "github.event_name != 'schedule' && !inputs.prepare-output-check && "
+            "(github.event_name != 'pull_request' || !github.event.pull_request.draft)",
         )
         trusted_expr = blocks["changes"]["outputs"]["trusted"]
         self.assertTrue(

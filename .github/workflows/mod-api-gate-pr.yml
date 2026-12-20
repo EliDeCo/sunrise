@@ -1,0 +1,191 @@
+name: mod-api-gate-pr
+on:
+  workflow_call:
+    inputs:
+      pr:
+        description: Canonical pull request number to verify
+        type: string
+        required: true
+defaults:
+  run:
+    shell: bash
+permissions:
+  contents: read
+env:
+  SUNRISE_TELEMETRY_URL: "off"
+  CARGO_INCREMENTAL: 0
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    outputs:
+      active: ${{ steps.resolve.outputs.active }}
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+      repo_id: ${{ steps.resolve.outputs.repo_id }}
+      base_ref: ${{ steps.resolve.outputs.base_ref }}
+      base_sha: ${{ steps.resolve.outputs.base_sha }}
+      head_sha: ${{ steps.resolve.outputs.head_sha }}
+      merge_sha: ${{ steps.resolve.outputs.merge_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: tools/ci/
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Resolve live pull request and verified test merge
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          python3 tools/ci/mod_api_gate_cli.py resolve-pr
+          --repository "$GITHUB_REPOSITORY"
+          --pr "$PR_NUMBER"
+          --invalidate-pending
+          --target-url "$RUN_URL"
+
+  mod-api-surface:
+    needs: resolve
+    if: needs.resolve.result == 'success' && needs.resolve.outputs.active == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      verdict: ${{ steps.diff.outputs.verdict }}
+      base_hash: ${{ steps.diff.outputs.base_hash }}
+      head_hash: ${{ steps.diff.outputs.head_hash }}
+      diff_sha256: ${{ steps.diff.outputs.diff_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Rust toolchain and runner packages
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends $(grep -v '^#' tools/ci/runner-packages.txt)
+          bash tools/ci/rustup_install.sh --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mod-api-gate-deps
+          save-if: false
+      - name: Compute trusted base mod-API surface diff
+        id: diff
+        env:
+          BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
+          MERGE_SHA: ${{ needs.resolve.outputs.merge_sha }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+        run: >-
+          python3 tools/ci/surface_report.py
+          --trusted-base-diff "$BASE_SHA" "$MERGE_SHA"
+          --expected-head-sha "$HEAD_SHA"
+          --out-dir "$RUNNER_TEMP/mod-api-gate"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mod-api-trusted-diff-pr-${{ inputs.pr }}
+          path: ${{ runner.temp }}/mod-api-gate/trusted-diff.json
+          retention-days: 1
+          if-no-files-found: error
+
+  mod-api-gate:
+    needs: [resolve, mod-api-surface]
+    if: always() && !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.active == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Require trusted surface diff
+        if: needs.mod-api-surface.result != 'success'
+        run: exit 1
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: mod-api-trusted-diff-pr-${{ inputs.pr }}
+          path: ${{ runner.temp }}/mod-api-gate
+      - name: Enforce branch mod-API gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          REPO_ID: ${{ needs.resolve.outputs.repo_id }}
+          BASE_REF: ${{ needs.resolve.outputs.base_ref }}
+          BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          BASE_HASH: ${{ needs.mod-api-surface.outputs.base_hash }}
+          HEAD_HASH: ${{ needs.mod-api-surface.outputs.head_hash }}
+          DIFF_SHA256: ${{ needs.mod-api-surface.outputs.diff_sha256 }}
+        run: |
+          git fetch -q --no-tags --depth 1 origin "$BASE_SHA"
+          python3 tools/ci/mod_api_gate_cli.py check \
+            --event "$EVENT" \
+            --base-ref "$BASE_REF" \
+            --pr "$PR_NUMBER" \
+            --repo-id "$REPO_ID" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --diff-json "$RUNNER_TEMP/mod-api-gate/trusted-diff.json" \
+            --expected-diff-sha256 "$DIFF_SHA256" \
+            --expected-old-hash "$BASE_HASH" \
+            --expected-new-hash "$HEAD_HASH"
+
+  mod-api-status:
+    needs: [resolve, mod-api-surface, mod-api-gate]
+    if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.active == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Re-verify live pull request and publish commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          REPO_ID: ${{ needs.resolve.outputs.repo_id }}
+          BASE_REF: ${{ needs.resolve.outputs.base_ref }}
+          BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          SURFACE_RESULT: ${{ needs.mod-api-surface.result }}
+          GATE_RESULT: ${{ needs.mod-api-gate.result }}
+          VERDICT: ${{ needs.mod-api-surface.outputs.verdict }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$SURFACE_RESULT" = success ] && [ "$GATE_RESULT" = success ]; then
+            git fetch -q --no-tags --depth 1 origin "$BASE_SHA" || true
+          fi
+          python3 tools/ci/mod_api_gate_cli.py publish-status \
+            --repository "$GITHUB_REPOSITORY" \
+            --pr "$PR_NUMBER" \
+            --repo-id "$REPO_ID" \
+            --base-ref "$BASE_REF" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --surface-result "$SURFACE_RESULT" \
+            --gate-result "$GATE_RESULT" \
+            --verdict "$VERDICT" \
+            --target-url "$RUN_URL"

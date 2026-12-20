@@ -1,7 +1,8 @@
-"""Contract, real-git council, and CLI tests for .github/workflows/mod-api-gate.yml."""
+"""Contract, real-git council/merge, and CLI tests for mod-api-gate workflows."""
 
 import contextlib
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
 import json
@@ -10,27 +11,18 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
+import zipfile
 
 from tests.git_fixture import git_in
 from tests.test_branch_mod_api_gate import (
-    ATTACKER,
-    BASE_COUNCIL,
-    DIFF_ADDITIVE,
-    DIFF_BREAKING,
-    LoopbackApiServer,
-    NEW_HASH,
-    OLD_HASH,
-    OWNER_1,
-    PR,
-    REPO,
-    ScopedOs,
-    TRUSTED_STAGE_STUB,
-    python_stub,
-    review,
+    ATTACKER, BASE_COUNCIL, DIFF_ADDITIVE, DIFF_BREAKING, NEW_HASH, OLD_HASH, OWNER_1, OWNER_2, PR, REPO,
+    ScopedOs, python_stub, review,
 )
 from tools.ci import branch_mod_api_gate as gate
+from tools.ci import mod_api_gate_cli as cli
 from tools.ci import vendored_yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,22 +32,91 @@ surface_report = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(surface_report)
 
 IDENTITY = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false")
+REPO_ID = 123456
+SURFACE_STAGE_STUB = r"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[0] == "surface":
+    items = sorted(Path(args[1], "surface.txt").read_text(encoding="utf-8").splitlines())
+    Path(args[2]).write_text(json.dumps({"hash": "-".join(items), "items": items}), encoding="utf-8")
+elif args[0] == "surface-catalogs":
+    pass
+elif args[0] == "surface-diff":
+    old = json.loads(Path(args[1]).read_text(encoding="utf-8"))
+    new = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+    old_set, new_set = set(old["items"]), set(new["items"])
+    changes = ([{"id": x, "kind": "removed", "class": "breaking"} for x in sorted(old_set - new_set)] +
+               [{"id": x, "kind": "added", "class": "additive"} for x in sorted(new_set - old_set)])
+    verdict = "breaking" if old_set - new_set else ("additive" if new_set - old_set else "identical")
+    Path(args[args.index("--json") + 1]).write_text(
+        json.dumps({"old": old["hash"], "new": new["hash"], "verdict": verdict, "changes": changes}), encoding="utf-8")
+else:
+    sys.exit(2)
+"""
+
+
+def _zip_bytes(entries: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def _commit_files(root: Path, git, msg: str, files: dict[str, str]) -> str:
+    for rel, content in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    git("add", *files.keys())
+    git(*IDENTITY, "commit", "-q", "-m", msg)
+    return git("rev-parse", "HEAD")
 
 
 def init_council_repo(root: Path) -> tuple[str, str, object]:
     git = git_in(root)
     git("init", "-q", "-b", "main")
-    council = root / ".github/council.txt"
-    council.parent.mkdir(parents=True, exist_ok=True)
-    council.write_text(BASE_COUNCIL, encoding="utf-8")
-    git("add", ".github/council.txt")
-    git(*IDENTITY, "commit", "-q", "-m", "base council")
-    base_sha = git("rev-parse", "HEAD")
-    council.write_text(f"{BASE_COUNCIL}{ATTACKER} attacker\n", encoding="utf-8")
-    git("add", ".github/council.txt")
-    git(*IDENTITY, "commit", "-q", "-m", "head adds attacker")
-    head_sha = git("rev-parse", "HEAD")
+    base_sha = _commit_files(root, git, "base council", {".github/council.txt": BASE_COUNCIL})
+    head_sha = _commit_files(root, git, "head adds attacker", {".github/council.txt": f"{BASE_COUNCIL}{ATTACKER} attacker\n"})
     return base_sha, head_sha, git
+
+
+class HttpFixture:
+    def __init__(self, handler_fn):
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _handle(self, method: str):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                status, headers, resp = handler_fn(method, self.path, self.headers, body, outer.url)
+                self.send_response(status)
+                for key, value in headers:
+                    self.send_header(key, value)
+                self.end_headers()
+                if resp is not None:
+                    self.wfile.write(resp)
+
+            def do_GET(self):
+                self._handle("GET")
+
+            def do_POST(self):
+                self._handle("POST")
+
+            def log_message(self, _fmt, *_args):
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.timeout = 5
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
 
 
 class RealGitCouncilTests(unittest.TestCase):
@@ -64,12 +125,9 @@ class RealGitCouncilTests(unittest.TestCase):
             root = Path(directory)
             base_sha, head_sha, git = init_council_repo(root)
             ids, err = gate.owner_ids_for_base(base_sha, git)
-            self.assertEqual(err, "")
-            self.assertNotIn(ATTACKER, ids)
-            self.assertIn(OWNER_1, ids)
+            self.assertEqual((err, ATTACKER in ids, OWNER_1 in ids), ("", False, True))
             diff_path = root / "diff.json"
             diff_path.write_text(json.dumps(DIFF_BREAKING), encoding="utf-8")
-
             code, text = gate.enforce_branch_mod_api_gate(
                 event="pull_request", base_ref="dev/26.3", pr_number=PR, pr_head_sha=head_sha,
                 merge_base_sha=base_sha, merge_head_sha=head_sha, base_sha=base_sha,
@@ -78,7 +136,6 @@ class RealGitCouncilTests(unittest.TestCase):
             )
             self.assertEqual(code, 1, text)
             self.assertIn("no org-owner approval", text)
-
             code, text = gate.enforce_branch_mod_api_gate(
                 event="pull_request", base_ref="dev/26.3", pr_number=PR, pr_head_sha=head_sha,
                 merge_base_sha=base_sha, merge_head_sha=head_sha, base_sha=base_sha,
@@ -86,56 +143,77 @@ class RealGitCouncilTests(unittest.TestCase):
                 api_get=lambda _p, paginate=False: [review(OWNER_1, "owner1", "APPROVED", head_sha)],
             )
             self.assertEqual(code, 0, text)
-            self.assertIn("verified", text)
 
 
 class TrustedBaseDiffCliTests(unittest.TestCase):
-    def test_trusted_base_diff_cli_writes_diff_and_github_output(self):
+    def _build_diverged_merge_repo(self, root: Path):
+        git = git_in(root)
+        git("init", "-q", "-b", "dev")
+        _commit_files(root, git, "base old", {"surface.txt": "A\n"})
+        base_old = git("rev-parse", "HEAD")
+        base_new = _commit_files(root, git, "base adds B", {"surface.txt": "A\nB\n"})
+        git("checkout", "-q", "-b", "pr", base_old)
+        pr_head = _commit_files(root, git, "pr adds C", {"pr.txt": "C\n"})
+        git("checkout", "-q", "dev")
+        git(*IDENTITY, "merge", "-q", "--no-ff", "-m", "test merge", "pr")
+        (root / "surface.txt").write_text("A\nB\nC\n", encoding="utf-8")
+        git("add", "surface.txt")
+        git(*IDENTITY, "commit", "-q", "--amend", "--no-edit")
+        merge_sha = git("rev-parse", "HEAD")
+        return git, base_new, pr_head, merge_sha
+
+    def _run_trusted_diff(self, root: Path, git, base_sha: str, merge_sha: str, expected_head: str):
+        out_dir, gh_output = root / "out", root / "github_output"
+        env = {**os.environ, "RUNNER_TEMP": str(root), "GITHUB_OUTPUT": str(gh_output),
+               "GITHUB_STEP_SUMMARY": str(root / "summary.md")}
+
+        def real_unpack(sha, target):
+            Path(target).mkdir(parents=True, exist_ok=True)
+            (Path(target) / "surface.txt").write_text(git("show", f"{sha}:surface.txt") + "\n", encoding="utf-8")
+
+        def fake_base_tool(_sha, work):
+            return [sys.executable, python_stub(work / "base_stage.py", SURFACE_STAGE_STUB)]
+
+        with (mock.patch.object(surface_report, "os", ScopedOs(env)),
+              mock.patch.object(surface_report, "ROOT", root),
+              mock.patch.object(surface_report, "git", side_effect=git),
+              mock.patch.object(surface_report, "fetch_commit", return_value=None),
+              mock.patch.object(surface_report, "unpack", side_effect=real_unpack),
+              mock.patch.object(surface_report, "base_tool", side_effect=fake_base_tool),
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            code = surface_report.main(["--trusted-base-diff", base_sha, merge_sha,
+                                        "--expected-head-sha", expected_head, "--out-dir", str(out_dir)])
+        return code, out.getvalue(), out_dir, gh_output
+
+    def test_verified_test_merge_preserves_base_additive_hook_b(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            base_sha, head_sha, _git = init_council_repo(root)
-            out_dir = root / "out"
-            gh_output = root / "github_output"
-            summary = root / "summary.md"
-            env = {
-                **os.environ,
-                "RUNNER_TEMP": str(root),
-                "GITHUB_OUTPUT": str(gh_output),
-                "GITHUB_STEP_SUMMARY": str(summary),
-            }
-
-            def fake_unpack(sha, target):
-                Path(target).mkdir(parents=True, exist_ok=True)
-                (Path(target) / "sha.txt").write_text(sha, encoding="utf-8")
-
-            def fake_base_tool(_sha, work):
-                stub = python_stub(work / "base_stage.py", TRUSTED_STAGE_STUB,
-                                   OLD_HASH=OLD_HASH, NEW_HASH=NEW_HASH, DIFF_PAYLOAD=DIFF_BREAKING)
-                return [sys.executable, stub]
-
-            with (mock.patch.object(surface_report, "os", ScopedOs(env)),
-                  mock.patch.object(surface_report, "ROOT", root),
-                  mock.patch.object(surface_report, "unpack", side_effect=fake_unpack),
-                  mock.patch.object(surface_report, "base_tool", side_effect=fake_base_tool),
-                  contextlib.redirect_stdout(io.StringIO())):
-                code = surface_report.main(["--trusted-base-diff", base_sha, head_sha, "--out-dir", str(out_dir)])
-
-            self.assertEqual(code, 0)
-            written = out_dir / "trusted-diff.json"
-            self.assertTrue(written.is_file())
+            git, base_new, pr_head, merge_sha = self._build_diverged_merge_repo(root)
+            code, out, out_dir, gh_output = self._run_trusted_diff(root, git, base_new, merge_sha, pr_head)
+            self.assertEqual(code, 0, out)
+            diff_bytes = (out_dir / "trusted-diff.json").read_bytes()
+            doc = json.loads(diff_bytes)
+            self.assertEqual(doc["verdict"], "additive")
+            self.assertEqual(doc["changes"], [{"id": "C", "kind": "added", "class": "additive"}])
             parsed = dict(line.split("=", 1) for line in gh_output.read_text(encoding="utf-8").splitlines())
-            self.assertEqual(parsed, {
-                "verdict": "breaking",
-                "base_hash": OLD_HASH,
-                "head_hash": NEW_HASH,
-                "diff_sha256": hashlib.sha256(written.read_bytes()).hexdigest(),
-            })
+            self.assertEqual(parsed, {"verdict": "additive", "base_hash": "A-B", "head_hash": "A-B-C",
+                                      "diff_sha256": hashlib.sha256(diff_bytes).hexdigest()})
 
-    def test_trusted_base_diff_cli_rejects_invalid_sha(self):
-        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as out:
-            code = surface_report.main(["--trusted-base-diff", "bad-sha", "2" * 40, "--out-dir", directory])
-        self.assertEqual(code, 1)
-        self.assertIn("invalid commit SHA", out.getvalue())
+    def test_mismatched_head_non_merge_and_invalid_sha_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git, base_new, pr_head, merge_sha = self._build_diverged_merge_repo(root)
+            code, out, _, _ = self._run_trusted_diff(root, git, base_new, merge_sha, "9" * 40)
+            self.assertEqual(code, 1)
+            self.assertIn("do not match expected", out)
+            code, out, _, _ = self._run_trusted_diff(root, git, base_new, pr_head, pr_head)
+            self.assertEqual(code, 1)
+            self.assertIn("do not match expected", out)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                code = surface_report.main(["--trusted-base-diff", "bad-sha", "2" * 40,
+                                            "--expected-head-sha", "3" * 40, "--out-dir", directory])
+            self.assertEqual(code, 1)
+            self.assertIn("invalid commit SHA", out.getvalue())
 
 
 @unittest.skipUnless(os.environ.get("SUNRISE_STAGE_TOOL"), "set SUNRISE_STAGE_TOOL to test the real classifier")
@@ -156,147 +234,259 @@ class RealStageClassifierSchemaTests(unittest.TestCase):
             verdict, breaking_ids, err = gate.read_diff_verdict(
                 diff_json, expected_old_hash="base-hash", expected_new_hash="head-hash"
             )
-            self.assertEqual(err, "")
-            self.assertEqual(verdict, "breaking")
-            self.assertEqual(breaking_ids, ["loop:entities.tick"])
+            self.assertEqual((err, verdict, breaking_ids), ("", "breaking", ["loop:entities.tick"]))
 
 
-class GateCliTests(unittest.TestCase):
-    def start_server(self, handler_fn) -> LoopbackApiServer:
-        srv = LoopbackApiServer(handler_fn)
+class ModApiGateCliTests(unittest.TestCase):
+    def start_http(self, handler_fn) -> HttpFixture:
+        srv = HttpFixture(handler_fn)
         self.addCleanup(srv.close)
         return srv
 
-    def pr_payload(self, *, state="open", base_ref="dev/26.3", base_sha="1" * 40, head_sha="2" * 40, head_repo=REPO):
-        return {
-            "state": state,
-            "base": {"ref": base_ref, "sha": base_sha, "repo": {"full_name": REPO}},
-            "head": {"sha": head_sha, "repo": {"full_name": head_repo}},
-        }
+    @staticmethod
+    def pr_obj(*, state="open", base_ref="dev/26.3", base_sha="1" * 40, head_sha="2" * 40,
+               mergeable=True, merge_sha="3" * 40):
+        return {"state": state, "mergeable": mergeable, "merge_commit_sha": merge_sha,
+                "base": {"ref": base_ref, "sha": base_sha, "repo": {"full_name": REPO, "id": REPO_ID}},
+                "head": {"sha": head_sha, "repo": {"full_name": "fork/sunrise"}}}
 
-    def test_resolve_pr_cli(self):
-        base_sha, head_sha = "1" * 40, "2" * 40
-        cases = (
-            ("protected open", 200, json.dumps(self.pr_payload()).encode(), [], 0, "active=true"),
-            ("main open", 200, json.dumps(self.pr_payload(base_ref="main")).encode(), [], 0, "active=false"),
-            ("closed pr", 200, json.dumps(self.pr_payload(state="closed")).encode(), [], 1, "not open"),
-            ("sha mismatch", 200, json.dumps(self.pr_payload()).encode(),
-             ["--expected-head-sha", "3" * 40], 1, "does not match expected"),
-            ("malformed json", 200, b"{not-json", [], 1, "malformed JSON"),
+    @staticmethod
+    def json_resp(obj, status=200, headers=()):
+        return status, [("Content-Type", "application/json"), *headers], json.dumps(obj).encode("utf-8")
+
+    def test_discover_dispatch_workflow_run_artifact_and_push_pagination(self):
+        self.assertEqual(cli.discover_prs(event="workflow_dispatch", repository=REPO, token="t", pr="42"), (["42"], ""))
+        self.assertIsNone(cli.discover_prs(event="workflow_dispatch", repository=REPO, token="t", pr="0")[0])
+
+        seen_dl_auth = []
+        valid_zip = _zip_bytes({"pr-number.json": b'{"pr": 42}\n'})
+
+        def artifact_server(artifacts, zip_bytes=valid_zip):
+            def handler(_m, path, headers, _b, base_url):
+                if path.startswith(f"/repos/{REPO}/actions/runs/555/artifacts"):
+                    return self.json_resp({"artifacts": artifacts})
+                if path.endswith("/zip"):
+                    return 302, [("Location", f"{base_url}/blob/art.zip")], b""
+                if path == "/blob/art.zip":
+                    seen_dl_auth.append(headers.get("Authorization"))
+                    return 200, [("Content-Type", "application/zip")], zip_bytes
+                return 404, [], b"{}"
+            return self.start_http(handler)
+
+        art = {"id": 99, "name": "mod-api-gate-pr", "expired": False,
+               "size_in_bytes": len(valid_zip), "workflow_run": {"id": 555}}
+        srv = artifact_server([art])
+        self.assertEqual(cli.discover_prs(event="workflow_run", repository=REPO, token="secret",
+                                          api_url=srv.url, run_id="555", event_prs_json="[]"), (["42"], ""))
+        self.assertEqual(seen_dl_auth, [None])
+        srv_empty = artifact_server([])
+        self.assertEqual(cli.discover_prs(event="workflow_run", repository=REPO, token="secret",
+                                          api_url=srv_empty.url, run_id="555", event_prs_json="[]"), ([], ""))
+        bad_cases = (
+            ("wrong run id", [{**art, "workflow_run": {"id": 999}}], valid_zip),
+            ("expired", [{**art, "expired": True}], valid_zip),
+            ("oversized metadata", [{**art, "size_in_bytes": cli.MAX_TRIGGER_ARCHIVE_BYTES + 1}], valid_zip),
+            ("oversized archive", [art], _zip_bytes({"pr-number.json": b" " * (cli.MAX_TRIGGER_ARCHIVE_BYTES + 5)})),
+            ("path traversal", [art], _zip_bytes({"../pr-number.json": b'{"pr": 42}'})),
+            ("duplicate key", [art], _zip_bytes({"pr-number.json": b'{"pr": 42, "pr": 43}'})),
         )
-        for label, status, body, extra, want_code, needle in cases:
+        for label, artifacts, payload in bad_cases:
             with self.subTest(label=label):
-                srv = self.start_server(lambda _p, _u, s=status, b=body: (s, [("Content-Type", "application/json")], b))
-                env = {**os.environ, "GH_TOKEN": "tok"}
-                with (mock.patch.object(gate, "os", ScopedOs(env)),
-                      contextlib.redirect_stdout(io.StringIO()) as out,
-                      contextlib.redirect_stderr(io.StringIO()) as err):
-                    code = gate.main(["resolve-pr", "--repository", REPO, "--pr", PR, "--api-url", srv.url, *extra])
-                self.assertEqual(code, want_code, out.getvalue() + err.getvalue())
-                self.assertIn(needle, out.getvalue() if want_code == 0 else err.getvalue())
-        self.assertNotEqual(base_sha, head_sha)
+                srv_bad = artifact_server(artifacts, payload)
+                prs, err = cli.discover_prs(event="workflow_run", repository=REPO, token="secret",
+                                            api_url=srv_bad.url, run_id="555", event_prs_json="[]")
+                self.assertIsNone(prs, err)
+
+        def push_handler(_m, path, _h, _b, base_url):
+            if path == f"/repos/{REPO}":
+                return self.json_resp({"id": REPO_ID, "full_name": REPO})
+            if "page=2" in path:
+                return self.json_resp([{"number": 10, "state": "open"}])
+            if f"/repos/{REPO}/pulls?" in path:
+                link = f'<{base_url}/repos/{REPO}/pulls?state=open&base=dev%2F26.3&per_page=100&page=2>; rel="next"'
+                return self.json_resp([{"number": 42, "state": "open"}], headers=[("Link", link)])
+            return 404, [], b"{}"
+
+        srv_push = self.start_http(push_handler)
+        self.assertEqual(cli.discover_prs(event="push", repository=REPO, token="tok",
+                                          api_url=srv_push.url, push_ref="refs/heads/dev/26.3"), (["10", "42"], ""))
+
+    def test_resolve_pr_invalidate_pending_main_and_conflict(self):
+        base_sha, head_sha, merge_sha = "1" * 40, "2" * 40, "3" * 40
+        posted = []
+
+        def make_srv(pr_data, live_base=base_sha):
+            def handler(method, path, _h, body, _u):
+                if method == "POST" and path == f"/repos/{REPO}/statuses/{head_sha}":
+                    posted.append(json.loads(body))
+                    return self.json_resp({}, status=201)
+                if path == f"/repos/{REPO}/pulls/{PR}":
+                    return self.json_resp(pr_data)
+                if path == f"/repos/{REPO}/git/commits/{merge_sha}":
+                    return self.json_resp({"sha": merge_sha, "parents": [{"sha": base_sha}, {"sha": head_sha}]})
+                if path == f"/repos/{REPO}/git/ref/heads/dev%2F26.3":
+                    return self.json_resp({"ref": "refs/heads/dev/26.3", "object": {"type": "commit", "sha": live_base}})
+                return 404, [], b"{}"
+            return self.start_http(handler)
+
+        env = {**os.environ, "GH_TOKEN": "tok"}
+        srv = make_srv(self.pr_obj())
+        with mock.patch.object(cli, "os", ScopedOs(env)), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = cli.main(["resolve-pr", "--repository", REPO, "--pr", PR, "--api-url", srv.url,
+                             "--invalidate-pending", "--target-url", "https://github.com/run/1"])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("active=true", out.getvalue())
+        self.assertEqual([(p["context"], p["state"]) for p in posted], [("mod-api-gate", "pending")])
+
+        posted.clear()
+        srv_main = make_srv(self.pr_obj(base_ref="main"))
+        outputs, err = cli.resolve_pr_live(repository=REPO, pr_number=PR, token="tok", api_url=srv_main.url,
+                                           invalidate_pending=True)
+        self.assertEqual((err, outputs["active"], posted), ("", "false", []))
+
+        srv_conflict = make_srv(self.pr_obj(mergeable=False, merge_sha=None))
+        with mock.patch.object(cli, "os", ScopedOs(env)), contextlib.redirect_stderr(io.StringIO()) as err_out:
+            code = cli.main(["resolve-pr", "--repository", REPO, "--pr", PR, "--api-url", srv_conflict.url,
+                             "--invalidate-pending"])
+        self.assertEqual(code, 1)
+        self.assertIn("conflicts with live base", err_out.getvalue())
+        self.assertEqual([p["state"] for p in posted], ["pending", "failure"])
+
+    def test_publish_status_revocation_retargeting_and_base_move(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base_sha, head_sha, git = init_council_repo(root)
+            merge_sha = "3" * 40
+            state = {"base_ref": "dev/26.3", "live_base": base_sha,
+                     "reviews": [review(OWNER_1, "owner1", "APPROVED", head_sha)], "posted": []}
+
+            def handler(method, path, _h, body, _u):
+                if method == "POST" and path == f"/repos/{REPO}/statuses/{head_sha}":
+                    state["posted"].append(json.loads(body))
+                    return self.json_resp({}, status=201)
+                if path == f"/repos/{REPO}/pulls/{PR}":
+                    return self.json_resp(self.pr_obj(base_ref=state["base_ref"], base_sha=base_sha,
+                                                      head_sha=head_sha, merge_sha=merge_sha))
+                if path == f"/repos/{REPO}/git/commits/{merge_sha}":
+                    return self.json_resp({"sha": merge_sha, "parents": [{"sha": base_sha}, {"sha": head_sha}]})
+                if path == f"/repos/{REPO}/git/ref/heads/dev%2F26.3":
+                    return self.json_resp({"ref": "refs/heads/dev/26.3",
+                                           "object": {"type": "commit", "sha": state["live_base"]}})
+                if path.startswith(f"/repos/{REPO}/pulls/{PR}/reviews"):
+                    return self.json_resp(state["reviews"])
+                return 404, [], b"{}"
+
+            srv = self.start_http(handler)
+            pub = lambda: cli.publish_status(
+                repository=REPO, pr_number=PR, repo_id=REPO_ID, base_ref="dev/26.3", base_sha=base_sha,
+                head_sha=head_sha, surface_result="success", gate_result="success", verdict="breaking",
+                target_url="https://github.com/run/2", token="tok", git_text=git, api_url=srv.url)
+
+            self.assertEqual(pub()[0], 0)
+            self.assertEqual(state["posted"][-1]["state"], "success")
+            # Fork review dismissed -> invalidate-pending -> publish-status refuses success.
+            state["reviews"] = [review(OWNER_1, "owner1", "DISMISSED", head_sha)]
+            cli.resolve_pr_live(repository=REPO, pr_number=PR, token="tok", api_url=srv.url, invalidate_pending=True)
+            self.assertEqual(state["posted"][-1]["state"], "pending")
+            self.assertEqual(pub()[0], 1)
+            self.assertEqual(state["posted"][-1]["state"], "failure")
+            # Retargeting mid-run -> failure.
+            state["reviews"] = [review(OWNER_1, "owner1", "APPROVED", head_sha)]
+            state["base_ref"] = "release/26.3"
+            self.assertEqual(pub()[0], 1)
+            self.assertEqual(state["posted"][-1]["state"], "failure")
+            # Base branch moved mid-run -> failure.
+            state["base_ref"], state["live_base"] = "dev/26.3", "4" * 40
+            self.assertEqual(pub()[0], 1)
+            self.assertEqual(state["posted"][-1]["state"], "failure")
+            # Mid-run CHANGES_REQUESTED revocation -> failure.
+            state["live_base"] = base_sha
+            state["reviews"].append(review(OWNER_2, "owner2", "CHANGES_REQUESTED", head_sha))
+            self.assertEqual(pub()[0], 1)
+            self.assertEqual(state["posted"][-1]["state"], "failure")
 
     def test_check_cli_enforces_digest_and_approval(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             base_sha, head_sha, _git = init_council_repo(root)
-            add_path = root / "add.json"
             add_bytes = json.dumps(DIFF_ADDITIVE).encode("utf-8")
-            add_path.write_bytes(add_bytes)
+            (root / "add.json").write_bytes(add_bytes)
             add_sha = hashlib.sha256(add_bytes).hexdigest()
-
-            brk_path = root / "brk.json"
             brk_bytes = json.dumps(DIFF_BREAKING).encode("utf-8")
-            brk_path.write_bytes(brk_bytes)
+            (root / "brk.json").write_bytes(brk_bytes)
             brk_sha = hashlib.sha256(brk_bytes).hexdigest()
-
-            srv = self.start_server(lambda _p, _u: (
-                200, [("Content-Type", "application/json")],
-                json.dumps([review(OWNER_1, "owner1", "APPROVED", head_sha)]).encode("utf-8"),
-            ))
+            (root / "tampered.json").write_bytes(add_bytes + b" ")
+            srv = self.start_http(lambda _m, _p, _h, _b, _u: self.json_resp(
+                [review(OWNER_1, "owner1", "APPROVED", head_sha)]))
             env = {**os.environ, "GH_TOKEN": "tok", "GITHUB_STEP_SUMMARY": str(root / "summary.md")}
-            with mock.patch.object(gate, "_ROOT", root), mock.patch.object(gate, "os", ScopedOs(env)):
-                with contextlib.redirect_stdout(io.StringIO()) as out:
-                    code = gate.main([
-                        "check", "--event", "pull_request", "--base-ref", "dev/26.3", "--pr", PR,
-                        "--base-sha", base_sha, "--head-sha", head_sha, "--repository", REPO,
-                        "--api-url", srv.url, "--diff-json", str(add_path),
-                        "--expected-diff-sha256", add_sha,
-                        "--expected-old-hash", OLD_HASH, "--expected-new-hash", NEW_HASH,
-                    ])
-                self.assertEqual(code, 0, out.getvalue())
-
-                with contextlib.redirect_stdout(io.StringIO()) as out:
-                    code = gate.main([
-                        "check", "--event", "pull_request", "--base-ref", "dev/26.3", "--pr", PR,
-                        "--base-sha", base_sha, "--head-sha", head_sha, "--repository", REPO,
-                        "--api-url", srv.url, "--diff-json", str(brk_path),
-                        "--expected-diff-sha256", brk_sha,
-                        "--expected-old-hash", OLD_HASH, "--expected-new-hash", NEW_HASH,
-                    ])
-                self.assertEqual(code, 0, out.getvalue())
-
-                tampered = root / "tampered.json"
-                tampered.write_bytes(add_bytes + b" ")
-                with contextlib.redirect_stdout(io.StringIO()) as out:
-                    code = gate.main([
-                        "check", "--event", "pull_request", "--base-ref", "dev/26.3", "--pr", PR,
-                        "--base-sha", base_sha, "--head-sha", head_sha, "--repository", REPO,
-                        "--api-url", srv.url, "--diff-json", str(tampered),
-                        "--expected-diff-sha256", add_sha,
-                    ])
-                self.assertEqual(code, 1, out.getvalue())
-                self.assertIn("SHA-256 mismatch", out.getvalue())
+            base_args = ["check", "--event", "workflow_run", "--base-ref", "dev/26.3", "--pr", PR,
+                         "--repo-id", str(REPO_ID), "--base-sha", base_sha, "--head-sha", head_sha,
+                         "--repository", REPO, "--api-url", srv.url]
+            with mock.patch.object(cli, "_ROOT", root), mock.patch.object(cli, "os", ScopedOs(env)):
+                for path, digest, extra, want in (
+                    ("add.json", add_sha, ["--expected-old-hash", OLD_HASH, "--expected-new-hash", NEW_HASH], 0),
+                    ("brk.json", brk_sha, ["--expected-old-hash", OLD_HASH, "--expected-new-hash", NEW_HASH], 0),
+                    ("tampered.json", add_sha, [], 1),
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()) as out:
+                        code = cli.main([*base_args, "--diff-json", str(root / path),
+                                         "--expected-diff-sha256", digest, *extra])
+                    self.assertEqual(code, want, out.getvalue())
+                    if want == 1:
+                        self.assertIn("SHA-256 mismatch", out.getvalue())
 
 
 class ModApiGateWorkflowContractTests(unittest.TestCase):
-    def setUp(self):
-        self.doc = yaml.load((ROOT / ".github/workflows/mod-api-gate.yml").read_text(encoding="utf-8"),
-                             Loader=yaml.BaseLoader)
-        self.jobs = self.doc["jobs"]
+    def _load(self, name: str):
+        return yaml.load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
-    def test_triggers_runners_and_pinned_checkouts(self):
-        triggers = self.doc["on"]
-        self.assertIn("edited", triggers["pull_request"]["types"])
-        self.assertEqual(triggers["pull_request_review"]["types"], ["submitted", "dismissed"])
-        self.assertIn("workflow_dispatch", triggers)
-        self.assertEqual(self.doc["permissions"], {"contents": "read"})
-        for name, job in self.jobs.items():
+    def test_trigger_workflow_is_minimal_and_has_no_concurrency_or_checkout(self):
+        doc = self._load("mod-api-gate-trigger.yml")
+        self.assertIn("edited", doc["on"]["pull_request"]["types"])
+        self.assertEqual(doc["on"]["pull_request_review"]["types"], ["submitted", "dismissed"])
+        self.assertNotIn("concurrency", doc)
+        self.assertEqual(doc["permissions"], {"contents": "read"})
+        signal = doc["jobs"]["signal"]
+        self.assertNotIn("concurrency", signal)
+        self.assertIn("github.event.changes.base != null", signal["if"])
+        self.assertEqual(signal["runs-on"], "ubuntu-latest")
+        self.assertFalse(any(s.get("uses", "").startswith("actions/checkout") for s in signal["steps"]))
+
+    def test_orchestrator_workflow_only_uses_trusted_default_branch_events(self):
+        doc = self._load("mod-api-gate.yml")
+        self.assertEqual(set(doc["on"]), {"workflow_run", "push", "workflow_dispatch"})
+        self.assertEqual(doc["on"]["workflow_run"]["workflows"], ["mod-api-gate-trigger"])
+        self.assertEqual(doc["on"]["push"]["branches"], ["dev/*", "nightly/*", "release/*"])
+        evaluate = doc["jobs"]["evaluate"]
+        self.assertEqual(evaluate["uses"], "./.github/workflows/mod-api-gate-pr.yml")
+        self.assertEqual(evaluate["strategy"]["matrix"]["pr"], "${{ fromJson(needs.discover.outputs.prs) }}")
+
+    def test_reusable_pr_workflow_enforces_privilege_and_checkout_boundaries(self):
+        doc = self._load("mod-api-gate-pr.yml")
+        self.assertEqual(set(doc["on"]), {"workflow_call"})
+        jobs = doc["jobs"]
+        for name, job in jobs.items():
             with self.subTest(job=name):
                 self.assertEqual(job["runs-on"], "ubuntu-latest")
                 for step in job.get("steps", []):
                     if step.get("uses") == "actions/checkout@v4":
-                        self.assertEqual(step["with"]["ref"], "main")
+                        self.assertEqual(step["with"]["ref"], "${{ github.event.repository.default_branch }}")
                         self.assertEqual(step["with"]["persist-credentials"], "false")
-
-    def test_surface_job_has_no_extra_permissions_or_token(self):
-        surface = self.jobs["mod-api-surface"]
+        surface = jobs["mod-api-surface"]
         self.assertNotIn("permissions", surface)
         for step in surface["steps"]:
             self.assertNotIn("GH_TOKEN", step.get("env", {}))
             self.assertNotIn("GH_TOKEN", step.get("run", ""))
-
-    def test_gate_job_reads_reviews_fails_closed_and_runs_no_cargo(self):
-        gate_job = self.jobs["mod-api-gate"]
+        gate_job = jobs["mod-api-gate"]
         self.assertEqual(gate_job["permissions"], {"contents": "read", "pull-requests": "read"})
-        first = gate_job["steps"][0]
-        self.assertIn("needs.mod-api-surface.result != 'success'", first["if"])
-        self.assertEqual(first["run"], "exit 1")
+        self.assertIn("needs.mod-api-surface.result != 'success'", gate_job["steps"][0]["if"])
+        self.assertEqual(gate_job["steps"][0]["run"], "exit 1")
         for step in gate_job["steps"]:
             self.assertNotIn("cargo", step.get("run", ""))
-
-    def test_status_job_has_no_checkout_and_posts_bound_context(self):
-        status = self.jobs["mod-api-status"]
-        self.assertEqual(status["permissions"], {"statuses": "write"})
-        self.assertFalse(any(step.get("uses", "").startswith("actions/checkout") for step in status["steps"]))
-        step = status["steps"][0]
-        for key in ("PR_NUMBER", "BASE_REF", "BASE_SHA", "HEAD_SHA"):
-            self.assertIn(key, step["env"])
-        self.assertIn('"context": "mod-api-gate"', step["run"])
-        self.assertIn("PR #{os.environ['PR_NUMBER']}", step["run"])
-        self.assertIn("os.environ['BASE_REF']", step["run"])
-        self.assertIn("os.environ['BASE_SHA']", step["run"])
-        self.assertIn("os.environ['HEAD_SHA']", step["run"])
+        status = jobs["mod-api-status"]
+        self.assertIn("always()", status["if"])
+        self.assertEqual(status["permissions"], {"contents": "read", "pull-requests": "read", "statuses": "write"})
+        self.assertIn("mod_api_gate_cli.py publish-status", status["steps"][-1]["run"])
 
 
 if __name__ == "__main__":
