@@ -72,10 +72,8 @@ pub(in crate::game::server_side) trait ServerEntity: Entity {
     #[allow(dead_code)]
     const SERIALIZES_ATTACHMENTS: bool = false;
     /// The entity type's registry key, written once at construction into the entity's base kind.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by typed entity hooks and tick walk")
-    )]
+    // Not `expect`: the staged SDK build makes this trait public, where the lint never fires.
+    #[allow(dead_code, reason = "consumed by typed entity hooks and tick walk")]
     fn type_key(&self) -> mod_api::EntityTypeKey;
     /// Saves entity `index` of this kind into its chunk's entity list: the
     /// chunk and the NBT when it lies in `keys` and is saved with its chunk.
