@@ -31,6 +31,7 @@ jobs:
     outputs:
       prs: ${{ steps.discover.outputs.prs }}
       has_prs: ${{ steps.discover.outputs.has_prs }}
+      ref_ok: ${{ steps.discover.outputs.ref_ok }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,16 +47,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           PR_INPUT: ${{ inputs.pr }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           EVENT_PRS_JSON: ${{ toJSON(github.event.workflow_run.pull_requests) }}
           RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           args=(discover --repository "$GITHUB_REPOSITORY" --event "$EVENT")
           if [ "$EVENT" = workflow_dispatch ]; then
-            args+=(--pr "$PR_INPUT")
+            args+=(--pr "$PR_INPUT" --github-ref "$GITHUB_REF" --default-branch "$DEFAULT_BRANCH")
           elif [ "$EVENT" = workflow_run ]; then
-            args+=(--run-id "$RUN_ID" --event-prs-json "$EVENT_PRS_JSON" --run-conclusion "$RUN_CONCLUSION" --run-head-sha "$RUN_HEAD_SHA")
+            args+=(--run-id "$RUN_ID" --event-prs-json "$EVENT_PRS_JSON" --run-conclusion "$RUN_CONCLUSION" --run-head-sha "$RUN_HEAD_SHA" --run-event "$RUN_EVENT" --run-head-branch "$RUN_HEAD_BRANCH")
           fi
           python3 tools/ci/mod_api_gate_cli.py "${args[@]}"
 
@@ -64,6 +68,7 @@ jobs:
     if: >-
       needs.discover.result == 'success' &&
       needs.discover.outputs.has_prs == 'true' &&
+      needs.discover.outputs.ref_ok == 'true' &&
       (github.event_name != 'workflow_dispatch' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     permissions:
       contents: read
@@ -76,3 +81,4 @@ jobs:
     uses: ./.github/workflows/mod-api-gate-pr.yml
     with:
       pr: ${{ matrix.pr }}
+      reconcile: ${{ github.event_name == 'schedule' }}

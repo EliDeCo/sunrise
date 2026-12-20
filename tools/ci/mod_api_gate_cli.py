@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import argparse, inspect, io, json, os, re, subprocess, sys, time, urllib.parse, zipfile
+import argparse, hashlib, inspect, io, json, os, re, subprocess, sys, time, urllib.parse, zipfile
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -33,7 +33,9 @@ def _valid_base_ref(base_ref: object) -> bool:
 def status_context(base_ref: str) -> str:
     if not is_protected_mod_api_branch(base_ref) or not _valid_base_ref(branch := base_ref.removeprefix("refs/heads/")):
         raise ValueError(f"invalid protected mod-API base branch: {base_ref!r}")
-    return f"{STATUS_CONTEXT_PREFIX}/{branch}"
+    if branch.isascii() and branch == branch.lower() and "#" not in branch:
+        return f"{STATUS_CONTEXT_PREFIX}/{branch}"
+    return f"{STATUS_CONTEXT_PREFIX}/{branch}#{hashlib.sha256(branch.encode('utf-8')).hexdigest()[:12]}"
 
 def _valid_target_url(value: str) -> str:
     if not isinstance(value, str) or not value or _has_ctl(value):
@@ -167,23 +169,34 @@ def _open_protected_prs(fetch, repository: str, *, token: str, api_url: str, api
 
 def discover_prs(*, event: str, repository: str, token: str, api_url: str = "https://api.github.com",
                  pr: str = "", run_id: str = "", event_prs_json: str = "", push_ref: str = "",
-                 run_conclusion: str = "", run_head_sha: str = "", max_prs: int = MAX_DISCOVERED_PRS,
-                 api_get=None, download_bytes=None) -> tuple[list[str] | None, str]:
+                 run_conclusion: str = "", run_head_sha: str = "", run_event: str = "",
+                 run_head_branch: str = "", github_ref: str = "", default_branch: str = "",
+                 max_prs: int = MAX_DISCOVERED_PRS, api_get=None, download_bytes=None) -> tuple[list[str] | None, str]:
     if not isinstance(repository, str) or not _REPO_RE.fullmatch(repository):
         return None, f"invalid repository name: {repository!r}"
     if type(max_prs) is not int or max_prs < 1:
         return None, f"invalid max_prs: {max_prs!r}"
     if event == "workflow_dispatch":
+        if (not isinstance(github_ref, str) or not github_ref or not isinstance(default_branch, str)
+                or not default_branch or not _valid_base_ref(default_branch)
+                or github_ref != f"refs/heads/{default_branch}"):
+            return None, f"workflow_dispatch refused on non-default ref {github_ref!r} (expected refs/heads/{default_branch!r})"
         return ([pr], "") if is_pr_number(pr) else (None, f"invalid pull request number: {pr!r}")
     fetch = _make_fetch(token, api_url, api_get)
     if event == "schedule":
         all_prs, _, err = _open_protected_prs(fetch, repository, token=token, api_url=api_url, api_get=api_get)
         return (None, err) if all_prs is None else _cap_prs(all_prs, max_prs)
     if event == "workflow_run":
-        found_event, err = _parse_event_prs(event_prs_json, max_prs)
-        if found_event is None or found_event:
-            return found_event, err
+        if run_event != "push":
+            found_event, err = _parse_event_prs(event_prs_json, max_prs)
+            if found_event is None or found_event:
+                return found_event, err
         if run_conclusion and run_conclusion != "success":
+            if run_event == "push":
+                if is_protected_mod_api_branch(run_head_branch) and _valid_base_ref(branch := run_head_branch.removeprefix("refs/heads/")):
+                    return _open_prs_for_branch(fetch, repository, branch, token=token, api_url=api_url, api_get=api_get, max_prs=max_prs)
+                all_prs, _, err = _open_protected_prs(fetch, repository, token=token, api_url=api_url, api_get=api_get)
+                return (None, err) if all_prs is None else _cap_prs(all_prs, max_prs)
             all_prs, matched, err = _open_protected_prs(
                 fetch, repository, token=token, api_url=api_url, api_get=api_get,
                 match_head_sha=run_head_sha if is_sha(run_head_sha) else None)
@@ -262,9 +275,25 @@ def _open_sibling_prs(fetch, repository: str, repo_id: int, base_ref: str, head_
         raise ApiError(f"PR #{pr_number} not present in live open PR listing for {base_ref}")
     return [str(n) for n in sorted(matching) if str(n) != pr_number]
 
+def _status_description(description: str) -> str:
+    return " ".join(description.split())[:140]
+
+def _status_unchanged(fetch, repository: str, head_sha: str, ctx: str, state: str, desc: str) -> bool:
+    try:
+        combined = fetch(f"repos/{repository}/commits/{head_sha}/status", paginate=False)
+    except ApiError:
+        return False
+    if not isinstance(combined, dict) or not isinstance(statuses := combined.get("statuses"), list):
+        return False
+    ctx_fold = ctx.casefold()
+    for entry in statuses:
+        if isinstance(entry, dict) and isinstance(entry_ctx := entry.get("context"), str) and entry_ctx.casefold() == ctx_fold:
+            return entry.get("state") == state and entry.get("description") == desc
+    return False
+
 def _post_status(repository: str, head_sha: str, context: str, state: str, description: str, target_url: str,
                  *, token: str, api_url: str, api_post=None) -> None:
-    body: dict[str, object] = {"state": state, "context": context, "description": " ".join(description.split())[:140]}
+    body: dict[str, object] = {"state": state, "context": context, "description": _status_description(description)}
     if valid_url := _valid_target_url(target_url):
         body["target_url"] = valid_url
     (api_post or (lambda p, b: github_api_post(p, b, token=token, api_url=api_url)))(f"repos/{repository}/statuses/{head_sha}", body)
@@ -342,7 +371,8 @@ def resolve_pr_live(*, repository: str, pr_number: str, token: str, api_url: str
 
 def publish_status(*, repository: str, pr_number: str, repo_id: int, base_ref: str, base_sha: str, head_sha: str,
                    surface_result: str, gate_result: str, verdict: str, target_url: str, token: str,
-                   git_text, api_url: str = "https://api.github.com", api_get=None, api_post=None) -> tuple[int, str]:
+                   git_text, api_url: str = "https://api.github.com", skip_if_unchanged: bool = False,
+                   api_get=None, api_post=None) -> tuple[int, str]:
     if err := check_repo_and_pr(repository, pr_number):
         return 1, err
     if not is_valid_repo_id(repo_id) or not is_sha(base_sha) or not is_sha(head_sha):
@@ -387,8 +417,11 @@ def publish_status(*, repository: str, pr_number: str, repo_id: int, base_ref: s
             except ApiError as error:
                 passed, downgraded, reason = False, True, f"live re-verification failed: {error}"
     state = "success" if passed else "failure"
-    desc = (f"PR #{pr_number} -> {base_ref} ({base_sha[:9]}..{head_sha[:9]}): {verdict}" if passed
-            else f"PR #{pr_number} -> {base_ref}: {reason or f'surface={surface_result}, gate={gate_result}'}")
+    desc = _status_description(
+        f"PR #{pr_number} -> {base_ref} ({base_sha[:9]}..{head_sha[:9]}): {verdict}" if passed
+        else f"PR #{pr_number} -> {base_ref}: {reason or f'surface={surface_result}, gate={gate_result}'}")
+    if skip_if_unchanged and _status_unchanged(fetch, repository, head_sha, ctx, state, desc):
+        return (1 if downgraded else 0), f"Unchanged {ctx}={state} on {head_sha[:12]} ({desc}); skipped status write.\n"
     try:
         _post_status(repository, head_sha, ctx, state, desc, target_url, token=token, api_url=api_url, api_post=api_post)
     except ApiError as error:
@@ -417,7 +450,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     p_disc, p_res, p_chk, p_pub = (sub.add_parser(n) for n in ("discover", "resolve-pr", "check", "publish-status"))
     p_disc.add_argument("--event", required=True)
-    for flag in ("--pr", "--run-id", "--event-prs-json", "--push-ref", "--run-conclusion", "--run-head-sha"):
+    for flag in ("--pr", "--run-id", "--event-prs-json", "--push-ref", "--run-conclusion", "--run-head-sha",
+                 "--run-event", "--run-head-branch", "--github-ref", "--default-branch"):
         p_disc.add_argument(flag, default="")
     p_disc.add_argument("--max-prs", type=int, default=MAX_DISCOVERED_PRS)
     p_res.add_argument("--pr", required=True)
@@ -430,6 +464,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--expected-new-hash", default=None)
     for flag in ("--pr", "--repo-id", "--base-ref", "--base-sha", "--head-sha", "--surface-result", "--gate-result", "--verdict", "--target-url"):
         p_pub.add_argument(flag, required=True)
+    p_pub.add_argument("--skip-if-unchanged", action="store_true")
     for sp in (p_disc, p_res, p_chk, p_pub):
         sp.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""))
         sp.add_argument("--api-url", default=os.environ.get("GITHUB_API_URL") or "https://api.github.com")
@@ -441,10 +476,12 @@ def main(argv: list[str] | None = None) -> int:
         prs, err = discover_prs(event=args.event, repository=args.repository, token=token, api_url=args.api_url,
                                 pr=args.pr, run_id=args.run_id, event_prs_json=args.event_prs_json,
                                 push_ref=args.push_ref, run_conclusion=args.run_conclusion,
-                                run_head_sha=args.run_head_sha, max_prs=args.max_prs)
+                                run_head_sha=args.run_head_sha, run_event=args.run_event,
+                                run_head_branch=args.run_head_branch, github_ref=args.github_ref,
+                                default_branch=args.default_branch, max_prs=args.max_prs)
         if prs is None:
             return print(f"::error::{err}", file=sys.stderr) or 1
-        _emit_outputs({"prs": json.dumps(prs), "has_prs": "true" if prs else "false"})
+        _emit_outputs({"prs": json.dumps(prs), "has_prs": "true" if prs else "false", "ref_ok": "true"})
         return 0
     if args.command == "resolve-pr":
         outputs, err = resolve_pr_live(repository=args.repository, pr_number=args.pr, token=token, api_url=args.api_url,
@@ -472,7 +509,8 @@ def main(argv: list[str] | None = None) -> int:
         code, text = publish_status(
             repository=args.repository, pr_number=args.pr, repo_id=repo_id, base_ref=args.base_ref, base_sha=args.base_sha,
             head_sha=args.head_sha, surface_result=args.surface_result, gate_result=args.gate_result, verdict=args.verdict,
-            target_url=args.target_url, token=token, git_text=_git_text, api_url=args.api_url)
+            target_url=args.target_url, token=token, git_text=_git_text, api_url=args.api_url,
+            skip_if_unchanged=args.skip_if_unchanged)
     if text:
         print(text, end="")
         _append_summary(text)

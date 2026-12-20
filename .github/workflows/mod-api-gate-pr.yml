@@ -6,6 +6,11 @@ on:
         description: Canonical pull request number to verify
         type: string
         required: true
+      reconcile:
+        description: Scheduled reconciliation mode (avoid redundant status writes)
+        type: boolean
+        required: false
+        default: false
 defaults:
   run:
     shell: bash
@@ -44,13 +49,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ inputs.pr }}
+          RECONCILE: ${{ inputs.reconcile }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: >-
-          python3 tools/ci/mod_api_gate_cli.py resolve-pr
-          --repository "$GITHUB_REPOSITORY"
-          --pr "$PR_NUMBER"
-          --invalidate-pending
-          --target-url "$RUN_URL"
+        run: |
+          args=(--repository "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" --target-url "$RUN_URL")
+          if [ "$RECONCILE" != true ]; then
+            args+=(--invalidate-pending)
+          fi
+          python3 tools/ci/mod_api_gate_cli.py resolve-pr "${args[@]}"
 
   mod-api-surface:
     needs: resolve
@@ -173,19 +179,24 @@ jobs:
           SURFACE_RESULT: ${{ needs.mod-api-surface.result }}
           GATE_RESULT: ${{ needs.mod-api-gate.result }}
           VERDICT: ${{ needs.mod-api-surface.outputs.verdict }}
+          RECONCILE: ${{ inputs.reconcile }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           if [ "$SURFACE_RESULT" = success ] && [ "$GATE_RESULT" = success ]; then
             git fetch -q --no-tags --depth 1 origin "$BASE_SHA" || true
           fi
-          python3 tools/ci/mod_api_gate_cli.py publish-status \
-            --repository "$GITHUB_REPOSITORY" \
-            --pr "$PR_NUMBER" \
-            --repo-id "$REPO_ID" \
-            --base-ref "$BASE_REF" \
-            --base-sha "$BASE_SHA" \
-            --head-sha "$HEAD_SHA" \
-            --surface-result "$SURFACE_RESULT" \
-            --gate-result "$GATE_RESULT" \
-            --verdict "$VERDICT" \
-            --target-url "$RUN_URL"
+          args=(
+            --repository "$GITHUB_REPOSITORY"
+            --pr "$PR_NUMBER"
+            --repo-id "$REPO_ID"
+            --base-ref "$BASE_REF"
+            --base-sha "$BASE_SHA"
+            --head-sha "$HEAD_SHA"
+            --surface-result "$SURFACE_RESULT"
+            --gate-result "$GATE_RESULT"
+            --verdict "$VERDICT"
+            --target-url "$RUN_URL")
+          if [ "$RECONCILE" = true ]; then
+            args+=(--skip-if-unchanged)
+          fi
+          python3 tools/ci/mod_api_gate_cli.py publish-status "${args[@]}"
