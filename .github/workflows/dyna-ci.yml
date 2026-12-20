@@ -14,7 +14,7 @@ on:
     branches: [main, 'dev/*', 'nightly/*', 'release/*']
   pull_request:
     # Omit `branches:` intentionally so PRs targeting main, dev/*, nightly/*, release/*, and stacked PRs all trigger.
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
@@ -69,7 +69,7 @@ jobs:
   # GitHub's external-contributor approval is the third lock.
   # A draft pull request skips every check below (they all need this job); it runs when marked ready.
   changes:
-    if: github.event_name != 'schedule' && !inputs.prepare-output-check && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    if: github.event_name != 'schedule' && !inputs.prepare-output-check && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base != null)))
     # Dyna's small runner for a gate (main, dispatches, this repository's rollups and syncs: the pull requests
     # pr_gate.py marks heavy, and checks in ci.yml skips) while the repository's switch is on, so the gate never queues
     # on GitHub's runners. Every other pull request runs this workflow on GitHub's runners, beside checks: nothing
@@ -97,7 +97,7 @@ jobs:
       pr_merge: ${{ steps.gate.outputs.pr_merge }}
       pr_base_ref: ${{ steps.gate.outputs.pr_base_ref }}
       # Whether this run's code may use our own runners: never a fork's pull request, dispatched or not.
-      trusted: ${{ steps.gate.outputs.trusted || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'true' || 'false') }}
+      trusted: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.repository && 'true' || 'false')) || steps.gate.outputs.trusted || 'true' }}
       # Off where selection needs none, and on a main push whose tree its merged head's pull_request run already
       # passed (tools/ci/gate_reuse.py): the jobs then run only what doesn't depend on them, on the small runner.
       rust_required: ${{ steps.reuse.outputs.reused == 'true' && 'false' || steps.selection.outputs.rust_required || 'true' }}
@@ -546,11 +546,8 @@ jobs:
     needs: changes
     if: ${{ always() && !cancelled() && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true') }}
     # Stopgap for sunrise#5839 on the next line: verify alone on dyna-xlarge, back to dyna-large once the gate's peak line shows the sunrise-client lib-test compile at or under 12 GiB.
-    runs-on: ${{ needs.changes.outputs.rust_required == 'false' && (needs.changes.outputs.self_hosted == 'true' && needs.changes.outputs.trusted == 'true' && 'dyna-small' || 'ubuntu-latest') || needs.changes.outputs.self_hosted == 'true' && 'dyna-xlarge' || !inputs.github-fallback && needs.changes.outputs.forced_github != 'true' && vars.SELF_HOSTED_CI == 'all' && needs.changes.outputs.trusted == 'true' && fromJSON('["self-hosted", "linux", "playsunrise-ci"]') || needs.changes.outputs.hosted_label || 'ubuntu-latest' }}
-    timeout-minutes: ${{ needs.changes.outputs.self_hosted == 'true' && 60 || 75 }}
-    permissions:
-      contents: read
-      pull-requests: read
+    runs-on: ${{ needs.changes.outputs.rust_required == 'false' && (needs.changes.outputs.self_hosted == 'true' && needs.changes.outputs.trusted == 'true' && 'dyna-small' || 'ubuntu-latest') || needs.changes.outputs.self_hosted == 'true' && needs.changes.outputs.trusted == 'true' && 'dyna-xlarge' || !inputs.github-fallback && needs.changes.outputs.forced_github != 'true' && vars.SELF_HOSTED_CI == 'all' && needs.changes.outputs.trusted == 'true' && fromJSON('["self-hosted", "linux", "playsunrise-ci"]') || needs.changes.outputs.hosted_label || 'ubuntu-latest' }}
+    timeout-minutes: ${{ needs.changes.outputs.self_hosted == 'true' && needs.changes.outputs.trusted == 'true' && 60 || 75 }}
     # GPU device tests belong in the daily on lavapipe, not in verify. Hide Vulkan and disallow GL so that
     # a stray plain GPU test fails on every runner rather than running or silently skipping.
     env:
@@ -558,7 +555,7 @@ jobs:
       VK_DRIVER_FILES: /nonexistent/no-vulkan-in-verify.json
       WGPU_BACKEND: vulkan
       SUNRISE_GPU_TESTS_REQUIRE_ADAPTER: '1'
-      RUNNER_KIND: ${{ needs.changes.outputs.self_hosted == 'true' && 'dyna' || !inputs.github-fallback && needs.changes.outputs.forced_github != 'true' && vars.SELF_HOSTED_CI == 'all' && needs.changes.outputs.trusted == 'true' && 'other' || startsWith(needs.changes.outputs.hosted_label, 'boat') && 'boat' || 'github' }}
+      RUNNER_KIND: ${{ needs.changes.outputs.self_hosted == 'true' && needs.changes.outputs.trusted == 'true' && 'dyna' || !inputs.github-fallback && needs.changes.outputs.forced_github != 'true' && vars.SELF_HOSTED_CI == 'all' && needs.changes.outputs.trusted == 'true' && 'other' || startsWith(needs.changes.outputs.hosted_label, 'boat') && 'boat' || 'github' }}
     steps:
       - name: Require successful check selection
         if: needs.changes.result != 'success' || (github.event_name == 'workflow_dispatch' && inputs.pr != '' && needs.changes.outputs.pr_merge == '')
@@ -568,6 +565,7 @@ jobs:
           # A dispatch with `pr`: that pull request's test merge with its base, as a pull_request run checks out;
           # otherwise this event's commit.
           ref: ${{ needs.changes.outputs.pr_merge }}
+          persist-credentials: false
       - uses: actions/setup-python@v5
         if: needs.changes.outputs.tooling_required != 'false' && (env.RUNNER_KIND == 'github' || env.RUNNER_KIND == 'boat')
         with:
@@ -756,10 +754,6 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           PR: ${{ inputs.pr }}
-          BASE_REF: ${{ github.base_ref || needs.changes.outputs.pr_base_ref }}
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          GH_TOKEN: ${{ github.token }}
         run: python3 tools/ci/surface_report.py
       - name: Test Rust documentation examples
         id: test_rust_documentation_examples

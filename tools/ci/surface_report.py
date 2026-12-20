@@ -42,6 +42,7 @@ from argparse import ArgumentParser
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -55,7 +56,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools import file_lock
-from tools.ci.branch_mod_api_gate import enforce_branch_mod_api_gate, is_protected_mod_api_branch
+from tools.ci.branch_mod_api_gate import (
+    enforce_branch_mod_api_gate,
+    is_protected_mod_api_branch,
+    is_sha,
+    read_diff_verdict,
+)
 from tools.ci.source_mtimes import restore_tree_mtimes
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -528,6 +534,54 @@ def compare(tool: Sequence[str], base: Path, head: Path, work: Path, gate_on: bo
     return (0 if diff.returncode == 0 else 1), scope + diff.stdout + diff.stderr
 
 
+def _surface_hash(path: Path) -> str | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8")).get("hash")
+    except (OSError, UnicodeDecodeError, ValueError, AttributeError):
+        return None
+    return value if isinstance(value, str) and value else None
+
+
+def trusted_base_diff(
+    base_stage: Sequence[str],
+    base: Path,
+    head: Path,
+    work: Path,
+    *,
+    with_internals: bool = False,
+) -> tuple[int, str, Path | None, str | None, str | None]:
+    """Export both trees and diff them using only the base commit's sunrise-stage (no candidate waivers)."""
+    base_out = work / "trusted-base.json"
+    head_out = work / "trusted-head.json"
+    diff_out = work / "trusted-diff.json"
+    catalog_flags = ["--with-internals"] if with_internals else []
+    for label, tree, output in (("base", base, base_out), ("head", head, head_out)):
+        exported = export_surface(base_stage, tree, output)
+        if exported.returncode != 0:
+            return 1, f"Trusted {label} surface export failed: {last_line(exported.stderr)}.\n", None, None, None
+        catalogs = subprocess.run(
+            [*base_stage, "surface-catalogs", str(tree), str(output), *catalog_flags],
+            capture_output=True,
+            text=True,
+            env=_tool_env(),
+        )
+        if catalogs.returncode != 0:
+            return 1, f"Trusted {label} catalog export failed: {last_line(catalogs.stderr)}.\n", None, None, None
+    diff = subprocess.run(
+        [*base_stage, "surface-diff", str(base_out), str(head_out), "--json", str(diff_out)],
+        capture_output=True,
+        text=True,
+        env=_tool_env(),
+    )
+    if diff.returncode != 0 or not diff_out.is_file():
+        return 1, f"Trusted surface diff failed: {last_line(diff.stderr)}.\n", None, None, None
+    base_hash = _surface_hash(base_out)
+    head_hash = _surface_hash(head_out)
+    if base_hash is None or head_hash is None:
+        return 1, "Trusted surface export did not record a valid surface hash.\n", None, None, None
+    return 0, diff.stdout + diff.stderr, diff_out, base_hash, head_hash
+
+
 def landed_notes(head: Path, base: Path) -> dict[str, list[str]]:
     """The new notes of `head` that carry `landed`, by merge sha. New is the reader's rule: a file name or content
     the base does not have. An unreadable note is the PR's own comparison's to report, so it is skipped here."""
@@ -625,7 +679,19 @@ def main(argv=None) -> int:
     parser.add_argument("--abi-only", action="store_true",
                         help="with --trees or --base: compare only the replacement ABI, exporting both trees "
                              "with the head's sunrise-stage")
+    parser.add_argument("--trusted-base-diff", nargs=2, metavar=("BASE_SHA", "HEAD_SHA"),
+                        help="export and diff BASE_SHA and HEAD_SHA using only BASE_SHA's sunrise-stage")
+    parser.add_argument("--out-dir", type=Path,
+                        help="with --trusted-base-diff: directory to write trusted-diff.json")
     args = parser.parse_args(argv)
+    if args.out_dir and not args.trusted_base_diff:
+        parser.error("--out-dir requires --trusted-base-diff")
+    if args.trusted_base_diff:
+        if not args.out_dir:
+            parser.error("--trusted-base-diff requires --out-dir")
+        if args.base or args.trees or args.build_tool or args.abi_only or args.build_base_tool:
+            parser.error("--trusted-base-diff cannot be combined with --base, --trees, --build-tool, "
+                         "--build-base-tool, or --abi-only")
     if args.abi_only and (args.build_tool or args.build_base_tool or args.with_internals):
         parser.error("--abi-only compares the replacement ABI alone; it goes with none of "
                      "--build-tool, --build-base-tool and --with-internals")
@@ -635,6 +701,70 @@ def main(argv=None) -> int:
         parser.error("--base and --trees both pick the base; use one")
     if args.build_tool and (args.base or args.trees):
         parser.error("--build-tool only builds the tool; it goes with neither --base nor --trees")
+    if args.trusted_base_diff:
+        base_sha, head_sha = args.trusted_base_diff
+        if not is_sha(base_sha) or not is_sha(head_sha):
+            text = f"Trusted surface diff: invalid commit SHA ({base_sha!r}, {head_sha!r}).\n"
+            print(text, end="")
+            return 1
+        with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as directory:
+            work = Path(directory)
+            base_dir, head_dir = work / "base", work / "head"
+            try:
+                base_dir.mkdir()
+                head_dir.mkdir()
+                unpack(base_sha, base_dir)
+                unpack(head_sha, head_dir)
+                base_stage = base_tool(base_sha, work)
+            except (OSError, RuntimeError, subprocess.CalledProcessError, KeyError, ValueError) as error:
+                text = f"Trusted surface diff failed during fetch/build: {error}.\n"
+                print(text, end="")
+                if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
+                    with open(summary_path, "a") as out:
+                        out.write(summary(text))
+                return 1
+            code, text, diff_path, base_hash, head_hash = trusted_base_diff(
+                base_stage, base_dir, head_dir, work, with_internals=args.with_internals
+            )
+            if code != 0 or diff_path is None or base_hash is None or head_hash is None:
+                print(text, end="")
+                if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
+                    with open(summary_path, "a") as out:
+                        out.write(summary(text))
+                return 1
+            verdict, _, diff_err = read_diff_verdict(
+                diff_path, expected_old_hash=base_hash, expected_new_hash=head_hash
+            )
+            if verdict is None:
+                err_text = f"Trusted surface diff contract check failed: {diff_err}.\n"
+                print(err_text, end="")
+                if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
+                    with open(summary_path, "a") as out:
+                        out.write(summary(err_text))
+                return 1
+            diff_bytes = diff_path.read_bytes()
+            diff_sha256 = hashlib.sha256(diff_bytes).hexdigest()
+            args.out_dir.mkdir(parents=True, exist_ok=True)
+            (args.out_dir / "trusted-diff.json").write_bytes(diff_bytes)
+            outputs = {
+                "verdict": verdict,
+                "base_hash": base_hash,
+                "head_hash": head_hash,
+                "diff_sha256": diff_sha256,
+            }
+            if any("\0" in v or "\r" in v or "\n" in v for v in outputs.values()):
+                err_text = "Trusted surface diff produced invalid output characters.\n"
+                print(err_text, end="")
+                return 1
+            if output_file := os.environ.get("GITHUB_OUTPUT"):
+                with open(output_file, "a", encoding="utf-8") as handle:
+                    for key, value in outputs.items():
+                        handle.write(f"{key}={value}\n")
+        print(text, end="")
+        if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(summary_path, "a") as out:
+                out.write(summary(text))
+        return 0
     jobs = os.environ.get("JOBS", "").split()
     if args.build_tool:
         built_at = time.monotonic()
@@ -647,14 +777,22 @@ def main(argv=None) -> int:
         return 0
     event = os.environ.get("EVENT", "")
     pr_input = os.environ.get("PR", "")
-    base_ref = os.environ.get("BASE_REF", "").strip()
+    base_ref = os.environ.get("BASE_REF")
     pr_number = os.environ.get("PR_NUMBER", "").strip() or pr_input.strip()
     pr_head_sha = os.environ.get("PR_HEAD_SHA", "").strip()
+    is_pr_run = event == "pull_request" or (event == "workflow_dispatch" and bool(pr_number))
+    if not args.trees and not args.base and "BASE_REF" in os.environ and base_ref == "" and is_pr_run:
+        text = "Branch mod-API gate: REFUSED — missing BASE_REF in pull request context.\n"
+        print(text, end="")
+        if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(summary_path, "a") as out:
+                out.write(summary(text))
+        return 1
     protected_branch = (
         not args.trees
         and not args.base
         and is_protected_mod_api_branch(base_ref)
-        and (event == "pull_request" or (event == "workflow_dispatch" and bool(pr_number)))
+        and is_pr_run
     )
     tool = [os.environ.get("SUNRISE_STAGE_TOOL") or build_tool(jobs)]
     started = time.monotonic()
@@ -680,6 +818,7 @@ def main(argv=None) -> int:
                     head_commit_text = result
                 return result
 
+            merge_base_sha: str | None = None
             merge_head_sha: str | None = None
             try:
                 # The base's tool tree and the report's last line take the commit's sha, so a ref such as
@@ -694,8 +833,8 @@ def main(argv=None) -> int:
                             except (OSError, subprocess.CalledProcessError):
                                 head_commit_text = None
                         parents = merge_parents(head_commit_text) if head_commit_text is not None else None
-                        if parents and parents[0] == sha:
-                            merge_head_sha = parents[1]
+                        if parents:
+                            merge_base_sha, merge_head_sha = parents
                     base.mkdir()
                     unpack(sha, base)
             except (OSError, subprocess.CalledProcessError, KeyError, ValueError) as error:
@@ -715,21 +854,41 @@ def main(argv=None) -> int:
                 else:
                     code, text = report(tool, base, ROOT, work, gate_on, with_internals=args.with_internals,
                                         own_base_tool=lambda: own(sha), abi=True, abi_head_tool=args.abi_head_tool)
-                    if protected_branch and (code == 0 or (work / "diff.json").is_file()):
-                        gate_code, gate_text = enforce_branch_mod_api_gate(
-                            event=event,
-                            base_ref=base_ref,
-                            pr_number=pr_number,
-                            pr_head_sha=pr_head_sha,
-                            merge_head_sha=merge_head_sha,
-                            base_sha=sha,
-                            repository=os.environ.get("GITHUB_REPOSITORY", ""),
-                            token=os.environ.get("GH_TOKEN", ""),
-                            diff_path=work / "diff.json",
-                            git_text=git,
-                            api_url=os.environ.get("GITHUB_API_URL") or "https://api.github.com",
-                        )
-                        code, text = code or gate_code, text + gate_text
+                    if protected_branch:
+                        try:
+                            base_stage = own(sha)
+                        except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+                            trusted_code, trusted_text, trusted_diff, old_hash, new_hash = (
+                                1,
+                                f"Branch mod-API gate ({base_ref}): REFUSED — base sunrise-stage build failed: {error}.\n",
+                                None,
+                                None,
+                                None,
+                            )
+                        else:
+                            trusted_code, trusted_text, trusted_diff, old_hash, new_hash = trusted_base_diff(
+                                base_stage, base, ROOT, work, with_internals=args.with_internals
+                            )
+                        if trusted_code != 0 or trusted_diff is None:
+                            code, text = 1, text + trusted_text
+                        else:
+                            gate_code, gate_text = enforce_branch_mod_api_gate(
+                                event=event,
+                                base_ref=base_ref or "",
+                                pr_number=pr_number,
+                                pr_head_sha=pr_head_sha,
+                                merge_base_sha=merge_base_sha,
+                                merge_head_sha=merge_head_sha,
+                                base_sha=sha,
+                                repository=os.environ.get("GITHUB_REPOSITORY", ""),
+                                token=os.environ.get("GH_TOKEN", ""),
+                                diff_path=trusted_diff,
+                                expected_old_hash=old_hash,
+                                expected_new_hash=new_hash,
+                                git_text=git,
+                                api_url=os.environ.get("GITHUB_API_URL") or "https://api.github.com",
+                            )
+                            code, text = code or trusted_code or gate_code, text + gate_text
                 if not args.abi_only and (shas := landed_notes(ROOT, base)):
                     landed_code, landed_text = landed_check(tool, ROOT, base, work, shas, own_tool=own)
                     code, text = code or landed_code, text + landed_text
