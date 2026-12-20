@@ -357,7 +357,7 @@ class DynaRoutingTests(unittest.TestCase):
             self.assertEqual(block["needs"], "changes")
             self.assertIn(f"needs.changes.outputs.self_hosted == 'true' && '{label}'", block["runs-on"])
             self.assertNotIn("secrets.", json.dumps(block))
-        self.assertNotIn("permissions", blocks["verify"])
+        self.assertEqual(blocks["verify"]["permissions"], {"contents": "read", "pull-requests": "read"})
         # verify-static only reads the pull request body: strictly read-only, no write privileges.
         self.assertEqual(blocks["verify-static"]["permissions"], {"contents": "read", "pull-requests": "read"})
         self.assertNotIn("pool-watch", blocks)
@@ -589,7 +589,14 @@ class DynaRoutingTests(unittest.TestCase):
         self.assertNotIn("run: python3 tools/ci/test_stage_catalog.py", commands(workflow("dyna-ci.yml")["jobs"]["verify"]))
 
     def test_the_surface_report_runs_after_the_stage_build_on_pull_requests_and_dispatches(self):
-        verify = workflow("dyna-ci.yml")["jobs"]["verify"]
+        doc = workflow("dyna-ci.yml")
+        self.assertNotIn("branches", doc["on"]["pull_request"])
+        self.assertNotIn("branches-ignore", doc["on"]["pull_request"])
+        changes = doc["jobs"]["changes"]
+        gate = next(step for step in changes["steps"] if step.get("id") == "gate")
+        self.assertEqual(gate["env"]["BASE_REF"], "${{ github.base_ref }}")
+        self.assertEqual(changes["outputs"]["pr_base_ref"], "${{ steps.gate.outputs.pr_base_ref }}")
+        verify = doc["jobs"]["verify"]
         name = "Report the mod API surface change"
         names = [step.get("name") for step in verify["steps"]]
         self.assertEqual(names.count(name), 1)
@@ -599,8 +606,10 @@ class DynaRoutingTests(unittest.TestCase):
         self.assertIn("github.event_name == 'pull_request' || inputs.pr != ''", step["if"])
         self.assertEqual(step["env"]["EVENT"], "${{ github.event_name }}")
         self.assertEqual(step["env"]["PR"], "${{ inputs.pr }}")
-        # The base is the checkout's own merge parent: the step reads no API.
-        self.assertNotIn("GH_TOKEN", step["env"])
+        self.assertEqual(step["env"]["BASE_REF"], "${{ github.base_ref || needs.changes.outputs.pr_base_ref }}")
+        self.assertEqual(step["env"]["PR_NUMBER"], "${{ github.event.pull_request.number || inputs.pr }}")
+        self.assertEqual(step["env"]["PR_HEAD_SHA"], "${{ github.event.pull_request.head.sha }}")
+        self.assertEqual(step["env"]["GH_TOKEN"], "${{ github.token }}")
         self.assertNotIn("continue-on-error", step)
         # It needs the tool the stage build puts in SUNRISE_STAGE_TOOL.
         self.assertLess(names.index("Build the source stage generator (test profile)"), names.index(name))

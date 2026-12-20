@@ -73,10 +73,22 @@ class GateTests(unittest.TestCase):
             for same, labels, branch, expected in cases:
                 with self.subTest(same=same, labels=labels, branch=branch):
                     result = pr_gate.outputs("pull_request", same, "", repository=REPO, labels=labels, head_ref=branch)
-                    self.assertEqual(result, {"heavy": expected, "pr_sha": "", "pr_merge": "", "trusted": ""})
+                    self.assertEqual(result, {"heavy": expected, "pr_sha": "", "pr_merge": "", "trusted": "",
+                                              "pr_base_ref": ""})
+            for base_ref in ("dev/26.3", "nightly/26.3", "release/26.3"):
+                for same in (True, False):
+                    with self.subTest(same=same, base_ref=base_ref):
+                        result = pr_gate.outputs("pull_request", same, "", repository=REPO, labels=[],
+                                                 head_ref="work", base_ref=base_ref)
+                        self.assertEqual(result, {"heavy": "true", "pr_sha": "", "pr_merge": "", "trusted": "",
+                                                  "pr_base_ref": ""})
+            main_pr = pr_gate.outputs("pull_request", True, "", repository=REPO, labels=[], head_ref="work",
+                                      base_ref="main")
+            self.assertEqual(main_pr, {"heavy": "false", "pr_sha": "", "pr_merge": "", "trusted": "",
+                                       "pr_base_ref": ""})
             for event in ("push", "schedule", "workflow_dispatch"):
                 self.assertEqual(pr_gate.outputs(event, False, "", repository=REPO),
-                                 {"heavy": "true", "pr_sha": "", "pr_merge": "", "trusted": ""})
+                                 {"heavy": "true", "pr_sha": "", "pr_merge": "", "trusted": "", "pr_base_ref": ""})
 
 
 class DispatchTests(unittest.TestCase):
@@ -126,9 +138,9 @@ class DispatchTests(unittest.TestCase):
                 return now
             return stdout.getvalue(), summary.read_text(encoding="utf-8"), now
 
-    def assert_selected(self, result, *, base=BASE, trusted="true", elapsed=0):
+    def assert_selected(self, result, *, base=BASE, trusted="true", base_ref="main", elapsed=0):
         output, summary, now = result
-        self.assertEqual(output, f"heavy=true\npr_sha={SHA}\npr_merge={MERGE}\ntrusted={trusted}\n")
+        self.assertEqual(output, f"heavy=true\npr_sha={SHA}\npr_merge={MERGE}\ntrusted={trusted}\npr_base_ref={base_ref}\n")
         self.assertEqual(summary, f"### Selected PR #{PR} test merge\n\n"
                                   f"- Tested base: `{base}`\n- Tested merge: `{MERGE}`\n- PR head: `{SHA}`\n")
         self.assertEqual(now, elapsed)
@@ -137,11 +149,11 @@ class DispatchTests(unittest.TestCase):
         self.assert_selected(self.replay([
             (PULL, pull(branch="release/26.3")), commit(MERGE, BASE, SHA),
             tip(BASE, branch="release/26.3", path="git/ref/heads/release%2F26.3"),
-        ]))
+        ]), base_ref="release/26.3")
         self.assert_selected(self.replay([
             (PULL, pull(head_repo="contributor/fork", head_ref="sync-upstream-7", labels=["rollup"])),
             commit(MERGE, BASE, SHA), tip(BASE),
-        ]), trusted="false")
+        ]), trusted="false", base_ref="main")
 
     def test_recorded_stale_mergeable_pr_is_refreshed_against_the_live_tip(self):
         # Run 45882409498: GitHub said mergeable=true even though the PR's .base.sha and the merge were behind.
@@ -242,7 +254,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(gate["run"], 'python3 tools/ci/pr_gate.py >> "$GITHUB_OUTPUT"')
         self.assertNotIn("continue-on-error", gate)
         self.assertEqual({name: value for name, value in changes["outputs"].items() if name.startswith("pr_")},
-                         {"pr_sha": "${{ steps.gate.outputs.pr_sha }}", "pr_merge": "${{ steps.gate.outputs.pr_merge }}"})
+                         {"pr_sha": "${{ steps.gate.outputs.pr_sha }}", "pr_merge": "${{ steps.gate.outputs.pr_merge }}",
+                          "pr_base_ref": "${{ steps.gate.outputs.pr_base_ref }}"})
         for name in ("lint", "verify", "verify-static"):
             with self.subTest(job=name):
                 steps = jobs[name]["steps"]
@@ -250,8 +263,8 @@ class WorkflowTests(unittest.TestCase):
                 self.assertGreater(steps.index(checkout), 0)
                 self.assertEqual(checkout["with"]["ref"], "${{ needs.changes.outputs.pr_merge }}")
                 self.assertNotIn("outputs.pr_sha", self.job(name))
-                # verify-static reads the live pull request body for the launcher mirror check: read scopes only.
-                if name == "verify-static":
+                # verify reads PR reviews for the branch mod-API gate; verify-static reads the PR body: read scopes only.
+                if name in ("verify", "verify-static"):
                     self.assertEqual(jobs[name]["permissions"], {"contents": "read", "pull-requests": "read"})
                 else:
                     self.assertNotIn("permissions", jobs[name])

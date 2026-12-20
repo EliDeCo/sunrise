@@ -55,6 +55,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools import file_lock
+from tools.ci.branch_mod_api_gate import enforce_branch_mod_api_gate, is_protected_mod_api_branch
 from tools.ci.source_mtimes import restore_tree_mtimes
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -81,10 +82,27 @@ def gate(config: Path) -> bool:
     return value
 
 
+_STRIPPED_TOOL_ENV = frozenset({"GH_TOKEN", "GITHUB_TOKEN"})
+
+
+def _tool_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for cargo and sunrise-stage subprocesses with API tokens stripped."""
+    env = {key: value for key, value in os.environ.items() if key not in _STRIPPED_TOOL_ENV}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def merge_parents(commit_text: str) -> tuple[str, str] | None:
+    """The (first, second) parents of a merge commit (`git cat-file -p` text), or None for any other commit."""
+    parents = [line.split()[1] for line in commit_text.splitlines() if line.startswith("parent ")]
+    return (parents[0], parents[1]) if len(parents) == 2 else None
+
+
 def merge_parent(commit_text: str) -> str | None:
     """The first parent of a merge commit (`git cat-file -p` text), or None for any other commit."""
-    parents = [line.split()[1] for line in commit_text.splitlines() if line.startswith("parent ")]
-    return parents[0] if len(parents) == 2 else None
+    parents = merge_parents(commit_text)
+    return parents[0] if parents else None
 
 
 def base_commit(event: str, pr: str, git) -> tuple[str | None, str]:
@@ -158,7 +176,7 @@ def tree_tool(tree: Path, work: Path, target: Path) -> list[str]:
     built = subprocess.run(["cargo", "build", "--locked", "--profile", "test",
                             "--bin", "sunrise-stage", "--target-dir", str(target)],
                            cwd=tree, capture_output=True, text=True,
-                           env={**os.environ, "CARGO_BUILD_BUILD_DIR": str(target)})
+                           env=_tool_env({"CARGO_BUILD_BUILD_DIR": str(target)}))
     if built.returncode != 0:
         raise RuntimeError(f"building that tree's sunrise-stage failed: {last_line(built.stderr)}")
     shutil.copy2(target / "debug" / f"sunrise-stage{suffix}", tool)
@@ -170,7 +188,7 @@ def build_tool(jobs: list[str]) -> str:
     $JOBS), as the path of the one normal executable the compiler reports; this is the only place that picks it."""
     built = subprocess.run(["cargo", "build", *jobs, "--locked", "--profile", "test", "-p", "sunrise-stage",
                             "--bin", "sunrise-stage", "--message-format=json-render-diagnostics"],
-                           cwd=ROOT, stdout=subprocess.PIPE, text=True)
+                           cwd=ROOT, stdout=subprocess.PIPE, text=True, env=_tool_env())
     if built.returncode != 0:
         raise SystemExit("building the head's sunrise-stage failed")
     artifacts = [json.loads(line) for line in built.stdout.splitlines()]
@@ -203,7 +221,8 @@ def last_line(text: str) -> str:
 
 
 def export_surface(tool: Sequence[str], tree: Path, output: Path, *flags: str) -> subprocess.CompletedProcess:
-    return subprocess.run([*tool, "surface", str(tree), str(output), *flags], capture_output=True, text=True)
+    return subprocess.run([*tool, "surface", str(tree), str(output), *flags],
+                          capture_output=True, text=True, env=_tool_env())
 
 
 def export_abi(tool: Sequence[str], tree: Path, work: Path, name: str) -> tuple[Path | None, str, bool]:
@@ -211,7 +230,7 @@ def export_abi(tool: Sequence[str], tree: Path, work: Path, name: str) -> tuple[
     folder = work / f"abi-{name}"
     folder.mkdir(parents=True, exist_ok=True)
     done = subprocess.run([*tool, "surface", str(tree), str(folder / "surface.json"), ABI_FLAG],
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, env=_tool_env())
     if done.returncode != 0:
         return None, last_line(done.stderr), "unknown option" in done.stderr
     path = folder / ABI_FILE
@@ -472,7 +491,7 @@ def report(tool: Sequence[str], base: Path, head: Path, work: Path, gate_on: boo
         catalogs_command = [*catalog_tool, "surface-catalogs", str(tree), str(output)]
         if with_internals:
             catalogs_command.append("--with-internals")
-        audited = subprocess.run(catalogs_command, capture_output=True, text=True)
+        audited = subprocess.run(catalogs_command, capture_output=True, text=True, env=_tool_env())
         if audited.returncode != 0:
             return 1, f"No surface report: could not audit the {name} catalogs ({last_line(audited.stderr)}).\n"
     code, text = compare(diff_tool, base, head, work, gate_on, with_internals=with_internals, notes=notes, landed=landed,
@@ -499,7 +518,7 @@ def compare(tool: Sequence[str], base: Path, head: Path, work: Path, gate_on: bo
         command += ["--covered-by", str(covered[0]), "--covered-base", str(covered[1])]
     if gate_on:
         command.append("--gate")
-    diff = subprocess.run(command, capture_output=True, text=True)
+    diff = subprocess.run(command, capture_output=True, text=True, env=_tool_env())
     # A base surface of another schema (one the base's own tool wrote) cannot be compared: say so, and fail.
     base_schema = f"{work / 'base.json'}: surface schema "
     if diff.returncode == 2 and base_schema in diff.stderr:
@@ -626,6 +645,17 @@ def main(argv=None) -> int:
                 environment.write(f"SUNRISE_STAGE_TOOL={tool}\n")
         print(tool)
         return 0
+    event = os.environ.get("EVENT", "")
+    pr_input = os.environ.get("PR", "")
+    base_ref = os.environ.get("BASE_REF", "").strip()
+    pr_number = os.environ.get("PR_NUMBER", "").strip() or pr_input.strip()
+    pr_head_sha = os.environ.get("PR_HEAD_SHA", "").strip()
+    protected_branch = (
+        not args.trees
+        and not args.base
+        and is_protected_mod_api_branch(base_ref)
+        and (event == "pull_request" or (event == "workflow_dispatch" and bool(pr_number)))
+    )
     tool = [os.environ.get("SUNRISE_STAGE_TOOL") or build_tool(jobs)]
     started = time.monotonic()
     gate_on = gate(ROOT / "tools/ci/surface.toml")
@@ -641,12 +671,31 @@ def main(argv=None) -> int:
                                     own_base_tool=own, abi=True, abi_head_tool=args.abi_head_tool)
         else:
             base = work / "base"
+            head_commit_text: str | None = None
+
+            def git_recording_head(*git_args: str) -> str:
+                nonlocal head_commit_text
+                result = git(*git_args)
+                if git_args == ("cat-file", "-p", "HEAD"):
+                    head_commit_text = result
+                return result
+
+            merge_head_sha: str | None = None
             try:
                 # The base's tool tree and the report's last line take the commit's sha, so a ref such as
                 # origin/main is resolved first; a full sha resolves to itself, fetched or not.
                 sha, why = (git("rev-parse", "--verify", args.base).strip(), "") if args.base else base_commit(
-                    os.environ.get("EVENT", ""), os.environ.get("PR", ""), git)
+                    event, pr_input, git_recording_head)
                 if sha:
+                    if protected_branch:
+                        if head_commit_text is None:
+                            try:
+                                head_commit_text = git("cat-file", "-p", "HEAD")
+                            except (OSError, subprocess.CalledProcessError):
+                                head_commit_text = None
+                        parents = merge_parents(head_commit_text) if head_commit_text is not None else None
+                        if parents and parents[0] == sha:
+                            merge_head_sha = parents[1]
                     base.mkdir()
                     unpack(sha, base)
             except (OSError, subprocess.CalledProcessError, KeyError, ValueError) as error:
@@ -666,13 +715,27 @@ def main(argv=None) -> int:
                 else:
                     code, text = report(tool, base, ROOT, work, gate_on, with_internals=args.with_internals,
                                         own_base_tool=lambda: own(sha), abi=True, abi_head_tool=args.abi_head_tool)
+                    if protected_branch and (code == 0 or (work / "diff.json").is_file()):
+                        gate_code, gate_text = enforce_branch_mod_api_gate(
+                            event=event,
+                            base_ref=base_ref,
+                            pr_number=pr_number,
+                            pr_head_sha=pr_head_sha,
+                            merge_head_sha=merge_head_sha,
+                            base_sha=sha,
+                            repository=os.environ.get("GITHUB_REPOSITORY", ""),
+                            token=os.environ.get("GH_TOKEN", ""),
+                            diff_path=work / "diff.json",
+                            git_text=git,
+                            api_url=os.environ.get("GITHUB_API_URL") or "https://api.github.com",
+                        )
+                        code, text = code or gate_code, text + gate_text
                 if not args.abi_only and (shas := landed_notes(ROOT, base)):
                     landed_code, landed_text = landed_check(tool, ROOT, base, work, shas, own_tool=own)
                     code, text = code or landed_code, text + landed_text
                 text += f"Base {sha}; fetch {fetched:.1f}s, total {time.monotonic() - started:.1f}s\n"
             else:
-                # CI passes without a base it can find; a base named with --base that cannot be read is an error.
-                code, text = (1 if args.base else 0), f"No surface report: {why}.\n"
+                code, text = (1 if (args.base or protected_branch) else 0), f"No surface report: {why}.\n"
     print(text, end="")
     if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary_path, "a") as out:
