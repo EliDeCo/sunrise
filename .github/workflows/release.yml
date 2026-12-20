@@ -148,6 +148,7 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ needs.decide.outputs.head }}
+          FORCE: ${{ inputs.force && 'true' || 'false' }}
           URGENT: ${{ needs.decide.outputs.urgent }}
           EXCEPTION: ${{ inputs.exception }}
           DAILY_RUN: ${{ inputs.daily_run }}
@@ -172,7 +173,7 @@ jobs:
               esac
             fi
           fi
-          gh workflow run nightly-build.yml --repo "$GITHUB_REPOSITORY" --ref "$ref" -f base="$HEAD_SHA" -f urgent="$URGENT" \
+          gh workflow run nightly-build.yml --repo "$GITHUB_REPOSITORY" --ref "$ref" -f base="$HEAD_SHA" -f force="$FORCE" -f urgent="$URGENT" \
             -f exception="$EXCEPTION" -f daily_run="$DAILY_RUN"
           echo "### Started \`nightly build\` on $ref for ${HEAD_SHA:0:9}" >> "$GITHUB_STEP_SUMMARY"
 

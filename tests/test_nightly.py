@@ -2436,6 +2436,16 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn("RELEASES_PAUSED", dev_step.get("env", {}))
         self.assertIn("--draft", dev_step["run"])
 
+        # F33: release.yml forwards inputs.force to nightly-build.yml so forced Nightlies work during pause
+        release_wf = self.load("release.yml")
+        release_nightly_step = release_wf["jobs"]["nightly"]["steps"][0]
+        self.assertEqual(release_nightly_step["env"].get("FORCE"), "${{ inputs.force && 'true' || 'false' }}")
+        self.assertIn('-f force="$FORCE"', release_nightly_step["run"])
+
+        # F34: pick step distinguishes explicit inputs.force from implicit dry-run FORCE
+        pick_step = next(s for s in wf["jobs"]["pick"]["steps"] if s.get("id") == "pick")
+        self.assertEqual(pick_step["env"].get("EXPLICIT_FORCE"), "${{ inputs.force && 'yes' || '' }}")
+
         # F32 runtime checks: pick(force=False), rotate(), and reserve_stable_tag() refuse RELEASES_PAUSED=1
         with mock.patch.dict(os.environ, {
             "GITHUB_REF": "refs/heads/nightly/26.3",
@@ -2443,6 +2453,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             "DRY_RUN": "false",
             "RELEASES_PAUSED": "1",
             "FORCE": "",
+            "EXPLICIT_FORCE": "",
         }, clear=False):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as cm:
@@ -2451,6 +2462,20 @@ class WorkflowPolicyTests(unittest.TestCase):
             self.assertIn("RELEASES_PAUSED", buf.getvalue())
             with self.assertRaisesRegex(SystemExit, "RELEASES_PAUSED=1"):
                 nightly.rotate()
+
+        # F34 runtime check: dry run with implicit force=True + EXPLICIT_FORCE="" emits pause warning
+        with mock.patch.dict(os.environ, {
+            "GITHUB_REF": "refs/heads/nightly/26.3",
+            "GITHUB_REPOSITORY": "sunrise-org/sunrise",
+            "DRY_RUN": "true",
+            "RELEASES_PAUSED": "1",
+            "FORCE": "yes",
+            "EXPLICIT_FORCE": "",
+        }, clear=False), mock.patch.object(nightly, "git", side_effect=RuntimeError("stop-after-warn")):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), self.assertRaisesRegex(RuntimeError, "stop-after-warn"):
+                nightly.pick(force=True)
+            self.assertIn("::warning::RELEASES_PAUSED is set", buf.getvalue())
 
         # Explicit FORCE=yes overrides RELEASES_PAUSED=1 on Nightly rotation
         with mock.patch.dict(os.environ, {

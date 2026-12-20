@@ -1204,7 +1204,8 @@ def pick(force: bool) -> None:
     repo, token = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GH_TOKEN", "")
     issue = os.environ.get("NIGHTLY_ISSUE", "")
     dry_run = os.environ.get("DRY_RUN") == "true"
-    if os.environ.get("RELEASES_PAUSED") == "1" and not force:
+    explicit_force = os.environ["EXPLICIT_FORCE"] == "yes" if "EXPLICIT_FORCE" in os.environ else force
+    if os.environ.get("RELEASES_PAUSED") == "1" and not explicit_force:
         if not dry_run:
             stop(repo, issue, "the build stopped: RELEASES_PAUSED is set (pass force=true to override for Nightly).")
         print("::warning::RELEASES_PAUSED is set: a real non-forced Nightly would stop here")

@@ -154,6 +154,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FORCE: ${{ (inputs.force || steps.mode.outputs.publish != 'true') && 'yes' || '' }}
+          EXPLICIT_FORCE: ${{ inputs.force && 'yes' || '' }}
           DRY_RUN: ${{ steps.mode.outputs.publish == 'true' && 'false' || 'true' }}
           NIGHTLY_DAILY_RUN: ${{ inputs.daily_run }}
           # A real run (a hand `-f base=<sha>` too) runs its commit's gate again if the next push cancelled it.
