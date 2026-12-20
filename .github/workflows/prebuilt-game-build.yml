@@ -112,10 +112,14 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.commit }}
       - name: Build in the runner's persistent target
-        # Use a per-leg target dir under SUNRISE_TARGET_ROOT so concurrent legs never contend on Cargo's lock.
+        # Use a per-leg and per-Minecraft-version target dir under SUNRISE_TARGET_ROOT so parallel lines stay isolated.
         if: env.CROSS == 'on'
+        env:
+          MATRIX_NAME: ${{ matrix.name }}
         run: |
-          target_dir="${SUNRISE_TARGET_ROOT:+$SUNRISE_TARGET_ROOT/sdk-${{ matrix.name }}}"
+          set -euo pipefail
+          game_version=$(python3 -c 'import pathlib, re, sys; m = re.search("^pub const VERSION_ID: [^=]+= \"([^\"]+)\";$", pathlib.Path("crates/sunrise-core/src/version.rs").read_text(encoding="utf-8"), re.M); v = m.group(1) if m else ""; sys.exit("::error::missing or invalid VERSION_ID in crates/sunrise-core/src/version.rs") if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?", v, re.ASCII) else print(v)')
+          target_dir="${SUNRISE_TARGET_ROOT:+$SUNRISE_TARGET_ROOT/sdk-${MATRIX_NAME}-${game_version}}"
           target_dir="${target_dir:-${CARGO_TARGET_DIR:?}}"
           echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
           mkdir -p "$target_dir"
@@ -167,7 +171,7 @@ jobs:
         id: game-version
         if: env.CROSS != 'on'
         run: |
-          version=$(python -c 'import pathlib, re, sys; m = re.search("^pub const VERSION_ID: [^=]+= \"([^\"]+)\";$", pathlib.Path("crates/sunrise-core/src/version.rs").read_text(encoding="utf-8"), re.M); v = m.group(1) if m else ""; sys.exit("::error::missing or invalid VERSION_ID in crates/sunrise-core/src/version.rs") if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?", v) else print(v)')
+          version=$(python -c 'import pathlib, re, sys; m = re.search("^pub const VERSION_ID: [^=]+= \"([^\"]+)\";$", pathlib.Path("crates/sunrise-core/src/version.rs").read_text(encoding="utf-8"), re.M); v = m.group(1) if m else ""; sys.exit("::error::missing or invalid VERSION_ID in crates/sunrise-core/src/version.rs") if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?", v, re.ASCII) else print(v)')
           echo "version=$version" >> "$GITHUB_OUTPUT"
       # Scoped per Minecraft target so parallel version lines keep separate warm caches without slowing Dev legs.
       - uses: Swatinem/rust-cache@v2
@@ -278,27 +282,73 @@ jobs:
       - name: A native mod with a C source builds through the mod tool
         if: inputs.c_source_test && env.CROSS != 'on' && (matrix.name == 'windows' || matrix.name == 'macos')
         run: |
+          set -euo pipefail
+          py=$(command -v python || command -v python3)
           commit=$(git rev-parse HEAD)
+          game=$("$py" -c 'import pathlib, re, sys; m = re.search("^pub const VERSION_ID: [^=]+= \"([^\"]+)\";$", pathlib.Path("crates/sunrise-core/src/version.rs").read_text(encoding="utf-8"), re.M); v = m.group(1) if m else ""; sys.exit("::error::missing or invalid VERSION_ID in crates/sunrise-core/src/version.rs") if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?", v, re.ASCII) else print(v)')
           scratch="$RUNNER_TEMP/c-source"
           rm -rf "$scratch"
           mkdir -p "$scratch/legs"
           cp -R dist "$scratch/legs/sdk-leg-${{ matrix.name }}"
-          python tools/prebuilt_game.py gather "$scratch/legs" "$scratch/release"
-          python tools/sdk_api_source.py build "$scratch/api-source"
-          python tools/sdk_api_source.py archive "$scratch/api-source" "$scratch/release/api-source.tar.xz"
-          python tools/prebuilt_game.py index "$scratch/release"
+          "$py" tools/prebuilt_game.py gather "$scratch/legs" "$scratch/release"
+          "$py" tools/sdk_api_source.py build "$scratch/api-source"
+          "$py" tools/sdk_api_source.py archive "$scratch/api-source" "$scratch/release/api-source.tar.xz"
+          "$py" tools/prebuilt_game.py index "$scratch/release"
           if [[ "$RUNNER_OS" == macOS ]]; then
             # The system openssl can reject the signer's Ed25519 pkeyutl -rawin option.
             OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
             "$OPENSSL" version
             export OPENSSL
           fi
-          EPHEMERAL=yes bash tools/ci/sign_release.sh "sdk-$commit" "$scratch"/release/*
-          echo "SUNRISE_SDK_TRUSTED_KEY=$(cat "$scratch/release/ephemeral.pub")" >> "$GITHUB_ENV"
-          rm "$scratch/release/ephemeral.pub"
-          mkdir -p "$scratch/sdk-base/nightly"
-          mv "$scratch/release" "$scratch/sdk-base/sdk-$commit"
-          cp "$scratch/sdk-base/sdk-$commit/sdk.json" "$scratch/sdk-base/nightly/sdk.json"
+          if [[ "$game" == "26.3" ]]; then
+            EPHEMERAL=yes bash tools/ci/sign_release.sh "sdk-$commit" "$scratch"/release/*
+            echo "SUNRISE_SDK_TRUSTED_KEY=$(cat "$scratch/release/ephemeral.pub")" >> "$GITHUB_ENV"
+            rm "$scratch/release/ephemeral.pub"
+            mkdir -p "$scratch/sdk-base/nightly"
+            mv "$scratch/release" "$scratch/sdk-base/sdk-$commit"
+            cp "$scratch/sdk-base/sdk-$commit/sdk.json" "$scratch/sdk-base/nightly/sdk.json"
+          else
+            # Use an ephemeral DER key file because native Windows OpenSSL cannot open Git Bash /dev/fd paths.
+            openssl=${OPENSSL:-openssl}
+            if command -v sha256sum > /dev/null; then sha=(sha256sum); else sha=(shasum -a 256); fi
+            key_dir="$scratch/ephemeral-key"
+            trap 'rm -rf "$key_dir"' EXIT
+            (umask 077 && mkdir -p "$key_dir")
+            key_der="$key_dir/ephemeral.der"
+            "$openssl" genpkey -algorithm ed25519 -outform DER -out "$key_der"
+            pub_b64=$("$openssl" pkey -in "$key_der" -inform DER -pubout -outform DER | tail -c 32 | base64 | tr -d '\r\n')
+            sign_dir() {
+              local tag=$1 also=$2 dir=$3
+              shift 3
+              local names=() f
+              for f in "$@"; do names+=("$(basename "$f")"); done
+              rm -f "$dir/SHA256SUMS" "$dir/SHA256SUMS.sig" "$dir/SHA256SUMS.v2.sig"
+              (cd "$dir" && "${sha[@]}" -- "${names[@]}") > "$dir/SHA256SUMS"
+              { printf 'horizon release %s\n' "$tag"; cat "$dir/SHA256SUMS"; } > "$key_dir/msg"
+              "$openssl" pkeyutl -sign -rawin -inkey "$key_der" -keyform DER -in "$key_dir/msg" -out "$key_dir/sig"
+              base64 < "$key_dir/sig" | tr -d '\r\n' > "$dir/SHA256SUMS.sig"
+              printf '\n' >> "$dir/SHA256SUMS.sig"
+              if [[ -n "$also" ]]; then
+                { printf 'horizon release %s\n' "$also"; cat "$dir/SHA256SUMS"; } > "$key_dir/msg.v2"
+                "$openssl" pkeyutl -sign -rawin -inkey "$key_der" -keyform DER -in "$key_dir/msg.v2" -out "$key_dir/sig.v2"
+                base64 < "$key_dir/sig.v2" | tr -d '\r\n' > "$dir/SHA256SUMS.v2.sig"
+                printf '\n' >> "$dir/SHA256SUMS.v2.sig"
+              fi
+              rm -f "$key_dir/msg" "$key_dir/msg.v2" "$key_dir/sig" "$key_dir/sig.v2"
+            }
+            sign_dir "sdk-$commit" "" "$scratch/release" "$scratch"/release/*
+            mkdir -p "$scratch/sdk-base"
+            mv "$scratch/release" "$scratch/sdk-base/sdk-$commit"
+            today=$(date -u +%Y-%m-%d)
+            build_id="nightly-$game-$today-${commit:0:7}"
+            nightly_dir="$scratch/sdk-base/nightly-$game"
+            mkdir -p "$nightly_dir"
+            cp "$scratch/sdk-base/sdk-$commit/sdk.json" "$nightly_dir/sdk.json"
+            "$py" tools/release_file.py write --channel nightly --date "$today" --commit "$commit" --build "$build_id" "$nightly_dir/sunrise-release.json"
+            sign_dir "nightly-$game" "$build_id" "$nightly_dir" "$nightly_dir/sdk.json" "$nightly_dir/sunrise-release.json"
+            rm -rf "$key_dir"
+            echo "SUNRISE_SDK_TRUSTED_KEY=$pub_b64" >> "$GITHUB_ENV"
+          fi
           echo "SUNRISE_SDK_BASE=$scratch/sdk-base" >> "$GITHUB_ENV"
       - name: The mod tool compiles the C source
         if: inputs.c_source_test && env.CROSS != 'on' && (matrix.name == 'windows' || matrix.name == 'macos')

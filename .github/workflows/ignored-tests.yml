@@ -91,7 +91,18 @@ jobs:
           ref: ${{ inputs.commit }}
       - name: Read game version
         id: game-version
-        run: python3 -c 'import json; print("version=" + json.load(open("research-lock.json"))["minecraft"]["version"])' >> "$GITHUB_OUTPUT"
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, re, sys
+          with open("research-lock.json", encoding="utf-8") as fh:
+              data = json.load(fh)
+          minecraft = data.get("minecraft") if isinstance(data, dict) else None
+          version = minecraft.get("version") if isinstance(minecraft, dict) else None
+          if not isinstance(version, str) or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?", version, re.ASCII):
+              print("::error::missing or invalid minecraft.version in research-lock.json", file=sys.stderr)
+              sys.exit(1)
+          print(f"version={version}")
+          PY
       - name: Check Dyna dependencies (install fallback without root)
         run: bash tools/ci/dyna_ci_deps.sh
       - name: Install Rust toolchain
@@ -118,12 +129,13 @@ jobs:
         run: python3 tools/ci/cargo_jobs.py --job-mib 3072 --cap
       - name: Prepare and verify the dedicated server profile from Mojang's pinned jar
         if: matrix.shard == 'daily-rows'
+        env:
+          GAME_VERSION: ${{ steps.game-version.outputs.version }}
         run: |
           # Only pinned downloads persist, by SHA-1 inside this repository's private cache.
           mkdir -p "$DYNA_CI_KEEP/mojang-server" .local
           ln -s "$DYNA_CI_KEEP/mojang-server" .local/server-downloads
-          version=$(python3 -c 'import json; print(json.load(open("research-lock.json"))["minecraft"]["version"])')
-          profile="$PWD/game-files/sunrise-client/${version}-server"
+          profile="$PWD/game-files/sunrise-client/${GAME_VERSION}-server"
           cargo build --release --locked -p sunrise-prepare
           preparer="${CARGO_TARGET_DIR:-target}/release/sunrise-prepare"
           python3 tools/ci/preparation_step.py resource-export "$RUNNER_TEMP/server-prepare.log" \
@@ -169,19 +181,22 @@ jobs:
           python3 tools/ci/with_xvfb.py python3 tools/test_network_parity.py --prepare-witness "$witness" --env-file "$GITHUB_ENV"
       - name: Generate the item glint tests' vanilla witness
         if: matrix.shard == 'sunrise-client-lib' || startsWith(matrix.shard, 'sunrise-client-lib#') || matrix.shard == 'sunrise-client' || startsWith(matrix.shard, 'sunrise-client#') || matrix.shard == 'sunrise-client-gameplay' || startsWith(matrix.shard, 'sunrise-client-gameplay#')
+        env:
+          GAME_VERSION: ${{ steps.game-version.outputs.version }}
         run: |
           python3 tools/ci/with_xvfb.py python3 tools/test_glint_parity.py --record-only
-          echo "SUNRISE_ITEM_GLINT_WITNESS=$PWD/.local/witness/${{ steps.game-version.outputs.version }}/glint/witness.json" >> "$GITHUB_ENV"
+          echo "SUNRISE_ITEM_GLINT_WITNESS=$PWD/.local/witness/$GAME_VERSION/glint/witness.json" >> "$GITHUB_ENV"
       - name: Run the ignored tests that need prepared data
         env:
           SHARD: ${{ matrix.shard }}
           SUNRISE_TOOL_CHANNEL: ${{ matrix.shard == 'daily-rows' && 'mod-tool' || '' }}
           SUNRISE_DATA_LEG_TIMING: '1'
+          GAME_VERSION: ${{ steps.game-version.outputs.version }}
           # The mesher and section-visibility tests read the prepared data from their own variable.
           SUNRISE_MESH_TEST_RESOURCES: ${{ github.workspace }}/.local/sunrise-client/${{ steps.game-version.outputs.version }}
           IGNORED_TESTS_PRIVATE_LOGS: ${{ runner.temp }}/ignored-tests-private
         run: |
-          export SUNRISE_TEST_RESOURCES="$PWD/.local/sunrise-client/${{ steps.game-version.outputs.version }}"
+          export SUNRISE_TEST_RESOURCES="$PWD/.local/sunrise-client/$GAME_VERSION"
           python3 tools/ci/with_xvfb.py python3 tools/ci/ignored_tests.py --report "$RUNNER_TEMP/daily-report.json" "$SHARD"
       # The public log withholds panic payloads (they can carry vanilla data); a failed run's full output is copied
       # into this host's keep, as parity.yml keeps a failed share's logs, with the same three-day retention.

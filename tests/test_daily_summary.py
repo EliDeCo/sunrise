@@ -14,7 +14,7 @@ from unittest import mock
 from tests.git_fixture import git_in
 from tests.os_support import BASH, needs_runner_shell
 from tests.test_ci_concurrency import ROOT
-from tests.test_release_branches import MAIN, NIGHTLY, RELEASE, repository
+from tests.test_release_branches import DEV, MAIN, NIGHTLY, RELEASE, repository
 from tools import sunrise_mod_binstall
 from tools.ci import daily_summary as summary, parity_verdict
 from tools.ci import vendored_yaml
@@ -1216,7 +1216,7 @@ class DailyWorkflowTests(unittest.TestCase):
     def test_every_writing_run_requires_parity_and_only_a_dry_run_leaves_it_out(self):
         with tempfile.TemporaryDirectory() as folder:
             git, (older, source, later) = self.versioned_repository(folder, "26.3")
-            git("push", "-q", "origin", f"{later}:{RELEASE}", f"{later}:{NIGHTLY}")
+            git("push", "-q", "origin", f"{later}:{DEV}", f"{later}:{RELEASE}", f"{later}:{NIGHTLY}")
             for ref, dispatch, tested, dry_input, writes in (
                     (MAIN, later, later, "false", True), (MAIN, later, older, "false", True),
                     (RELEASE, later, later, "false", True), (RELEASE, later, older, "false", True),
@@ -1250,12 +1250,44 @@ class DailyWorkflowTests(unittest.TestCase):
             self.assertEqual(dict(line.split("=", 1) for line in out.splitlines()),
                              {"commit": later, "skip": "false", "dry_run": "true",
                               "parity_required": "false", "branch": ""})
+        # VERSION_ID = 26.4 with only nightly/26.4 (missing dev/26.4 and release/26.4) downgrades main to a dry run.
+        with tempfile.TemporaryDirectory() as folder:
+            git, (_, _, later) = self.versioned_repository(folder, "26.4")
+            git("push", "-q", "origin", f"{later}:refs/heads/nightly/26.4")
+            result, out = self.resolve_commit(folder, MAIN, later, later[:12])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(dict(line.split("=", 1) for line in out.splitlines()),
+                             {"commit": later, "skip": "false", "dry_run": "true",
+                              "parity_required": "false", "branch": ""})
+        # VERSION_ID = 26.4 with all three cutover branches but a 26.3 release tip downgrades main to a dry run.
+        with tempfile.TemporaryDirectory() as folder:
+            git, (_, _, later) = self.versioned_repository(folder, "26.4")
+            clone = Path(folder, "clone")
+            git("checkout", "-q", "-b", "wrong-26.3")
+            (clone / "crates/sunrise-core/src/version.rs").write_text('pub const VERSION_ID: &str = "26.3";\n')
+            git("add", "crates/sunrise-core/src/version.rs")
+            git("commit", "-q", "-m", "26.3 tip")
+            wrong_tip = git("rev-parse", "HEAD")
+            git("checkout", "-q", "main")
+            git("push", "-q", "origin", f"{later}:refs/heads/dev/26.4", f"{later}:refs/heads/nightly/26.4",
+                f"{wrong_tip}:refs/heads/release/26.4")
+            result, out = self.resolve_commit(folder, MAIN, later, later[:12])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(dict(line.split("=", 1) for line in out.splitlines()),
+                             {"commit": later, "skip": "false", "dry_run": "true",
+                              "parity_required": "false", "branch": ""})
+            git("push", "-q", "-f", "origin", f"{later}:refs/heads/release/26.4")
+            result, out = self.resolve_commit(folder, MAIN, later, later[:12])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(dict(line.split("=", 1) for line in out.splitlines()),
+                             {"commit": later, "skip": "false", "dry_run": "false",
+                              "parity_required": "true", "branch": "main"})
 
     @needs_runner_shell
     def test_writing_resolution_refuses_commits_outside_the_dispatch_graph(self):
         with tempfile.TemporaryDirectory() as folder:
             git, (_, source, later) = self.versioned_repository(folder, "26.3")
-            git("push", "-q", "origin", f"{later}:{RELEASE}", f"{later}:{NIGHTLY}")
+            git("push", "-q", "origin", f"{later}:{DEV}", f"{later}:{RELEASE}", f"{later}:{NIGHTLY}")
             # The checkout and both live branches contain the later commit; the immutable dispatch SHA does not.
             # Neither --seen nor break-glass-legs can run here: these helpers aren't in the scratch checkout.
             for ref, scheduled, break_glass in ((MAIN, "true", "false"), (RELEASE, "false", "true")):
@@ -1292,11 +1324,40 @@ class DailyWorkflowTests(unittest.TestCase):
             with self.subTest(ref=ref):
                 self.assertEqual(summary.writing_prefix(ref), expected)
         for target, expected in (
+                ("26.3", "Daily: "),
+                ("26.4", "Daily (26.4): "),
+                ("26.4.1", "Daily (26.4.1): ")):
+            with self.subTest(main_target=target):
+                self.assertEqual(summary.writing_prefix("refs/heads/main", target=target), expected)
+        for target, expected in (
                 ("26.3", "daily-green"),
                 ("26.4", "daily-green-26.4"),
                 ("26.4.1", "daily-green-26.4.1")):
             with self.subTest(target=target):
                 self.assertEqual(summary.green_tag_for(target), expected)
+
+    def test_plan_for_26_4_main_moves_its_tag_and_ignores_26_3_daily_issues(self):
+        open_issues = {
+            "Daily: sunrise-world a::b": 5,
+            "Daily: sdk did not complete": 6,
+            "Daily (26.4): sunrise-world a::b": 7,
+        }
+        green_actions = summary.plan(
+            COMMIT, "https://github.com/sunrise-org/sunrise/actions/runs/77", [], [],
+            {("sunrise-world", "a::b")}, {"sdk"}, True, open_issues, [],
+            prefix="Daily (26.4): ", tag="daily-green-26.4",
+        )
+        self.assertIn(("tag", COMMIT), green_actions)
+        self.assertIn("Move `daily-green-26.4`", summary.render(green_actions, True, tag="daily-green-26.4"))
+        self.assertEqual([a[1] for a in green_actions if a[0] == "close"], [7])
+        red_item = {**failure("a::b"), "leg": "shards / ignored-tests-shards (sunrise-world)"}
+        red_actions = summary.plan(
+            COMMIT, "https://github.com/sunrise-org/sunrise/actions/runs/77", [red_item], [],
+            set(), set(), False, {"Daily: sunrise-world a::b": 5}, [],
+            prefix="Daily (26.4): ", tag="daily-green-26.4",
+        )
+        self.assertFalse(any(a[0] in ("comment", "close") for a in red_actions))
+        self.assertEqual([a[1] for a in red_actions if a[0] == "create"], ["Daily (26.4): sunrise-world a::b"])
 
     def test_every_leg_is_a_called_workflow_with_the_commit(self):
         # The summary's needs are the legs it judges (daily_summary.daily_legs): each a called workflow given

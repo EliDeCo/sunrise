@@ -716,7 +716,7 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: ${{ inputs.kind == 'nightly' && format('nightly-release-write-{0}', needs.authorize.outputs.target) || format('release-write-{0}', inputs.release_tag) }}
+      group: ${{ inputs.kind == 'nightly' && format('nightly-release-write-{0}', needs.authorize.outputs.target) || inputs.kind == 'dev' && format('sdk-release-write-{0}', inputs.commit) || format('release-write-{0}', inputs.release_tag) }}
       cancel-in-progress: false
       queue: max
     env:

@@ -207,6 +207,17 @@ def stop(repo: str, issue: str, text: str) -> None:
     sys.exit(1)
 
 
+def _builds_today_for_cap(today: str, actual: str, versioned: bool) -> tuple[list[str], int]:
+    """Active-namespace build branches for `next_build` and combined daily count for `MAX_BUILDS_PER_DAY`."""
+    done = ns.builds_today(today, target=actual) if versioned else ns.builds_today(today)
+    if actual != train.LEGACY_GAME_LINE:
+        return done, len(done)
+    other_prefix = ns.BUILD_PREFIX if versioned else f"{ns.BUILD_PREFIX}{actual}-"
+    other_raw = git("ls-remote", "origin", f"refs/heads/{other_prefix}{today}-*")
+    other = [line.split("refs/heads/", 1)[1] for line in other_raw.splitlines() if "refs/heads/" in line]
+    return done, len(set(done) | set(other))
+
+
 def build_set(main: Ref, prs: list[dict], left_out: list[str], today: str, force: bool, dry_run: bool,
               *, target: str | None = None, branch: str | None = None) -> None:
     """main + the set, merged with git only (nightly_set.assemble), pushed as nightly/build-[<mc>-]<date>-<n>."""
@@ -254,9 +265,9 @@ def build_set(main: Ref, prs: list[dict], left_out: list[str], today: str, force
             # The workflow cleans this isolated ref even if pick fails after pushing it.
             name = f"nightly/dry-run-{run}-{attempt}"
         else:
-            done = ns.builds_today(today, target=actual) if versioned else ns.builds_today(today)
-            if len(done) >= ns.MAX_BUILDS_PER_DAY and event != "schedule" and os.environ.get("NIGHTLY_URGENT") != "true":
-                stop(repo, issue, f"{len(done)} Nightly builds today already, the most a day takes: the next scheduled "
+            done, built_today = _builds_today_for_cap(today, actual, versioned)
+            if built_today >= ns.MAX_BUILDS_PER_DAY and event != "schedule" and os.environ.get("NIGHTLY_URGENT") != "true":
+                stop(repo, issue, f"{built_today} Nightly builds today already, the most a day takes: the next scheduled "
                                   "one (20:17 UTC) builds the set.")
             name = ns.next_build(today, done, target=actual) if versioned else ns.next_build(today, done)
         if not ns.push(sha, name, token):
@@ -314,7 +325,100 @@ SDK_INDEX = "sdk.json"
 SDK_ASSETS = SDK_ARCHIVES + (SDK_INDEX, "SHA256SUMS", "SHA256SUMS.sig")
 SDK_CORE_ASSETS = SDK_CORE_ARCHIVES + (SDK_INDEX, "SHA256SUMS", "SHA256SUMS.sig")
 ATTACH_RECOVERY_ASSET = "sunrise-attach-recovery.json"
+RECOVERY_ASSET = ATTACH_RECOVERY_ASSET
 RECOVERY_META_FILES = frozenset({SDK_INDEX, "SHA256SUMS", "SHA256SUMS.sig", "SHA256SUMS.v2.sig"})
+
+
+def has_recovery_asset(assets) -> bool:
+    """Whether a release's asset list includes the active attach recovery bundle."""
+    if not isinstance(assets, (list, tuple, set)):
+        return False
+    for asset in assets:
+        name = asset.get("name") if isinstance(asset, dict) else asset
+        if name == RECOVERY_ASSET:
+            return True
+    return False
+
+
+def _refuse_recovery_wal(label: str) -> None:
+    raise SystemExit(
+        f"::error::refused: {label} carries active recovery bundle {RECOVERY_ASSET}; "
+        "finish or resume macOS attach recovery before modifying or replacing it"
+    )
+
+
+def require_no_recovery_wal(tag: str = "", *, release_id: int | None = None, repo: str | None = None) -> None:
+    """Fail closed if the live GitHub release (public or draft) carries `sunrise-attach-recovery.json`."""
+    if release_id is None and not tag:
+        raise SystemExit("::error::refused: check-no-recovery requires a release tag or --id")
+    target_repo = repo or os.environ.get("GITHUB_REPOSITORY") or "sunrise-org/sunrise"
+    if release_id is not None:
+        if type(release_id) is not int or release_id <= 0:
+            raise SystemExit(f"::error::release_id must be a positive integer, got {release_id!r}")
+        endpoint = f"repos/{target_repo}/releases/{release_id}"
+        label = f"release {release_id} ({tag})" if tag else f"release {release_id}"
+        try:
+            raw = gh("api", endpoint)
+        except SystemExit as err:
+            msg = str(err)
+            if "404" in msg or "Not Found" in msg:
+                return
+            raise SystemExit(f"::error::refused: could not inspect {label} for recovery state: {msg}")
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+        except ValueError as err:
+            raise SystemExit(f"::error::refused: invalid JSON inspecting {label}: {err}")
+        if not isinstance(data, dict):
+            raise SystemExit(f"::error::refused: unexpected response inspecting {label}")
+        if has_recovery_asset(data.get("assets", [])):
+            _refuse_recovery_wal(label)
+        return
+    label = tag
+    endpoint = f"repos/{target_repo}/releases/tags/{urllib.parse.quote(tag, safe='')}"
+    raw = ""
+    not_found = False
+    try:
+        raw = gh("api", endpoint)
+    except SystemExit as err:
+        msg = str(err)
+        if "404" in msg or "Not Found" in msg:
+            not_found = True
+        else:
+            raise SystemExit(f"::error::refused: could not inspect {label} for recovery state: {msg}")
+    if raw:
+        try:
+            data = json.loads(raw)
+        except ValueError as err:
+            raise SystemExit(f"::error::refused: invalid JSON inspecting {label}: {err}")
+        if not isinstance(data, dict):
+            raise SystemExit(f"::error::refused: unexpected response inspecting {label}")
+        if has_recovery_asset(data.get("assets", [])):
+            _refuse_recovery_wal(label)
+        return
+    if not not_found and not raw:
+        # Empty response (e.g. mocked absent release) still checks paginated drafts below if available.
+        pass
+    try:
+        listed = gh("api", "--paginate", f"repos/{target_repo}/releases?per_page=100")
+    except SystemExit as err:
+        msg = str(err)
+        if "404" in msg or "Not Found" in msg:
+            return
+        raise SystemExit(f"::error::refused: could not inspect draft releases for {label}: {msg}")
+    if not listed:
+        return
+    try:
+        pages = train.json_pages(listed)
+    except ValueError as err:
+        raise SystemExit(f"::error::refused: invalid JSON listing releases for {label}: {err}")
+    for page in pages:
+        if not isinstance(page, list):
+            continue
+        for rel in page:
+            if isinstance(rel, dict) and rel.get("tag_name") == tag and has_recovery_asset(rel.get("assets", [])):
+                _refuse_recovery_wal(label)
 
 
 def decouple_macos(allow_without_macos: bool | None = None) -> bool:
@@ -339,6 +443,7 @@ def ready_sdk_shas(drafts: bool = False, allow_without_macos: bool | None = None
     required = set(SDK_CORE_ASSETS if decouple_macos(allow_without_macos) else SDK_ASSETS)
     return {release["tag_name"].removeprefix("sdk-")
             for release in published_releases(drafts) if re.fullmatch(r"sdk-[0-9a-f]{40}", release["tag_name"])
+            and not has_recovery_asset(release.get("assets", []))
             and required <= {asset["name"] for asset in release["assets"]}}
 
 
@@ -510,7 +615,9 @@ def released_assets(sha: str, *names: str) -> dict[str, bytes]:
     return release_assets(f"sdk-{sha}", *names)
 
 
-def released(sha: str, name: str) -> bytes:
+def released(sha: str, name: str, *, check_recovery: bool = False) -> bytes:
+    if check_recovery:
+        require_no_recovery_wal(f"sdk-{sha}")
     return released_assets(sha, name)[name]
 
 
@@ -739,10 +846,7 @@ def upload_release_by_id(release_id: int, files: list[Path], expect_tag: str | N
         name: asset["label"] for name, asset in existing_assets_by_name.items()
         if isinstance(asset.get("label"), str) and asset["label"]
     }
-    has_existing_recovery = any(
-        isinstance(asset, dict) and asset.get("name") == ATTACH_RECOVERY_ASSET
-        for asset in release_assets_list
-    )
+    has_existing_recovery = has_recovery_asset(release_assets_list)
     old_recovery_id = existing_by_name.get(ATTACH_RECOVERY_ASSET)
     if not resume_recovery and (has_existing_recovery or old_recovery_id is not None):
         raise SystemExit(
@@ -988,7 +1092,7 @@ def sdk_complete_meta(sha: str, repo: str = "sunrise-org/sunrise") -> bool:
         for asset in assets:
             if isinstance(asset, dict) and isinstance(asset.get("name"), str):
                 by_name[asset["name"]] = asset
-        if ATTACH_RECOVERY_ASSET in by_name:
+        if has_recovery_asset(assets):
             print(f"{tag}: interrupted upload recovery asset {ATTACH_RECOVERY_ASSET} still present", file=sys.stderr)
             return False
         for name in SDK_ASSETS:
@@ -1182,7 +1286,7 @@ def sdk_body(index: dict, previous_surface: dict | None = None, current_surface:
 
 def published_index(sha: str, allow_without_macos: bool | None = None) -> bytes:
     """sdk-<sha>'s sdk.json as published, checked ([`released`], [`checked_index`])."""
-    index = released(sha, SDK_INDEX)
+    index = released(sha, SDK_INDEX, check_recovery=True)
     checked_index(sha, index, allow_without_macos=allow_without_macos)
     return index
 
@@ -1237,6 +1341,45 @@ def require_ref(kind: str) -> None:
         train.require_ref(os.environ.get("GITHUB_REF", ""), kind)
 
 
+def _assert_commit_version_fetching(sha: str, actual: str, *, branch: str = "") -> None:
+    if train.run("git", "cat-file", "-t", sha, check=False).strip() != "commit":
+        refspec = f"refs/heads/{branch}" if branch else sha
+        fetched = subprocess.run(
+            ["git", "fetch", "--quiet", "--no-tags", "--depth=1", "origin", refspec],
+            cwd=train.ROOT, capture_output=True, text=True,
+        )
+        if fetched.returncode != 0 or train.run("git", "cat-file", "-t", sha, check=False).strip() != "commit":
+            if branch:
+                retry = subprocess.run(
+                    ["git", "fetch", "--quiet", "--no-tags", "--depth=1", "origin", sha],
+                    cwd=train.ROOT, capture_output=True, text=True,
+                )
+                if retry.returncode != 0 or train.run("git", "cat-file", "-t", sha, check=False).strip() != "commit":
+                    raise SystemExit(f"::error::refused: could not fetch commit {sha} from origin to verify {train.VERSION_RS}")
+            else:
+                raise SystemExit(f"::error::refused: could not fetch commit {sha} from origin to verify {train.VERSION_RS}")
+    train.assert_commit_version(sha, actual)
+
+
+def verify_nightly_head(sha: str, target: str | None = None, *, exception: str = "") -> None:
+    """Re-verify under the write lock that `sha` is still the live `nightly/<mc>` head and targets `mc`."""
+    if not train.FULL_SHA.fullmatch(sha or ""):
+        raise SystemExit(f"::error::refused: verify-nightly-head requires a full 40-character SHA, not {sha!r}")
+    actual = train._resolve_target(target) if target is not None else _active_target()
+    if exception.strip():
+        _assert_commit_version_fetching(sha, actual)
+        return
+    nb = train.nightly_branch_for(actual)
+    live_head = train.origin_commit(f"refs/heads/{nb}")
+    if not train.FULL_SHA.fullmatch(live_head):
+        raise SystemExit(f"::error::refused: {nb} does not exist on origin; refusing Nightly publish of {sha}")
+    if live_head != sha:
+        raise SystemExit(
+            f"::error::refused: {nb} moved to {live_head} while building {sha}; refusing out-of-order Nightly publish"
+        )
+    _assert_commit_version_fetching(live_head, actual, branch=nb)
+
+
 def pick(force: bool) -> None:
     require_ref("nightly")
     repo, token = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GH_TOKEN", "")
@@ -1252,9 +1395,12 @@ def pick(force: bool) -> None:
     rolling_tag = train.channel_tag("nightly", actual, versioned=versioned)
     parsed_ref = train.parse_branch_ref(os.environ.get("GITHUB_REF", ""))
     branch = f"{parsed_ref[0]}/{parsed_ref[1]}" if parsed_ref and parsed_ref[0] == "nightly" else "main"
+    nb = train.nightly_branch_for(actual)
     refs = ["+refs/heads/main:refs/remotes/origin/main"]
     if branch != "main":
         refs.append(f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+    elif git("ls-remote", "--heads", "origin", f"refs/heads/{nb}").strip():
+        refs.append(f"+refs/heads/{nb}:refs/remotes/origin/{nb}")
     if git("ls-remote", "--tags", "origin", f"refs/tags/{rolling_tag}").strip():
         refs.append(f"+refs/tags/{rolling_tag}:refs/tags/{rolling_tag}")
     git("fetch", "--quiet", "origin", *refs)
@@ -1760,13 +1906,20 @@ def rotate(tag: str | None = None) -> None:
         if not train.NIGHTLY_ROLLING_RE.fullmatch(tag):
             raise SystemExit(f"::error::refused: --tag must be nightly or nightly-<mc>, not {tag!r}")
         rolling_tag = tag
-    current = gh("release", "view", rolling_tag, "--json", "name", check=False)
+    current = gh("release", "view", rolling_tag, "--json", "name,assets", check=False)
     if not current:
         return
-    m = TITLE_DATE.search(json.loads(current)["name"])
+    current_doc = json.loads(current)
+    if has_recovery_asset(current_doc.get("assets", [])):
+        _refuse_recovery_wal(rolling_tag)
+    m = TITLE_DATE.search(current_doc["name"])
     date_str = m.group(2) if m else str(dt.date.today() - dt.timedelta(days=1))
     dated = f"{rolling_tag}-{date_str}"
-    if gh("release", "view", dated, "--json", "tagName", check=False):
+    existing_dated = gh("release", "view", dated, "--json", "tagName,assets", check=False)
+    if existing_dated:
+        dated_doc = json.loads(existing_dated)
+        if has_recovery_asset(dated_doc.get("assets", [])):
+            _refuse_recovery_wal(dated)
         gh("release", "delete", dated, "--cleanup-tag", "--yes")  # a second nightly the same day replaces the first
     gh("release", "edit", rolling_tag, "--tag", dated)
     gh("api", "-X", "DELETE", f"repos/{os.environ['GITHUB_REPOSITORY']}/git/refs/tags/{rolling_tag}", check=False)
@@ -1782,9 +1935,10 @@ def stale(tags: list[dict], today: dt.date, days: int, *, tag: str | None = None
         wanted_mc = matched_rolling.group(1)
     else:
         wanted_mc = None
+    allowed_mcs = {None, train.LEGACY_GAME_LINE} if wanted_mc == train.LEGACY_GAME_LINE else {wanted_mc}
     cutoff = today - dt.timedelta(days=days)
     return [r["tagName"] for r in tags if r["isPrerelease"] and (m := DATED.match(r["tagName"]))
-            and m.group(1) == wanted_mc and dt.date.fromisoformat(m.group(2)) < cutoff]
+            and m.group(1) in allowed_mcs and dt.date.fromisoformat(m.group(2)) < cutoff]
 
 
 def prune(days: int, *, tag: str | None = None) -> None:
@@ -1905,6 +2059,13 @@ def main() -> None:
     picker.add_argument("--kind", choices=["nightly", "dev", "stable"], default="nightly")
     rot = sub.add_parser("rotate")
     rot.add_argument("--tag", default=None)
+    verify_head = sub.add_parser("verify-nightly-head")
+    verify_head.add_argument("sha")
+    verify_head.add_argument("--target", default=None)
+    verify_head.add_argument("--exception", default="")
+    check_rec = sub.add_parser("check-no-recovery")
+    check_rec.add_argument("tag", nargs="?", default="")
+    check_rec.add_argument("--id", dest="release_id", type=int, default=None)
     require = sub.add_parser("require-sdk")
     require.add_argument("sha")
     require.add_argument("--draft", action="store_true", help="a draft sdk-<sha> counts (a Dev build's)")
@@ -2070,6 +2231,16 @@ def main() -> None:
         stable_mod_api(args.sha, args.tag, args.notes)
     elif args.cmd == "rotate":
         rotate(tag=args.tag)
+    elif args.cmd == "verify-nightly-head":
+        verify_nightly_head(args.sha, target=args.target, exception=args.exception)
+    elif args.cmd == "check-no-recovery":
+        if not args.tag and args.release_id is None:
+            check_rec.error("requires <tag> or --id <release_id>")
+        require_no_recovery_wal(
+            args.tag,
+            release_id=args.release_id,
+            repo=os.environ.get("GITHUB_REPOSITORY") or "sunrise-org/sunrise",
+        )
     elif args.cmd == "prune-builds":
         prune_builds(args.days, target=args.target)
     elif args.cmd == "prune-dev":

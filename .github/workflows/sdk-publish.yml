@@ -44,6 +44,7 @@ jobs:
       paused: ${{ steps.authorize.outputs.publish == 'true' && !inputs.draft && vars.RELEASES_PAUSED == '1' && 'true' || 'false' }}
       branch: ${{ steps.authorize.outputs.branch }}
       target: ${{ steps.authorize.outputs.target }}
+      cutover_branches: ${{ steps.authorize.outputs.cutover_branches }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -198,6 +199,7 @@ jobs:
         if: ${{ needs.authorize.outputs.publish == 'true' }}
         env:
           TARGET: ${{ needs.authorize.outputs.target }}
+          CUTOVER_BRANCHES: ${{ needs.authorize.outputs.cutover_branches }}
         run: |
           git fetch -q --no-tags --filter=blob:none origin "+refs/heads/$GITHUB_REF_NAME:refs/remotes/origin/$GITHUB_REF_NAME"
           git merge-base --is-ancestor "$COMMIT" "refs/remotes/origin/$GITHUB_REF_NAME" \
@@ -205,6 +207,19 @@ jobs:
           src=$(git show "$COMMIT:crates/sunrise-core/src/version.rs") \
             || { echo "::error::refused: could not read $COMMIT:crates/sunrise-core/src/version.rs"; exit 1; }
           python3 -c 'import re, sys; sha, expected = sys.argv[1], sys.argv[2]; m = re.search("^pub const VERSION_ID: [^=]+= \"([^\"]+)\";$", sys.stdin.read(), re.M); actual = m.group(1) if m else ""; sys.exit(0 if expected and actual == expected else f"::error::refused: commit {sha} targets Minecraft {actual!r}, expected {expected!r}")' "$COMMIT" "$TARGET" <<< "$src"
+          [[ -n "${CUTOVER_BRANCHES:-}" ]] \
+            || { echo "::error::refused: missing cutover_branches output from authorize"; exit 1; }
+          IFS=',' read -r -a cutover_list <<< "$CUTOVER_BRANCHES"
+          (( ${#cutover_list[@]} > 0 )) \
+            || { echo "::error::refused: empty cutover_branches output from authorize"; exit 1; }
+          for branch in "${cutover_list[@]}"; do
+            [[ -n "$branch" ]] || { echo "::error::refused: empty branch in CUTOVER_BRANCHES=$CUTOVER_BRANCHES"; exit 1; }
+            git fetch -q --no-tags --depth=1 origin "refs/heads/$branch" \
+              || { echo "::error::refused: cutover branch $branch does not exist on origin"; exit 1; }
+            branch_src=$(git show "FETCH_HEAD:crates/sunrise-core/src/version.rs") \
+              || { echo "::error::refused: could not read $branch:crates/sunrise-core/src/version.rs"; exit 1; }
+            python3 -c 'import re, sys; ref, expected = sys.argv[1], sys.argv[2]; m = re.search("^pub const VERSION_ID: [^=]+= \"([^\"]+)\";$", sys.stdin.read(), re.M); actual = m.group(1) if m else ""; sys.exit(0 if expected and actual == expected else f"::error::refused: cutover branch {ref} targets Minecraft {actual!r}, expected {expected!r}")' "$branch" "$TARGET" <<< "$branch_src"
+          done
       - uses: actions/download-artifact@v4
         with:
           name: sdk-release
@@ -298,6 +313,7 @@ jobs:
               gh release download "$TAG" --pattern sdk.json --dir "$released"
               exit 0
             fi
+            python3 tools/ci/nightly.py check-no-recovery "$TAG"
             # A Dev build's draft of this commit, publishing at once: made public as it is when it is complete and
             # signed for $TAG, so the Dev game draft's sdk.json still names its files. Otherwise (an earlier Dev
             # attempt's, perhaps half uploaded) it is replaced, as a Dev build replaces it: nobody sees a draft.

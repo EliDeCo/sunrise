@@ -1,3 +1,4 @@
+import contextlib
 import datetime as dt
 import io
 import os
@@ -807,7 +808,8 @@ class NightlyTrainTests(unittest.TestCase):
             {"tagName": "nightly-26.4-2026-10-01", "isPrerelease": True},
         ]
         self.assertEqual(nightly.stale(tags, dt.date(2026, 11, 1), 7, tag="nightly"), ["nightly-2026-10-01"])
-        self.assertEqual(nightly.stale(tags, dt.date(2026, 11, 1), 7, tag="nightly-26.3"), ["nightly-26.3-2026-10-01"])
+        self.assertEqual(nightly.stale(tags, dt.date(2026, 11, 1), 7, tag="nightly-26.3"),
+                         ["nightly-2026-10-01", "nightly-26.3-2026-10-01"])
         self.assertEqual(nightly.stale(tags, dt.date(2026, 11, 1), 7, tag="nightly-26.4"), ["nightly-26.4-2026-10-01"])
         branches = {
             "nightly/build-26.4-2026-10-01-1": "1" * 40,
@@ -824,6 +826,152 @@ class NightlyTrainTests(unittest.TestCase):
                 mock.patch.object(nightly, "gh", side_effect=lambda *a, **kw: deleted.append(a) or ""):
             nightly.prune_builds(7)
         self.assertEqual([call[3] for call in deleted], ["repos/sunrise-org/sunrise/git/refs/heads/nightly/build-26.4-2026-10-02-1"])
+
+    def test_build_set_counts_legacy_and_versioned_26_3_builds_against_daily_cap(self):
+        from tools.ci import nightly, nightly_set as ns
+        today = "2026-11-20"
+        sha = "a" * 40
+        main_ref = nightly.Ref("main", sha, NOW)
+        for flag, active_prefix, other_prefix, expected_next in (
+            ("", f"nightly/build-{today}-", f"nightly/build-26.3-{today}-", f"nightly/build-{today}-6"),
+            ("1", f"nightly/build-26.3-{today}-", f"nightly/build-{today}-", f"nightly/build-26.3-{today}-6"),
+        ):
+            legacy_and_ver = (
+                [f"{active_prefix}{i}" for i in range(1, 7)],
+                [f"{other_prefix}{i}" for i in range(1, 7)],
+            )
+            with self.subTest(versioned_26_3=flag, capped=True), tempfile.TemporaryDirectory() as folder, \
+                    contextlib.chdir(folder), \
+                    mock.patch.dict(os.environ, {
+                        "GITHUB_REPOSITORY": "sunrise-org/sunrise", "GH_TOKEN": "tok",
+                        "GITHUB_EVENT_NAME": "workflow_dispatch", "NIGHTLY_URGENT": "",
+                        "NIGHTLY_ISSUE": "", "VERSIONED_26_3_TAGS": flag,
+                        "GITHUB_OUTPUT": str(Path(folder, "out")),
+                    }), \
+                    mock.patch.object(nightly, "sdk_ready", return_value=True), \
+                    mock.patch.object(ns, "fetch_heads", return_value=[]), \
+                    mock.patch.object(ns, "assemble", return_value=sha), \
+                    mock.patch.object(ns, "builds_today", return_value=legacy_and_ver[0]), \
+                    mock.patch.object(ns, "push", side_effect=AssertionError("capped")) as push, \
+                    mock.patch.object(nightly, "git", side_effect=lambda *args: (
+                        "\n".join(f"{sha}\trefs/heads/{b}" for b in legacy_and_ver[1])
+                        if args[:3] == ("ls-remote", "origin", f"refs/heads/{other_prefix}*") else ""
+                    )):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as caught:
+                    nightly.build_set(main_ref, [], [], today, False, False, target="26.3")
+                self.assertEqual(caught.exception.code, 1)
+                self.assertIn("12 Nightly builds today already", buf.getvalue())
+                push.assert_not_called()
+            under = [f"{active_prefix}{i}" for i in range(1, 6)]
+            with self.subTest(versioned_26_3=flag, capped=False), tempfile.TemporaryDirectory() as folder, \
+                    contextlib.chdir(folder), \
+                    mock.patch.dict(os.environ, {
+                        "GITHUB_REPOSITORY": "sunrise-org/sunrise", "GH_TOKEN": "tok",
+                        "GITHUB_EVENT_NAME": "workflow_dispatch", "NIGHTLY_URGENT": "",
+                        "NIGHTLY_ISSUE": "", "VERSIONED_26_3_TAGS": flag,
+                        "GITHUB_OUTPUT": str(Path(folder, "out")),
+                    }), \
+                    mock.patch.object(nightly, "sdk_ready", return_value=True), \
+                    mock.patch.object(ns, "fetch_heads", return_value=[]), \
+                    mock.patch.object(ns, "assemble", return_value=sha), \
+                    mock.patch.object(ns, "builds_today", return_value=under), \
+                    mock.patch.object(ns, "push", return_value=True) as push, \
+                    mock.patch.object(ns, "update_state"), \
+                    mock.patch.object(train, "known_issues", return_value=[]), \
+                    mock.patch.object(nightly, "merged_since", return_value=[]), \
+                    mock.patch.object(nightly, "git", side_effect=lambda *args: (
+                        "\n".join(f"{sha}\trefs/heads/{b}" for b in legacy_and_ver[1])
+                        if args[:3] == ("ls-remote", "origin", f"refs/heads/{other_prefix}*") else ""
+                    )):
+                nightly.build_set(main_ref, [], [], today, False, False, target="26.3")
+                push.assert_called_once_with(sha, expected_next, "tok")
+
+    def test_verify_nightly_head_fails_closed_on_moved_head_or_wrong_version(self):
+        from tools.ci import nightly
+        with tempfile.TemporaryDirectory() as folder:
+            origin, clone = Path(folder, "origin"), Path(folder, "clone")
+            setup = git_in(folder)
+            setup("init", "-q", "--bare", "-b", "main", str(origin))
+            setup("clone", "-q", str(origin), str(clone))
+            git = git_in(clone)
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            version_rs = clone / train.VERSION_RS
+            version_rs.parent.mkdir(parents=True, exist_ok=True)
+            version_rs.write_text('pub const VERSION_ID: &str = "26.3";\n')
+            git("add", train.VERSION_RS)
+            git("commit", "-q", "-m", "26.3")
+            sha_26_3 = git("rev-parse", "HEAD")
+            version_rs.write_text('pub const VERSION_ID: &str = "26.4";\n')
+            git("add", train.VERSION_RS)
+            git("commit", "-q", "-m", "26.4 A")
+            sha_a = git("rev-parse", "HEAD")
+            git("commit", "-q", "--allow-empty", "-m", "26.4 B")
+            sha_b = git("rev-parse", "HEAD")
+            with mock.patch.object(train, "ROOT", clone):
+                with self.assertRaisesRegex(SystemExit, "nightly/26.4 does not exist on origin"):
+                    nightly.verify_nightly_head(sha_a, target="26.4")
+                git("push", "-q", "origin", f"{sha_a}:refs/heads/nightly/26.4")
+                nightly.verify_nightly_head(sha_a, target="26.4")
+                git("push", "-q", "origin", f"{sha_b}:refs/heads/nightly/26.4")
+                with self.assertRaisesRegex(SystemExit, "moved to.*refusing out-of-order Nightly publish"):
+                    nightly.verify_nightly_head(sha_a, target="26.4")
+                nightly.verify_nightly_head(sha_a, target="26.4", exception="owner: hotfix")
+                with self.assertRaisesRegex(SystemExit, "26.3"):
+                    nightly.verify_nightly_head(sha_26_3, target="26.4", exception="owner: hotfix")
+                git("push", "-q", "-f", "origin", f"{sha_26_3}:refs/heads/nightly/26.4")
+                with self.assertRaisesRegex(SystemExit, "26.3"):
+                    nightly.verify_nightly_head(sha_26_3, target="26.4")
+
+    def test_nightly_building_classifies_main_runs_and_blocks_unclassifiable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            git = git_in(folder)
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            version_rs = Path(folder, train.VERSION_RS)
+            version_rs.parent.mkdir(parents=True, exist_ok=True)
+            version_rs.write_text('pub const VERSION_ID: &str = "26.3";\n')
+            git("add", train.VERSION_RS)
+            git("commit", "-q", "-m", "26.3")
+            sha_26_3 = git("rev-parse", "HEAD")
+            version_rs.write_text('pub const VERSION_ID: &str = "26.4";\n')
+            git("add", train.VERSION_RS)
+            git("commit", "-q", "-m", "26.4")
+            sha_26_4 = git("rev-parse", "HEAD")
+            with mock.patch.object(train, "ROOT", Path(folder)):
+                old_main = [{"databaseId": 21, "status": "in_progress", "displayTitle": "nightly build",
+                             "headBranch": "main", "headSha": sha_26_3}]
+                with mock.patch.object(train, "gh_json", return_value=old_main):
+                    self.assertIsNone(train.nightly_building(target="26.4"))
+                    self.assertEqual(train.nightly_building(target="26.3"), 21)
+                new_main = [{"databaseId": 22, "status": "queued", "displayTitle": "nightly build",
+                             "headBranch": "main", "headSha": sha_26_4}]
+                with mock.patch.object(train, "gh_json", return_value=new_main):
+                    self.assertEqual(train.nightly_building(target="26.4"), 22)
+                    self.assertIsNone(train.nightly_building(target="26.3"))
+                titled = [{"databaseId": 23, "status": "in_progress", "displayTitle": "nightly build (26.3)",
+                           "headBranch": "main", "headSha": sha_26_4}]
+                with mock.patch.object(train, "gh_json", return_value=titled):
+                    self.assertIsNone(train.nightly_building(target="26.4"))
+                    self.assertEqual(train.nightly_building(target="26.3"), 23)
+                unknown = [{"databaseId": 24, "status": "in_progress", "displayTitle": "nightly build",
+                            "headBranch": "main", "headSha": "f" * 40}]
+                with mock.patch.object(train, "gh_json", return_value=unknown):
+                    self.assertEqual(train.nightly_building(target="26.4"), 24)
+                    self.assertEqual(train.nightly_building(target="26.3"), 24)
+
+    def test_nightly_workflow_verifies_head_before_rotating(self):
+        workflow = yaml.safe_load((train.ROOT / ".github/workflows/nightly-build.yml").read_text())
+        steps = workflow["jobs"]["publish"]["steps"]
+        publish_step = next(s for s in steps if s.get("name") == "Publish as the `nightly` pre-release")
+        script = publish_step["run"]
+        verify_cmd = 'python3 tools/ci/nightly.py verify-nightly-head "$SHA" --target "$TARGET" --exception "${EXCEPTION:-}"'
+        rotate_cmd = 'python3 tools/ci/nightly.py rotate --tag "$TAG"'
+        self.assertIn(verify_cmd, script)
+        self.assertIn(rotate_cmd, script)
+        self.assertLess(script.index(verify_cmd), script.index(rotate_cmd))
 
 
 

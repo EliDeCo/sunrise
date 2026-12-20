@@ -464,10 +464,9 @@ STABLE_RUN = "stable build"
 def nightly_building(target: str | None = None):
     """The active Nightly run of `nightly build`, scoped to `target` when given."""
     runs = gh_json("run", "list", "--repo", REPO, "--workflow", NIGHTLY_WORKFLOW, "--limit", "20",
-                   "--json", "databaseId,status,displayTitle,headBranch")
+                   "--json", "databaseId,status,displayTitle,headBranch,headSha")
     others = (DEV_RUN.split(), STABLE_RUN.split())
     actual = _resolve_target(target) if target is not None else None
-    main_target: str | None = None
     for entry in runs:
         if entry["status"] not in ("queued", "in_progress", "waiting", "pending", "requested"):
             continue
@@ -476,19 +475,25 @@ def nightly_building(target: str | None = None):
             continue
         if actual is not None:
             head_branch = entry.get("headBranch")
+            title_mc = re.search(rf"(?<![0-9.])({MC_VERSION})(?![0-9.])", title, re.ASCII)
             if isinstance(head_branch, str) and head_branch:
                 matched = BRANCH_RE.fullmatch(head_branch)
                 if matched:
                     if matched.group(2) != actual:
                         continue
                 elif head_branch == "main":
-                    if main_target is None:
-                        main_tip = run("git", "show-ref", "--verify", "--hash",
-                                       "refs/remotes/origin/main", check=False).strip()
-                        main_target = version_id(main_tip) if main_tip else version_id()
-                    if actual != main_target:
-                        continue
-            title_mc = re.search(rf"(?<![0-9.])({MC_VERSION})(?![0-9.])", title, re.ASCII)
+                    if title_mc:
+                        if title_mc.group(1) != actual:
+                            continue
+                    else:
+                        head_sha = entry.get("headSha")
+                        if (isinstance(head_sha, str) and FULL_SHA.fullmatch(head_sha)
+                                and run("git", "cat-file", "-t", head_sha, check=False).strip() == "commit"):
+                            try:
+                                if version_id(head_sha) != actual:
+                                    continue
+                            except SystemExit:
+                                pass
             if title_mc and title_mc.group(1) != actual:
                 continue
         return entry["databaseId"]
@@ -720,20 +725,32 @@ def require_ref(ref, kind, *, target=None):
                          "any other ref is a dry run")
 
 
-def cutover_branch(ref: str, kind: str, target: str) -> str:
-    """The protected branch that must already exist on origin before publishing `kind` from `ref`."""
+def cutover_branches(ref: str, kind: str, target: str) -> tuple[str, ...]:
+    """Protected origin branches that must exist at `target` before publishing `kind` from `ref`."""
     actual = _resolve_target(target)
     parsed = parse_branch_ref(ref)
     if parsed is None:
-        return ""
+        return ()
     channel, branch_mc = parsed
     if channel != "main":
-        return f"{channel}/{branch_mc}"
+        return (f"{channel}/{branch_mc}",) if branch_mc == actual else ()
+    if kind in ("daily", "sdk"):
+        return (dev_branch_for(actual), nightly_branch_for(actual), release_branch_for(actual))
     if kind == "dev":
-        return dev_branch_for(actual)
-    if kind in ("nightly", "daily", "sdk"):
-        return nightly_branch_for(actual)
-    return ""
+        return (dev_branch_for(actual),)
+    if kind == "nightly":
+        return (nightly_branch_for(actual),)
+    return ()
+
+
+def cutover_branch(ref: str, kind: str, target: str) -> str:
+    """Primary protected branch that must already exist on origin before publishing `kind` from `ref`."""
+    branches = cutover_branches(ref, kind, target)
+    if not branches:
+        return ""
+    if kind in ("daily", "sdk") and parse_branch_ref(ref) == ("main", None):
+        return nightly_branch_for(_resolve_target(target))
+    return branches[0]
 
 
 def origin_branch_exists(branch: str) -> bool:
@@ -747,14 +764,64 @@ def origin_branch_exists(branch: str) -> bool:
     return bool(FULL_SHA.fullmatch(sha))
 
 
+def origin_branch_matches_target(branch: str, target: str) -> tuple[bool, str]:
+    """Fail-closed check that `refs/heads/<branch>` exists on origin and its tip declares `VERSION_ID == target`."""
+    try:
+        actual = _resolve_target(target)
+    except SystemExit as err:
+        return False, str(err)
+    if not branch:
+        return False, "no protected cutover branch resolved"
+    try:
+        sha = origin_commit(f"refs/heads/{branch}")
+    except SystemExit as err:
+        return False, f"could not query origin for {branch}: {err}"
+    if not FULL_SHA.fullmatch(sha):
+        return False, f"{branch} does not exist on origin"
+    if run("git", "cat-file", "-t", sha, check=False).strip() != "commit":
+        fetched = subprocess.run(
+            ["git", "fetch", "--quiet", "--no-tags", "--depth=1", "origin", f"refs/heads/{branch}"],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        if fetched.returncode != 0:
+            return False, f"could not fetch {branch} from origin: {fetched.stderr.strip()}"
+        if run("git", "cat-file", "-t", sha, check=False).strip() != "commit":
+            fetched_sha = run("git", "rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}", check=False).strip()
+            if not FULL_SHA.fullmatch(fetched_sha):
+                return False, f"{branch} commit {sha} is unavailable after fetch"
+            sha = fetched_sha
+    try:
+        branch_version = version_id(sha)
+    except SystemExit as err:
+        return False, f"{branch} ({sha[:9]}) has unreadable or invalid {VERSION_RS}: {err}"
+    if branch_version != actual:
+        return False, f"{branch} ({sha[:9]}) targets Minecraft {branch_version}, expected {actual}"
+    return True, ""
+
+
+def verify_cutover_branches(ref: str, kind: str, target: str) -> tuple[bool, list[str]]:
+    """Verify every required cutover branch exists on origin and declares `VERSION_ID == target`."""
+    actual = _resolve_target(target)
+    branches = cutover_branches(ref, kind, actual)
+    if not branches:
+        return False, [f"{ref!r} has no authorized cutover branch for {kind} on Minecraft {actual}"]
+    problems: list[str] = []
+    for branch in branches:
+        ok, reason = origin_branch_matches_target(branch, actual)
+        if not ok:
+            problems.append(reason)
+    return not problems, problems
+
+
 def authorized(kind, dry_run, ref, repository, event, *, target=None, check_origin=False):
-    """Whether this run publishes `kind`; when `check_origin` is set, also requires the cutover branch on origin."""
+    """Whether this run publishes `kind`; when `check_origin` is set, also requires cutover branches at `target`."""
     actual = _resolve_target(target)
     if not (dry_run == "false" and repository == PUBLISHING_REPOSITORY and event == PUBLISHING_EVENT
             and publishes(ref, kind, target=actual)):
         return False
     if check_origin:
-        return origin_branch_exists(cutover_branch(ref, kind, actual))
+        ok, _ = verify_cutover_branches(ref, kind, actual)
+        return ok
     return True
 
 
@@ -1023,20 +1090,16 @@ def channel_head(channel, head=None, exception="", daily_run="", branch=None, *,
         if not nightly_head:
             raise SystemExit(f"::error::refused: {nb} does not exist on origin; an owner cuts it before publishing "
                              f"Nightlies for {actual}")
-        check_branch = branch
-        if check_branch is None:
-            if exception:
-                check_branch = "main"
-            else:
-                nb_tip = run("git", "show-ref", "--verify", "--hash", f"refs/remotes/origin/{nb}", check=False).strip()
-                check_branch = nb if nb_tip else "main"
+        check_branch = (branch or "main") if exception else nb
         green = "" if exception else nightly_head
     else:
         nb, nightly_head, check_branch, green = "", "", branch or "main", ""
     head = head or green
-    tip = run("git", "show-ref", "--verify", "--hash", f"refs/remotes/origin/{check_branch}", check=False).strip()
+    tip = run("git", "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{check_branch}", check=False).strip()
     if not tip:
         raise SystemExit(f"::error::refused: origin/{check_branch} is not available locally; fetch refs/heads/{check_branch} first")
+    if channel == "nightly" and exception and check_branch == "main":
+        assert_commit_version(tip, actual)
     wanted = head or tip
     sha = run("git", "rev-parse", "--verify", "--quiet", f"{wanted}^{{commit}}", check=False).strip()
     if not sha:
@@ -1289,16 +1352,18 @@ def main():
         repo = os.environ.get("GITHUB_REPOSITORY", "")
         event = os.environ.get("GITHUB_EVENT_NAME", "")
         branch = branch_for_ref(ref, args.publish_kind, target=actual)
+        req_branches = cutover_branches(ref, args.publish_kind, actual) if branch else ()
         req_branch = cutover_branch(ref, args.publish_kind, actual) if branch else ""
         static_ok = authorized(args.publish_kind, args.dry_run, ref, repo, event, target=actual, check_origin=False)
         allowed = False
         if static_ok:
-            if origin_branch_exists(req_branch):
+            ok, problems = verify_cutover_branches(ref, args.publish_kind, actual)
+            if ok:
                 allowed = True
             else:
                 print(
-                    f"::error::refused: protected branch {req_branch} for Minecraft {actual} does not exist on origin; "
-                    f"cut the {actual} release branches before publishing",
+                    f"::error::refused: cutover check failed for {args.publish_kind} on Minecraft {actual}: "
+                    f"{'; '.join(problems)}; cut the {actual} release branches before publishing",
                     file=sys.stderr,
                 )
         versioned = use_versioned_tags(actual)
@@ -1308,6 +1373,7 @@ def main():
             "target": actual,
             "branch": branch,
             "cutover_branch": req_branch,
+            "cutover_branches": ",".join(req_branches),
             "versioned": str(versioned).lower(),
             "nightly_branch": nightly_branch_for(actual),
             "dev_branch": dev_branch_for(actual),
@@ -1357,11 +1423,11 @@ def main():
             require_ref(args.ref, args.channel, target=actual)
         else:
             resolve_ref_target(args.ref, target=actual)
-        req_branch = cutover_branch(args.ref, args.channel or "nightly", actual)
-        if not origin_branch_exists(req_branch):
+        ok, problems = verify_cutover_branches(args.ref, args.channel or "nightly", actual)
+        if not ok:
             raise SystemExit(
-                f"::error::refused: protected branch {req_branch} for Minecraft {actual} does not exist on origin; "
-                f"cut the {actual} release branches before publishing"
+                f"::error::refused: cutover check failed for {args.channel or 'nightly'} on Minecraft {actual}: "
+                f"{'; '.join(problems)}; cut the {actual} release branches before publishing"
             )
 
     effective_ref = args.ref or os.environ.get("GITHUB_REF", "")

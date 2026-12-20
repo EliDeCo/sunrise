@@ -134,8 +134,8 @@ trigger since 2026-11-13.
 | Started by | Root: `release.yml -f kind=dev -f dry_run=false` on `main` or `dev/<target>` | The [daily run](#daily-run), or a dispatch | Root: `nightly-build.yml -f kind=stable` on `release/<target>` |
 | Built from | A commit on `main` or `dev/<target>` with Dev version support, matching `VERSION_ID`, and the gate (`lint`, `verify`, `verify-static`) green on that same branch | The head of `nightly/<target>`, which the daily fast-forwards to each fully green commit (no fallback to `main` or `daily-green`: the branch must exist on `origin` before publishing) | The approved head of `release/<target>`, with a fully green daily run on that commit |
 | SDK | `release.yml` publishes `sdk-<sha>` first | The daily publishes `sdk-<sha>` first | A daily on the approved commit publishes `sdk-<sha>` first |
-| Tag / title | `dev-<target>-YYYY-MM-DD-<short>` (legacy `dev-YYYY-MM-DD-<short>` on `26.3` until `VERSIONED_26_3_TAGS`) / `Dev <date> · <short>` | Rolling `nightly-<target>` and dated `nightly-<target>-YYYY-MM-DD` (legacy `nightly` on `26.3` until `VERSIONED_26_3_TAGS`) / `Nightly <date> · <short>` | `<target>-<semver>` / `Sunrise <target>-<semver>` |
-| Signed for (`.sig` / `.v2.sig`) | `dev` / the release tag (`dev-<target>-YYYY-MM-DD-<short>`, legacy `dev-YYYY-MM-DD-<short>` on `26.3`) | `nightly` / `nightly-<date>-<short>` (legacy `26.3`) or versioned build tag | The release tag for both |
+| Tag / title | `dev-<target>-YYYY-MM-DD-<short>` (legacy `dev-YYYY-MM-DD-<short>` on `26.3` until `VERSIONED_26_3_TAGS`) / `Dev <target> YYYY-MM-DD · <short>` (legacy `Dev <date> · <short>` on `26.3`) | Rolling `nightly-<target>` and dated `nightly-<target>-YYYY-MM-DD` (legacy `nightly` on `26.3` until `VERSIONED_26_3_TAGS`) / `Nightly <target> YYYY-MM-DD · <short>` (legacy `Nightly <date> · <short>` on `26.3`) | `<target>-<semver>` / `Sunrise <target>-<semver>` |
+| Signed for (`.sig` / `.v2.sig`) | `dev-<target>` (legacy `dev` on `26.3`) / the release tag (`dev-<target>-YYYY-MM-DD-<short>`, legacy `dev-YYYY-MM-DD-<short>` on `26.3`) | `nightly-<target>` (legacy `nightly` on `26.3`) / `nightly-<date>-<short>` (legacy `26.3`) or versioned build tag | The release tag for both |
 | GitHub release kind | Pre-release, not latest | Pre-release, not latest | Full release, `--latest=false` |
 | Retention | Seven days; the newest is always kept (`nightly.py prune-dev`) | Current `nightly` stays; dated copies are kept for seven days, with at most one per date | Kept permanently |
 | Launcher | From 1.1.3, install by exact tag (`sunrise-launcher install <tag>`); until then, download and verify by hand | Nightly profiles follow `nightly` | Stable profiles read full releases with stable tags |
@@ -266,8 +266,10 @@ The [parity fuzz report](parity-workflow.md#fuzzing-scenarios) runs separately a
 
 The SDK publishes on its own legs (`sdk`, `machine-sample`, `fn-replace-check`: the summary's `sdk_green`) until a runner with prepared data exists (umceko, 2026-11-16). A red linkage probe fails its `sdk / build linux` or `sdk / build windows` job and blocks publication.
 
-Only a run on `main` with `dry_run` false moves the tag, files issues or publishes; a real run on `release/<target>`
-publishes only its SDK ([Release branches](#release-branches)); any other run prints what it would do. Before
+Only a run on `main` with `dry_run` false moves the line's green tag or starts a Nightly; real runs on `main`,
+`release/<target>` and `nightly/<target>` publish their SDKs and file their own per-branch issues (`Daily:` /
+`Daily (<target>):` on `main`, `Daily (release/<target>):`, and `Daily (nightly/<target>):`), while non-publishing
+refs print what they would do ([Release branches](#release-branches)). Before
 publishing any public game or SDK release for `<target>`, the protected target branch (`dev/<target>`,
 `nightly/<target>`, `release/<target>`) must exist on `origin` (fail-closed cutover gate; no fallback to `main` or
 `daily-green`). On Sunrise a Nightly ships a commit of `nightly/<target>` with its dyna-checks gate green and its SDK,
@@ -570,7 +572,8 @@ case. A run on any other ref, a case variant, a tag or a pull request's ref is a
 and publishes nothing.
 
 Stable and branch-backed Nightly read daily evidence from the run itself, not a tag. The release reader accepts
-only a `daily.yml` dispatch in `sunrise-org/sunrise` from `refs/heads/main` or `refs/heads/release/<target>`. The run
+only a `daily.yml` dispatch in `sunrise-org/sunrise` from `refs/heads/main`, `refs/heads/release/<target>` or
+`refs/heads/nightly/<target>`. The run
 record's short branch name is not enough: GitHub's reference to the local `prebuilt-game-build.yml` must confirm
 the full branch ref and immutable workflow SHA, and the source must be reachable from that branch in the trusted
 origin checkout.

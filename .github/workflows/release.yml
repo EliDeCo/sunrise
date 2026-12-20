@@ -82,6 +82,7 @@ concurrency:
   group: >-
     ${{ (format('{0}', inputs.dry_run) != 'false' || github.repository != 'sunrise-org/sunrise' || !(github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') || !((inputs.kind == 'dev' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/'))) || (inputs.kind == 'nightly' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/nightly/'))))) && format('game-release-{0}-dry-run-{1}', inputs.kind, github.run_id) || format('game-release-{0}-{1}', inputs.kind, github.ref) }}
   cancel-in-progress: false
+  queue: max
 jobs:
   decide:
     # Every job waits for this one: on Dyna's small runner while the repository's switch is on, as nightly-build.yml's
@@ -147,6 +148,7 @@ jobs:
     concurrency:
       group: ${{ needs.decide.outputs.publish == 'true' && format('game-release-nightly-dispatch-{0}', needs.decide.outputs.target) || format('game-release-dry-run-{0}', github.run_id) }}
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read  # compare exception commits against nightly/<target> and verify origin/main target
       actions: write  # starts `nightly build`
@@ -214,6 +216,7 @@ jobs:
     concurrency:
       group: ${{ needs.decide.outputs.publish == 'true' && format('game-release-dev-dispatch-{0}', needs.decide.outputs.target) || format('game-release-dry-run-{0}', github.run_id) }}
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read  # verify dev/<target> exists on origin when publishing
       actions: write  # starts `nightly build`

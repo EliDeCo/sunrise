@@ -71,12 +71,18 @@ FANOUT_COUNTS = (1, 10, 100, 1000)
 FANOUT_HOOKS = ('entity_tick', 'server_started')
 
 
+MC_VERSION = re.compile(r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$', re.ASCII)
+
+
 def game_version() -> str:
     text = (ROOT / 'crates/sunrise-core/src/version.rs').read_text(encoding='utf-8')
     match = re.search(r'^pub const VERSION_ID: &str = "([^"]+)";$', text, re.M)
     if not match:
         raise ValueError('crates/sunrise-core/src/version.rs has no VERSION_ID')
-    return match.group(1)
+    version = match.group(1)
+    if not MC_VERSION.fullmatch(version):
+        raise ValueError(f'crates/sunrise-core/src/version.rs VERSION_ID is invalid: {version!r}')
+    return version
 
 
 LISTENER_MANIFEST = f"""id = '{{mod_id}}'

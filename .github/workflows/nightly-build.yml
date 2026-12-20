@@ -474,7 +474,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     concurrency:
-      group: ${{ inputs.kind == 'nightly' && format('nightly-release-write-{0}', needs.pick.outputs.target) || format('release-write-{0}', needs.pick.outputs.tag) }}
+      group: ${{ inputs.kind == 'nightly' && format('nightly-release-write-{0}', needs.pick.outputs.target) || inputs.kind == 'dev' && format('sdk-release-write-{0}', needs.pick.outputs.sha) || format('release-write-{0}', needs.pick.outputs.tag) }}
       cancel-in-progress: false
       queue: max
     permissions:
@@ -529,6 +529,7 @@ jobs:
           TITLE: ${{ needs.pick.outputs.title }}
           TARGET: ${{ needs.pick.outputs.target }}
           SOURCE_TAG: ${{ needs.pick.outputs.source_tag }}
+          EXCEPTION: ${{ inputs.exception }}
           RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
           FORCE: ${{ inputs.force && 'yes' || '' }}
           SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
@@ -541,6 +542,7 @@ jobs:
           fi
           # Never a Nightly without its SDK (sdk-<sha>, published first): refused here before anything rotates.
           python3 tools/ci/nightly.py require-sdk "$SHA"
+          python3 tools/ci/nightly.py verify-nightly-head "$SHA" --target "$TARGET" --exception "${EXCEPTION:-}"
           python3 tools/ci/nightly.py rotate --tag "$TAG"
           signature=(); [[ -f dist/SHA256SUMS.sig ]] && signature=(dist/SHA256SUMS.sig)
           [[ -f dist/SHA256SUMS.v2.sig ]] && signature+=(dist/SHA256SUMS.v2.sig)
@@ -585,6 +587,7 @@ jobs:
           files=(); while read -r _ name; do files+=("dist/${name#\*}"); done < dist/SHA256SUMS
           # An earlier attempt's draft of this tag, perhaps half uploaded, is replaced: nobody sees a draft.
           if [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2> /dev/null)" == true ]]; then
+            python3 tools/ci/nightly.py check-no-recovery "$TAG"
             gh release delete "$TAG" --yes
           fi
           # A draft pre-release, never GitHub's latest, under its own tag: tested from the draft (docs/release-flow.md

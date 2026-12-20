@@ -62,14 +62,22 @@ LABEL = "bug"
 PREFIX = "Daily: "
 # Refs whose real runs write and their issue prefix; only main moves its line's green tag.
 WRITING_REF_RE = re.compile(rf"refs/heads/((?:release|nightly)/{release_file.MC_VERSION})", re.ASCII)
+MAIN_PREFIX_RE = re.compile(rf"^Daily \({release_file.MC_VERSION}\): $", re.ASCII)
 
 
-def writing_prefix(ref: str | None) -> str | None:
+def writing_prefix(ref: str | None, *, target: str | None = None) -> str | None:
     if ref == "refs/heads/main":
-        return PREFIX
+        actual = current_game_version() if target is None else target
+        if not re.fullmatch(release_file.MC_VERSION, actual, re.ASCII):
+            raise ValueError(f"invalid Minecraft target version: {actual!r}")
+        return PREFIX if actual == release_file.LEGACY_GAME_LINE else f"Daily ({actual}): "
     if isinstance(ref, str) and (matched := WRITING_REF_RE.fullmatch(ref)):
         return f"Daily ({matched.group(1)}): "
     return None
+
+
+def is_main_prefix(prefix: str) -> bool:
+    return prefix == PREFIX or bool(MAIN_PREFIX_RE.fullmatch(prefix))
 
 
 def current_game_version(root: Path | None = None) -> str:
@@ -612,7 +620,7 @@ def plan(commit, run_url, tests, unfinished, passed, green_legs, green, open_iss
     lines = lines or {}
     tag = tag or green_tag_for()
     actions = []
-    if green and prefix == PREFIX:
+    if green and is_main_prefix(prefix):
         actions.append(("tag", commit))
     reds = [(test_title(item, prefix), detail(item)) for item in tests]
     reds += [(leg_title(leg, prefix), leg_detail(leg, conclusion, steps, reason))
@@ -637,7 +645,7 @@ def plan(commit, run_url, tests, unfinished, passed, green_legs, green, open_iss
                             f"{line}\n\nThis issue gets a comment from each later daily run that still sees it and is "
                             "closed by the first that does not.\n"))
     for title, number in sorted(open_issues.items()):
-        if title in filed:
+        if title in filed or not title.startswith(prefix):
             continue
         rest = title[len(prefix):]
         acted = [leg for leg, (action, _) in ACTIONS.items() if action == rest]
@@ -723,7 +731,7 @@ def main(call=api, run_git=git, query=graphql):
     # Only main and release/nightly branches write, whatever the input says: another branch's run is always a dry run.
     # A break-glass run (daily.yml `break_glass`, its legs selected) files and closes no issue either.
     resolved = writing_prefix(env.get("GITHUB_REF"))
-    prefix = resolved or PREFIX
+    prefix = resolved or writing_prefix("refs/heads/main")
     writes = resolved is not None and env.get("DRY_RUN") == "false" and not selected
     tag = green_tag_for()
     run_url = f"{env.get('GITHUB_SERVER_URL', 'https://github.com')}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}"
@@ -796,7 +804,7 @@ def after(name, result, call=api, run_git=git, query=graphql):
     issue for it while it fails, closed by its next success. Writes only where the summary would."""
     env = os.environ
     resolved = writing_prefix(env.get("GITHUB_REF"))
-    prefix = resolved or PREFIX
+    prefix = resolved or writing_prefix("refs/heads/main")
     writes = resolved is not None and env.get("DRY_RUN") == "false" and env.get("PARTIAL") != "true"
     tag = green_tag_for()
     run_url = f"{env.get('GITHUB_SERVER_URL', 'https://github.com')}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}"

@@ -86,10 +86,10 @@ jobs:
             echo "sdk_id=$sdk_id"
           } >> "$GITHUB_OUTPUT"
 
-  promote-sdk:
+  promote:
     needs: resolve
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: write
     concurrency:
@@ -97,83 +97,13 @@ jobs:
       cancel-in-progress: false
       queue: max
     outputs:
-      sdk: ${{ steps.promote-sdk.outputs.sdk }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Verify and publish sdk-<sha> if still a draft
-        id: promote-sdk
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.tag }}
-          SHA: ${{ needs.resolve.outputs.sha }}
-          TARGET: ${{ needs.resolve.outputs.target }}
-          GAME_ID: ${{ needs.resolve.outputs.game_id }}
-          SDK_ID: ${{ needs.resolve.outputs.sdk_id }}
-          RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
-          SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
-        run: |
-          set -euo pipefail
-          if [[ "${RELEASES_PAUSED:-}" == "1" ]]; then
-            echo "::error::refused: RELEASES_PAUSED=1 — cannot promote sdk-$SHA to public while releases are paused"
-            exit 1
-          fi
-          sdk_live=$(gh api "repos/$GH_REPO/releases/$SDK_ID")
-          game_live=$(gh api "repos/$GH_REPO/releases/$GAME_ID")
-          [[ "$(jq -r '.tag_name // empty' <<< "$sdk_live")" == "sdk-$SHA" ]] \
-            || { echo "::error::release $SDK_ID no longer matches sdk-$SHA"; exit 1; }
-          [[ "$(jq -r '.tag_name // empty' <<< "$game_live")" == "$TAG" ]] \
-            || { echo "::error::release $GAME_ID no longer matches $TAG"; exit 1; }
-          if jq -e '.assets[]? | select(.name == "sunrise-attach-recovery.json")' <<< "$sdk_live" > /dev/null; then
-            echo "::error::refused: sdk-$SHA has an active sunrise-attach-recovery.json WAL asset"
-            exit 1
-          fi
-          if jq -e '.assets[]? | select(.name == "sunrise-attach-recovery.json")' <<< "$game_live" > /dev/null; then
-            echo "::error::refused: $TAG has an active sunrise-attach-recovery.json WAL asset"
-            exit 1
-          fi
-          sdk_is_draft=$(jq -r '.draft' <<< "$sdk_live")
-          sdk="$RUNNER_TEMP/sdk-$SHA"
-          game="$RUNNER_TEMP/$TAG"
-          rm -rf "$sdk" "$game"
-          python3 tools/ci/nightly.py download-release-by-id "$SDK_ID" "$sdk" --expect-tag "sdk-$SHA" > /dev/null
-          python3 tools/ci/nightly.py download-release-by-id "$GAME_ID" "$game" --expect-tag "$TAG" > /dev/null
-          [[ ! -f "$sdk/sunrise-attach-recovery.json" && ! -f "$game/sunrise-attach-recovery.json" ]] \
-            || { echo "::error::refused: active sunrise-attach-recovery.json WAL asset detected"; exit 1; }
-          python3 tools/ci/nightly.py verify-sums --tag "sdk-$SHA" --publishing "$sdk"
-          python3 tools/ci/nightly.py require-sdk --draft "$SHA"
-          sdk_game=$(jq -r '.build.game // empty' "$sdk/sdk.json")
-          [[ "$sdk_game" == "$TARGET" ]] \
-            || { echo "::error::sdk-$SHA sdk.json build.game is ${sdk_game:-<missing>}, expected $TARGET"; exit 1; }
-          python3 tools/ci/nightly.py sdk-index-match "$SHA" "$game/sdk.json" "$sdk/sdk.json"
-          sdk_promoted=false
-          if [[ "$sdk_is_draft" == true ]]; then
-            gh api --method PATCH "repos/$GH_REPO/releases/$SDK_ID" \
-              -F draft=false -F prerelease=true -f make_latest=false > /dev/null
-            sdk_promoted=true
-          fi
-          echo "sdk=$sdk_promoted" >> "$GITHUB_OUTPUT"
-
-  promote:
-    needs: [resolve, promote-sdk]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    concurrency:
-      group: release-write-${{ inputs.tag }}
-      cancel-in-progress: false
-      queue: max
-    outputs:
       sha: ${{ needs.resolve.outputs.sha }}
-      sdk: ${{ needs.promote-sdk.outputs.sdk }}
+      sdk: ${{ steps.public.outputs.sdk }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Verify and publish the Dev game release, then prune old Dev builds
+      - name: Verify both sdk-<sha> and the Dev game release, then publish SDK first
         id: public
         env:
           GH_TOKEN: ${{ github.token }}
@@ -185,56 +115,74 @@ jobs:
           ALSO_FOR: ${{ needs.resolve.outputs.also_for }}
           GAME_ID: ${{ needs.resolve.outputs.game_id }}
           SDK_ID: ${{ needs.resolve.outputs.sdk_id }}
-          SDK_PROMOTED: ${{ needs.promote-sdk.outputs.sdk }}
           RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
           SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
         run: |
           set -euo pipefail
           if [[ "${RELEASES_PAUSED:-}" == "1" ]]; then
-            echo "::error::refused: RELEASES_PAUSED=1 — cannot promote $TAG to public while releases are paused"
+            echo "::error::refused: RELEASES_PAUSED=1 — cannot promote sdk-$SHA or $TAG to public while releases are paused"
             exit 1
           fi
-          game_live=$(gh api "repos/$GH_REPO/releases/$GAME_ID")
-          sdk_live=$(gh api "repos/$GH_REPO/releases/$SDK_ID")
-          [[ "$(jq -r '.tag_name // empty' <<< "$game_live")" == "$TAG" ]] \
-            || { echo "::error::release $GAME_ID no longer matches $TAG"; exit 1; }
+          python3 tools/ci/nightly.py check-no-recovery --id "$SDK_ID"
+          python3 tools/ci/nightly.py check-no-recovery --id "$GAME_ID"
+          sdk_live=$(gh api "repos/$GITHUB_REPOSITORY/releases/$SDK_ID")
+          game_live=$(gh api "repos/$GITHUB_REPOSITORY/releases/$GAME_ID")
           [[ "$(jq -r '.tag_name // empty' <<< "$sdk_live")" == "sdk-$SHA" ]] \
             || { echo "::error::release $SDK_ID no longer matches sdk-$SHA"; exit 1; }
+          [[ "$(jq -r '.tag_name // empty' <<< "$game_live")" == "$TAG" ]] \
+            || { echo "::error::release $GAME_ID no longer matches $TAG"; exit 1; }
           [[ "$(jq -r '.draft' <<< "$game_live")" == true ]] \
             || { echo "::error::$TAG is no longer a draft"; exit 1; }
-          [[ "$(jq -r '.draft' <<< "$sdk_live")" == false ]] \
-            || { echo "::error::sdk-$SHA must be public before promoting $TAG"; exit 1; }
-          if jq -e '.assets[]? | select(.name == "sunrise-attach-recovery.json")' <<< "$game_live" > /dev/null; then
-            echo "::error::refused: $TAG has an active sunrise-attach-recovery.json WAL asset"
-            exit 1
-          fi
-          if jq -e '.assets[]? | select(.name == "sunrise-attach-recovery.json")' <<< "$sdk_live" > /dev/null; then
-            echo "::error::refused: sdk-$SHA has an active sunrise-attach-recovery.json WAL asset"
-            exit 1
-          fi
-          game="$RUNNER_TEMP/$TAG"
+          sdk_is_draft=$(jq -r '.draft' <<< "$sdk_live")
           sdk="$RUNNER_TEMP/sdk-$SHA"
-          rm -rf "$game" "$sdk"
-          python3 tools/ci/nightly.py download-release-by-id "$GAME_ID" "$game" --expect-tag "$TAG" > /dev/null
+          game="$RUNNER_TEMP/$TAG"
+          rm -rf "$sdk" "$game"
           python3 tools/ci/nightly.py download-release-by-id "$SDK_ID" "$sdk" --expect-tag "sdk-$SHA" > /dev/null
-          [[ ! -f "$game/sunrise-attach-recovery.json" && ! -f "$sdk/sunrise-attach-recovery.json" ]] \
+          python3 tools/ci/nightly.py download-release-by-id "$GAME_ID" "$game" --expect-tag "$TAG" > /dev/null
+          [[ ! -f "$sdk/sunrise-attach-recovery.json" && ! -f "$game/sunrise-attach-recovery.json" ]] \
             || { echo "::error::refused: active sunrise-attach-recovery.json WAL asset detected"; exit 1; }
+          python3 tools/ci/nightly.py verify-sums --tag "sdk-$SHA" --publishing "$sdk"
+          python3 - "$SHA" "$TARGET" "$sdk" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, ".")
+          from tools.ci import nightly
+
+          sha, target, sdk_dir = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+          doc = nightly.checked_index(sha, (sdk_dir / nightly.SDK_INDEX).read_bytes())
+          got_game = doc.get("build", {}).get("game")
+          if got_game != target:
+              raise SystemExit(f"::error::sdk-{sha} sdk.json build.game is {got_game!r}, expected {target!r}")
+          required = set(nightly.SDK_CORE_ARCHIVES if nightly.decouple_macos() else nightly.SDK_ARCHIVES)
+          present = {p.name for p in sdk_dir.iterdir() if p.is_file()}
+          listed = {name for name, _ in nightly.sums_rows(f"sdk-{sha}", (sdk_dir / "SHA256SUMS").read_bytes())}
+          missing_present = sorted((required | {nightly.SDK_INDEX}) - present)
+          if missing_present:
+              raise SystemExit(f"::error::sdk-{sha} is missing required assets: {', '.join(missing_present)}")
+          missing_listed = sorted((required | {nightly.SDK_INDEX}) - listed)
+          if missing_listed:
+              raise SystemExit(f"::error::sdk-{sha} SHA256SUMS is missing required assets: {', '.join(missing_listed)}")
+          PY
           python3 tools/ci/nightly.py verify-sums --tag "$SIGN_FOR" --publishing "$game"
           python3 tools/ci/nightly.py verify-sums --tag "$TAG" --signature SHA256SUMS.v2.sig --publishing "$game"
           got_version_id=$(jq -r '.version_id // empty' "$game/sunrise-release.json")
           got_build=$(jq -r '.build // empty' "$game/sunrise-release.json")
           got_commit=$(jq -r '.commit // empty' "$game/sunrise-release.json")
-          [[ "$got_version_id" == "$TARGET" && "$got_build" == "$TAG" && "$got_commit" == "$SHA" ]] \
-            || { echo "::error::$TAG sunrise-release.json mismatch (version_id=${got_version_id:-<missing>}, build=${got_build:-<missing>}, commit=${got_commit:-<missing>})"; exit 1; }
-          python3 tools/ci/nightly.py verify-sums --tag "sdk-$SHA" --publishing "$sdk"
-          sdk_game=$(jq -r '.build.game // empty' "$sdk/sdk.json")
-          [[ "$sdk_game" == "$TARGET" ]] \
-            || { echo "::error::sdk-$SHA sdk.json build.game is ${sdk_game:-<missing>}, expected $TARGET"; exit 1; }
+          got_channel=$(jq -r '.channel // empty' "$game/sunrise-release.json")
+          [[ "$got_version_id" == "$TARGET" && "$got_build" == "$TAG" && "$got_commit" == "$SHA" && "$got_channel" == "dev" ]] \
+            || { echo "::error::$TAG sunrise-release.json mismatch (version_id=${got_version_id:-<missing>}, build=${got_build:-<missing>}, commit=${got_commit:-<missing>}, channel=${got_channel:-<missing>})"; exit 1; }
           python3 tools/ci/nightly.py sdk-index-match "$SHA" "$game/sdk.json" "$sdk/sdk.json"
-          gh api --method PATCH "repos/$GH_REPO/releases/$GAME_ID" \
+          sdk_promoted=false
+          if [[ "$sdk_is_draft" == true ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$SDK_ID" \
+              -F draft=false -F prerelease=true -f make_latest=false > /dev/null
+            sdk_promoted=true
+          fi
+          echo "sdk=$sdk_promoted" >> "$GITHUB_OUTPUT"
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$GAME_ID" \
             -F draft=false -F prerelease=true -f make_latest=false > /dev/null
           python3 tools/ci/nightly.py prune-dev --days 7 --target "$TARGET"
-          echo "### Made public: $([[ "$SDK_PROMOTED" == true ]] && echo "sdk-$SHA, then ")$TAG" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Made public: $([[ "$sdk_promoted" == true ]] && echo "sdk-$SHA, then ")$TAG" >> "$GITHUB_STEP_SUMMARY"
 
   # The SDK's generated modding book, once the SDK is public (when it was public already, its publication did it).
   book:

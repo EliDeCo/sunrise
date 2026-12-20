@@ -117,6 +117,7 @@ class ReleaseDevTests(unittest.TestCase):
         self.assertEqual(self.dev["dev"]["needs"], "decide")
 
     def test_dev_builds_never_queue_with_nightlies_and_dry_runs_isolate(self):
+        self.assertEqual(self.workflow["concurrency"]["queue"], "max")
         group = self.workflow["concurrency"]["group"]
         self.assertIn("format('{0}', inputs.dry_run) != 'false'", group)
         self.assertIn("startsWith(github.ref, 'refs/heads/dev/')", group)
@@ -124,6 +125,7 @@ class ReleaseDevTests(unittest.TestCase):
         self.assertIn("format('game-release-{0}-dry-run-{1}', inputs.kind, github.run_id)", group)
         self.assertIn("format('game-release-{0}-{1}', inputs.kind, github.ref)", group)
         for job_name, kind in (("dev", "dev"), ("nightly", "nightly")):
+            self.assertEqual(self.jobs[job_name]["concurrency"]["queue"], "max", job_name)
             job_group = self.jobs[job_name]["concurrency"]["group"]
             self.assertIn(
                 f"needs.decide.outputs.publish == 'true' && format('game-release-{kind}-dispatch-{{0}}', needs.decide.outputs.target)",
@@ -138,15 +140,16 @@ class ReleaseDevTests(unittest.TestCase):
         self.assertEqual(reuse["name"], "Reuse the merged head's passed gate")
         self.assertEqual(reuse["if"], "github.event_name == 'push' && github.ref == 'refs/heads/main'")
         promote = load("promote-dev.yml")
-        self.assertEqual(list(promote["jobs"]), ["resolve", "promote-sdk", "promote", "book"])
+        self.assertEqual(list(promote["jobs"]), ["resolve", "promote", "book"])
         resolve_run = promote["jobs"]["resolve"]["steps"][-1]["run"]
         self.assertIn("authorize \\\n", resolve_run)
         self.assertIn("--publish-kind dev --dry-run false --require-publish", resolve_run)
         self.assertIn("parse-release-tag", resolve_run)
         self.assertIn('git merge-base --is-ancestor "$sha" "refs/remotes/origin/$branch"', resolve_run)
         self.assertIn("assert_commit_version", resolve_run)
-        self.assertEqual(promote["jobs"]["promote-sdk"]["needs"], "resolve")
-        self.assertEqual(promote["jobs"]["promote"]["needs"], ["resolve", "promote-sdk"])
+        self.assertEqual(promote["jobs"]["promote"]["needs"], "resolve")
+        self.assertEqual(promote["jobs"]["book"]["needs"], ["resolve", "promote"])
+        self.assertIn("needs.promote.outputs.sdk == 'true'", promote["jobs"]["book"]["if"])
         self.assertIn("github.ref == 'refs/heads/main'", promote["jobs"]["book"]["if"])
         prebuilt = load("prebuilt-game.yml")
         self.assertEqual(
@@ -156,37 +159,52 @@ class ReleaseDevTests(unittest.TestCase):
         )
 
     def test_shared_release_write_locks_and_recovery_wal_refusal(self):
+        sdk_pub = load("sdk-publish.yml")["jobs"]["publish"]["concurrency"]
+        nightly_pub = load("nightly-build.yml")["jobs"]["publish"]["concurrency"]
+        attach_sdk = load("macos-attach.yml")["jobs"]["attach-sdk"]["concurrency"]
+        attach_game = load("macos-attach.yml")["jobs"]["attach-game"]["concurrency"]
+        promote_conc = load("promote-dev.yml")["jobs"]["promote"]["concurrency"]
+        for name, conc in (
+            ("sdk-publish", sdk_pub),
+            ("nightly-build", nightly_pub),
+            ("attach-sdk", attach_sdk),
+            ("attach-game", attach_game),
+            ("promote-dev", promote_conc),
+        ):
+            self.assertEqual(conc["queue"], "max", name)
+            self.assertEqual(conc["cancel-in-progress"], "false", name)
+        self.assertEqual(sdk_pub["group"], "sdk-release-write-${{ inputs.commit }}")
+        self.assertEqual(attach_sdk["group"], "sdk-release-write-${{ inputs.commit }}")
+        self.assertEqual(promote_conc["group"], "sdk-release-write-${{ needs.resolve.outputs.sha }}")
         self.assertEqual(
-            load("sdk-publish.yml")["jobs"]["publish"]["concurrency"]["group"],
-            "sdk-release-write-${{ inputs.commit }}",
-        )
-        self.assertEqual(
-            load("macos-attach.yml")["jobs"]["attach-sdk"]["concurrency"]["group"],
-            "sdk-release-write-${{ inputs.commit }}",
-        )
-        self.assertEqual(
-            load("promote-dev.yml")["jobs"]["promote-sdk"]["concurrency"]["group"],
-            "sdk-release-write-${{ needs.resolve.outputs.sha }}",
-        )
-        self.assertEqual(
-            load("nightly-build.yml")["jobs"]["publish"]["concurrency"]["group"],
+            nightly_pub["group"],
             "${{ inputs.kind == 'nightly' && format('nightly-release-write-{0}', needs.pick.outputs.target) || "
+            "inputs.kind == 'dev' && format('sdk-release-write-{0}', needs.pick.outputs.sha) || "
             "format('release-write-{0}', needs.pick.outputs.tag) }}",
         )
         self.assertEqual(
-            load("macos-attach.yml")["jobs"]["attach-game"]["concurrency"]["group"],
+            attach_game["group"],
             "${{ inputs.kind == 'nightly' && format('nightly-release-write-{0}', needs.authorize.outputs.target) || "
+            "inputs.kind == 'dev' && format('sdk-release-write-{0}', inputs.commit) || "
             "format('release-write-{0}', inputs.release_tag) }}",
         )
-        self.assertEqual(
-            load("promote-dev.yml")["jobs"]["promote"]["concurrency"]["group"],
-            "release-write-${{ inputs.tag }}",
+        promote_run = load("promote-dev.yml")["jobs"]["promote"]["steps"][-1]["run"]
+        self.assertIn('check-no-recovery --id "$SDK_ID"', promote_run)
+        self.assertIn('check-no-recovery --id "$GAME_ID"', promote_run)
+        self.assertIn("sunrise-attach-recovery.json WAL asset detected", promote_run)
+        sdk_release_run = load("sdk-publish.yml")["jobs"]["publish"]["steps"][7]["run"]
+        self.assertLess(
+            sdk_release_run.index('nightly.py check-no-recovery "$TAG"'),
+            sdk_release_run.index('gh release delete "$TAG" --yes'),
         )
-        promote_jobs = load("promote-dev.yml")["jobs"]
-        for name in ("promote-sdk", "promote"):
-            run = promote_jobs[name]["steps"][-1]["run"]
-            self.assertIn('select(.name == "sunrise-attach-recovery.json")', run, name)
-            self.assertIn("sunrise-attach-recovery.json WAL asset detected", run, name)
+        dev_publish_run = next(
+            s["run"] for s in load("nightly-build.yml")["jobs"]["publish"]["steps"]
+            if s.get("name") == "Publish as the dev-<date>-<short> pre-release"
+        )
+        self.assertLess(
+            dev_publish_run.index('nightly.py check-no-recovery "$TAG"'),
+            dev_publish_run.index('gh release delete "$TAG" --yes'),
+        )
 
 
 class NightlyBuildDevTests(unittest.TestCase):
@@ -213,16 +231,93 @@ class NightlyBuildDevTests(unittest.TestCase):
         self.assertNotIn("prune-dev", run)
         promote = load("promote-dev.yml")
         self.assertEqual(set(promote["on"]), {"workflow_dispatch"})
-        sdk_run = promote["jobs"]["promote-sdk"]["steps"][-1]["run"]
-        self.assertIn('repos/$GH_REPO/releases/$SDK_ID', sdk_run)
-        self.assertIn('-F draft=false -F prerelease=true -f make_latest=false', sdk_run)
-        self.assertIn('sdk-index-match "$SHA" "$game/sdk.json" "$sdk/sdk.json"', sdk_run)
-        self.assertIn('[[ "$sdk_game" == "$TARGET" ]]', sdk_run)
         public = promote["jobs"]["promote"]["steps"][-1]["run"]
-        self.assertIn('[[ "$(jq -r \'.draft\' <<< "$sdk_live")" == false ]]', public)
-        self.assertLess(public.index('-F draft=false -F prerelease=true -f make_latest=false'),
-                        public.index('prune-dev --days 7 --target "$TARGET"'))
         self.assertIn('sdk-index-match "$SHA" "$game/sdk.json" "$sdk/sdk.json"', public)
+        self.assertIn('got_game != target', public)
+        sdk_patch = public.index('gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$SDK_ID"')
+        game_patch = public.index('gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$GAME_ID"')
+        self.assertLess(public.index('verify-sums --tag "$SIGN_FOR" --publishing "$game"'), sdk_patch)
+        self.assertLess(public.index('verify-sums --tag "$TAG" --signature SHA256SUMS.v2.sig --publishing "$game"'), sdk_patch)
+        self.assertLess(public.index('sdk-index-match "$SHA" "$game/sdk.json" "$sdk/sdk.json"'), sdk_patch)
+        self.assertLess(sdk_patch, game_patch)
+        self.assertLess(game_patch, public.index('prune-dev --days 7 --target "$TARGET"'))
+
+    @unittest.skipIf(os.name == "nt", "executes the POSIX promote step")
+    def test_promote_dev_never_patches_sdk_or_game_when_verification_or_wal_fails(self):
+        script = load("promote-dev.yml")["jobs"]["promote"]["steps"][-1]["run"]
+        sha = "a" * 40
+        tag = "dev-2026-12-20-aaaaaaa"
+        cases = (
+            ("game_sums_fail", "sums_fail", False, False, False, []),
+            ("game_wal_file", "ok", True, False, False, []),
+            ("sdk_wal_check", "ok", False, True, False, []),
+            ("both_pass", "ok", False, False, True, ["PATCH:101", "PATCH:202"]),
+        )
+        for label, sums_mode, game_wal, sdk_wal_check, expect_ok, expect_patches in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                bin_dir = Path(tmp, "bin")
+                bin_dir.mkdir()
+                log = Path(tmp, "patches.log")
+                out = Path(tmp, "out")
+                summary = Path(tmp, "summary")
+                runner_temp = Path(tmp, "runner")
+                runner_temp.mkdir()
+                (bin_dir / "gh").write_text(
+                    "#!/bin/sh\n"
+                    "if [ \"$1\" = api ] && [ \"$2\" = --method ] && [ \"$3\" = PATCH ]; then\n"
+                    "  id=\"${4##*/}\"\n"
+                    "  echo \"PATCH:$id\" >> \"$PATCH_LOG\"\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "case \"$*\" in\n"
+                    "  *releases/101*) printf '{\"id\":101,\"tag_name\":\"sdk-%s\",\"draft\":true,\"assets\":[]}\\n' \"$SHA\" ;;\n"
+                    "  *releases/202*) printf '{\"id\":202,\"tag_name\":\"%s\",\"draft\":true,\"assets\":[]}\\n' \"$TAG\" ;;\n"
+                    "  *) exit 1 ;;\n"
+                    "esac\n"
+                )
+                (bin_dir / "gh").chmod(0o755)
+                (bin_dir / "python3").write_text(
+                    "#!/bin/sh\n"
+                    "case \"$*\" in\n"
+                    "  *check-no-recovery*) [ \"$FAIL_WAL_CHECK\" = 1 ] && exit 1 || exit 0 ;;\n"
+                    "  *download-release-by-id*)\n"
+                    "    dir=\"$4\"; mkdir -p \"$dir\"\n"
+                    "    printf '{\"build\":{\"commit\":\"%s\",\"game\":\"26.3\"}}' \"$SHA\" > \"$dir/sdk.json\"\n"
+                    "    if [ \"$5\" = --expect-tag ] && [ \"$6\" = \"$TAG\" ]; then\n"
+                    "      printf '{\"version_id\":\"26.3\",\"build\":\"%s\",\"commit\":\"%s\",\"channel\":\"dev\"}' \"$TAG\" \"$SHA\" > \"$dir/sunrise-release.json\"\n"
+                    "      [ \"$ADD_GAME_WAL\" = 1 ] && echo '{}' > \"$dir/sunrise-attach-recovery.json\"\n"
+                    "    fi\n"
+                    "    exit 0 ;;\n"
+                    "  *verify-sums*)\n"
+                    "    case \"$*\" in *\"--tag $TAG\"*|*\"--tag dev \"*) [ \"$SUMS_MODE\" = sums_fail ] && exit 1 ;; esac\n"
+                    "    exit 0 ;;\n"
+                    "  *sdk-index-match*|*prune-dev*|*\"- \"$SHA) exit 0 ;;\n"
+                    "  *) exit 0 ;;\n"
+                    "esac\n"
+                )
+                (bin_dir / "python3").chmod(0o755)
+                env = {
+                    **os.environ,
+                    "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                    "GITHUB_REPOSITORY": "sunrise-org/sunrise",
+                    "GITHUB_OUTPUT": str(out),
+                    "GITHUB_STEP_SUMMARY": str(summary),
+                    "RUNNER_TEMP": str(runner_temp),
+                    "TAG": tag, "SHA": sha, "TARGET": "26.3", "SIGN_FOR": "dev", "ALSO_FOR": tag,
+                    "GAME_ID": "202", "SDK_ID": "101", "RELEASES_PAUSED": "",
+                    "PATCH_LOG": str(log),
+                    "SUMS_MODE": sums_mode,
+                    "ADD_GAME_WAL": "1" if game_wal else "0",
+                    "FAIL_WAL_CHECK": "1" if sdk_wal_check else "0",
+                }
+                result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=tmp, env=env,
+                                        capture_output=True, text=True)
+                patches = log.read_text().splitlines() if log.exists() else []
+                if expect_ok:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(patches, expect_patches)
 
     def test_the_channel_signed_and_checked_is_the_kind(self):
         sign = self.workflow["jobs"]["sign"]["steps"][2]
@@ -628,6 +723,92 @@ class ResumeRecoveryHardeningTests(unittest.TestCase):
         self.assertEqual(uploaded, [])
         self.assertEqual(deleted, [])
         self.assertIn(nightly.ATTACH_RECOVERY_ASSET, {name for name, _ in assets.values()})
+
+
+class RecoveryWalGuardTests(unittest.TestCase):
+    SHA = "b" * 40
+    TAG = f"sdk-{SHA}"
+
+    def test_require_no_recovery_wal_rejects_public_and_draft_and_allows_clean_or_404(self):
+        wal_asset = {"name": nightly.ATTACH_RECOVERY_ASSET}
+        # By ID: WAL rejected, clean and 404 allowed.
+        with mock.patch.object(nightly, "gh", return_value=json.dumps({"assets": [wal_asset]})):
+            with self.assertRaisesRegex(SystemExit, nightly.ATTACH_RECOVERY_ASSET):
+                nightly.require_no_recovery_wal(release_id=123)
+        with mock.patch.object(nightly, "gh", return_value=json.dumps({"assets": [{"name": "sdk.json"}]})):
+            nightly.require_no_recovery_wal(release_id=123)
+        with mock.patch.object(nightly, "gh", side_effect=SystemExit("gh api: HTTP 404 Not Found")):
+            nightly.require_no_recovery_wal(release_id=123)
+
+        # By tag: public WAL rejected.
+        with mock.patch.object(nightly, "gh", return_value=json.dumps({"assets": [wal_asset]})):
+            with self.assertRaisesRegex(SystemExit, nightly.ATTACH_RECOVERY_ASSET):
+                nightly.require_no_recovery_wal(self.TAG)
+
+        # By tag: tag endpoint 404 falls through to paginated list and rejects draft carrying WAL.
+        def draft_gh(*args, check=True):
+            if "/releases/tags/" in args[-1]:
+                raise SystemExit("gh api: HTTP 404 Not Found")
+            return json.dumps([{"tag_name": self.TAG, "draft": True, "assets": [wal_asset]}])
+
+        with mock.patch.object(nightly, "gh", side_effect=draft_gh):
+            with self.assertRaisesRegex(SystemExit, nightly.ATTACH_RECOVERY_ASSET):
+                nightly.require_no_recovery_wal(self.TAG)
+
+        # By tag: absent on both tag and list endpoints passes.
+        def missing_gh(*args, check=True):
+            if "/releases/tags/" in args[-1]:
+                raise SystemExit("gh api: HTTP 404 Not Found")
+            return json.dumps([])
+
+        with mock.patch.object(nightly, "gh", side_effect=missing_gh):
+            nightly.require_no_recovery_wal(self.TAG)
+
+    def test_ready_sdk_shas_published_index_and_require_sdk_reject_recovery_wal(self):
+        complete_assets = [{"name": name} for name in nightly.SDK_ASSETS]
+        wal_assets = complete_assets + [{"name": nightly.ATTACH_RECOVERY_ASSET}]
+        clean_sha = "c" * 40
+        pages = [[
+            {"tag_name": f"sdk-{self.SHA}", "draft": False, "assets": wal_assets},
+            {"tag_name": f"sdk-{clean_sha}", "draft": False, "assets": complete_assets},
+        ]]
+        with mock.patch.object(nightly.train, "gh_json", return_value=pages):
+            self.assertEqual(nightly.ready_sdk_shas(), {clean_sha})
+        with mock.patch.object(nightly, "gh", return_value=json.dumps({"assets": [{"name": nightly.ATTACH_RECOVERY_ASSET}]})):
+            with self.assertRaisesRegex(SystemExit, nightly.ATTACH_RECOVERY_ASSET):
+                nightly.published_index(self.SHA)
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "sunrise-org/sunrise"}), \
+                mock.patch.object(nightly.train, "gh_json", return_value=pages):
+            with self.assertRaisesRegex(SystemExit, f"no complete sdk-{self.SHA} release"):
+                nightly.require_sdk(self.SHA)
+
+    def test_rotate_refuses_rolling_or_same_day_dated_release_with_recovery_wal(self):
+        wal_asset = {"name": nightly.ATTACH_RECOVERY_ASSET}
+        # Rolling release carries WAL -> zero edit/delete calls.
+        calls = []
+        def rolling_gh(*args, check=True):
+            calls.append(args)
+            return json.dumps({"name": "Nightly 2026-12-20 · aaaaaaa", "assets": [wal_asset]})
+        with mock.patch.dict(os.environ, {"RELEASES_PAUSED": "", "FORCE": ""}), \
+                mock.patch.object(nightly, "gh", side_effect=rolling_gh):
+            with self.assertRaisesRegex(SystemExit, nightly.ATTACH_RECOVERY_ASSET):
+                nightly.rotate(tag="nightly")
+        self.assertFalse(any(c[:2] in (("release", "edit"), ("release", "delete")) for c in calls))
+
+        # Same-day dated release carries WAL -> zero edit/delete calls.
+        dated_calls = []
+        def dated_gh(*args, check=True):
+            dated_calls.append(args)
+            if args[:3] == ("release", "view", "nightly-26.4"):
+                return json.dumps({"name": "Nightly 26.4 2026-12-20 · aaaaaaa", "assets": []})
+            if args[:3] == ("release", "view", "nightly-26.4-2026-12-20"):
+                return json.dumps({"tagName": "nightly-26.4-2026-12-20", "assets": [wal_asset]})
+            raise AssertionError(f"unexpected gh call: {args}")
+        with mock.patch.dict(os.environ, {"RELEASES_PAUSED": "", "FORCE": ""}), \
+                mock.patch.object(nightly, "gh", side_effect=dated_gh):
+            with self.assertRaisesRegex(SystemExit, nightly.ATTACH_RECOVERY_ASSET):
+                nightly.rotate(tag="nightly-26.4")
+        self.assertFalse(any(c[:2] in (("release", "edit"), ("release", "delete")) for c in dated_calls))
 
 
 if __name__ == "__main__":

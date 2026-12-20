@@ -138,7 +138,8 @@ fn main() -> ExitCode {
             pinned_manifest(Path::new("."))?;
             // Resolved once: the report and the manifest name the same build, even when a Nightly
             // is published in between.
-            let requested = build.unwrap_or(sunrise_release_sign::NIGHTLY);
+            let default_nightly = default_nightly_tag();
+            let requested = build.unwrap_or(&default_nightly);
             let sunrise = resolve_build(requested)?;
             let project = Path::new(".");
             // The lock names the SDK's local packages, so it moves with the pin: a release
@@ -465,10 +466,53 @@ fn new_with(
     Ok(())
 }
 
+fn default_nightly_tag_for(game: &str) -> String {
+    if game == sunrise_release_sign::LEGACY_GAME_LINE {
+        sunrise_release_sign::NIGHTLY.to_owned()
+    } else {
+        sunrise_release_sign::channel_tag_for(sunrise_release_sign::Channel::Nightly, Some(game))
+    }
+}
+
+fn default_nightly_tag() -> String {
+    default_nightly_tag_for(sunrise_mod_package::sdk::GAME)
+}
+
+fn resolve_keys<'a>(
+    base: &sdk_fetch::Base,
+    sdk_keys: &'a [sunrise_release_sign::PublicKey],
+    release_keys: &'a [sunrise_release_sign::PublicKey],
+    sunrise: &str,
+) -> &'a [sunrise_release_sign::PublicKey] {
+    // Only local folder Nightly fixtures use debug-only SDK trust; URLs and stable/dev tags stay on release keys.
+    if matches!(base, sdk_fetch::Base::Folder(_))
+        && sunrise_release_sign::parse_nightly_tag(sunrise).is_some()
+    {
+        sdk_keys
+    } else {
+        release_keys
+    }
+}
+
+fn resolve_build_from(
+    base: &sdk_fetch::Base,
+    sdk_keys: &[sunrise_release_sign::PublicKey],
+    release_keys: &[sunrise_release_sign::PublicKey],
+    sunrise: &str,
+) -> Result<String, String> {
+    sdk_fetch::resolve(
+        base,
+        resolve_keys(base, sdk_keys, release_keys, sunrise),
+        sunrise,
+    )
+}
+
 /// Resolve the build name (a sha or release tag) that a native mod will pin.
 fn resolve_build(sunrise: &str) -> Result<String, String> {
-    sdk_fetch::resolve(
-        &sdk_fetch::Base::from_env(),
+    let base = sdk_fetch::Base::from_env();
+    resolve_build_from(
+        &base,
+        &sdk_fetch::keys(),
         &sdk_fetch::release_keys(),
         sunrise,
     )
@@ -571,7 +615,8 @@ fn new_native(
     if id.len() > 64 {
         return Err(format!("mod id {id}: 64 characters at most"));
     }
-    let requested = sunrise.unwrap_or(sunrise_release_sign::NIGHTLY);
+    let default_nightly = default_nightly_tag();
+    let requested = sunrise.unwrap_or(&default_nightly);
     let sunrise = resolve(requested)?;
     let sunrise = sunrise.as_str();
     // The folder is made exclusively, so anything already at the path (a dangling link included)
@@ -1891,5 +1936,109 @@ served_by = \"horizon_java\"
         std::fs::remove_file(recipe).unwrap();
         check_remainder("runes_extra:host_bowl");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn default_nightly_tag_matches_game_line() {
+        assert_eq!(default_nightly_tag_for("26.3"), "nightly");
+        assert_eq!(default_nightly_tag_for("26.4"), "nightly-26.4");
+        assert_eq!(default_nightly_tag_for("26.4.1"), "nightly-26.4.1");
+    }
+
+    #[test]
+    fn resolve_build_accepts_ephemeral_folder_nightly_and_keeps_other_tags_on_release_keys() {
+        use sunrise_release_sign::{self as sign, SigningKey};
+
+        let (signer, _) = SigningKey::generate().unwrap();
+        let ephemeral = sign::parse_keys(&signer.public_base64()).unwrap()[0];
+        let release_keys = sdk_fetch::release_keys();
+        let mut sdk_keys = release_keys.clone();
+        sdk_keys.push(ephemeral);
+
+        let root = tempfile::tempdir().unwrap();
+        let folder_base = sdk_fetch::Base::Folder(root.path().to_owned());
+        let url_base = sdk_fetch::Base::Url("https://example.invalid/releases".into());
+
+        assert_eq!(
+            resolve_keys(&folder_base, &sdk_keys, &release_keys, "nightly-26.4"),
+            sdk_keys.as_slice()
+        );
+        assert_eq!(
+            resolve_keys(&folder_base, &sdk_keys, &release_keys, "nightly-26.4.1"),
+            sdk_keys.as_slice()
+        );
+        assert_eq!(
+            resolve_keys(&url_base, &sdk_keys, &release_keys, "nightly-26.4"),
+            release_keys.as_slice()
+        );
+        assert_eq!(
+            resolve_keys(&folder_base, &sdk_keys, &release_keys, "26.4-0.1.0"),
+            release_keys.as_slice()
+        );
+        assert_eq!(
+            resolve_keys(
+                &folder_base,
+                &sdk_keys,
+                &release_keys,
+                "dev-26.4-2026-12-20-0123456"
+            ),
+            release_keys.as_slice()
+        );
+
+        let build_id = format!("nightly-26.4-2026-12-20-{}", &OLD_BUILD[..7]);
+        let nightly_dir = root.path().join("nightly-26.4");
+        std::fs::create_dir_all(&nightly_dir).unwrap();
+        let sdk_json = format!(
+            r#"{{"schema":1,"build":{{"commit":"{OLD_BUILD}","game":"26.4","date":"2026-12-20"}}}}"#
+        );
+        let release_json = format!(
+            r#"{{"contract":1,"launcher_min":"1.0.0","channel":"nightly","build":"{build_id}","commit":"{OLD_BUILD}","version_id":"26.4","vanilla":"26.4","protocol":778,"java_major":25,"rust":"1.99.1"}}"#
+        );
+        std::fs::write(nightly_dir.join("sdk.json"), &sdk_json).unwrap();
+        std::fs::write(nightly_dir.join(sign::RELEASE_FILE), &release_json).unwrap();
+        let sums = sign::sums_file(&[
+            ("sdk.json".into(), sign::sha256_hex(sdk_json.as_bytes())),
+            (
+                sign::RELEASE_FILE.into(),
+                sign::sha256_hex(release_json.as_bytes()),
+            ),
+        ]);
+        std::fs::write(nightly_dir.join(sign::SUMS), &sums).unwrap();
+        std::fs::write(
+            nightly_dir.join(sign::SIGNATURE),
+            signer.sign("nightly-26.4", sums.as_bytes()),
+        )
+        .unwrap();
+        std::fs::write(
+            nightly_dir.join(sign::SIGNATURE_V2),
+            signer.sign(&build_id, sums.as_bytes()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_build_from(&folder_base, &sdk_keys, &release_keys, "nightly-26.4").unwrap(),
+            OLD_BUILD
+        );
+        let err = resolve_build_from(&folder_base, &release_keys, &release_keys, "nightly-26.4")
+            .unwrap_err();
+        assert!(err.contains("signature doesn't match"), "{err}");
+
+        let stable_dir = root.path().join("26.4-0.1.0");
+        std::fs::create_dir_all(&stable_dir).unwrap();
+        std::fs::write(stable_dir.join("sdk.json"), &sdk_json).unwrap();
+        let stable_sums =
+            sign::sums_file(&[("sdk.json".into(), sign::sha256_hex(sdk_json.as_bytes()))]);
+        std::fs::write(stable_dir.join(sign::SUMS), &stable_sums).unwrap();
+        std::fs::write(
+            stable_dir.join(sign::SIGNATURE),
+            signer.sign("26.4-0.1.0", stable_sums.as_bytes()),
+        )
+        .unwrap();
+        let stable_err =
+            resolve_build_from(&folder_base, &sdk_keys, &release_keys, "26.4-0.1.0").unwrap_err();
+        assert!(
+            stable_err.contains("signature doesn't match"),
+            "{stable_err}"
+        );
     }
 }

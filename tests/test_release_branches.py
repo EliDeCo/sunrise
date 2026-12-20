@@ -68,16 +68,23 @@ def run_gate(script, cwd=ROOT, **env):
 
 
 def cutover_repo(folder, version="26.4", branches=("dev/26.3", "nightly/26.3", "release/26.3")):
-    """Clone targeting `version` whose origin has only `branches` (no `*/26.4` cutover branches)."""
-    git, commits = repository(folder, version=version)
-    for branch in branches:
-        git("push", "-q", "origin", f"{commits[0]}:refs/heads/{branch}")
+    """Clone on `main` at `version` whose `branches` point to an earlier real `26.3` commit."""
+    git, old_commits = repository(folder, version="26.3")
+    old_sha = old_commits[-1]
     clone = Path(folder, "clone")
+    write_version_rs(clone, version)
+    git("add", train.VERSION_RS)
+    git("commit", "-q", "-m", f"bump to {version}")
+    new_sha = git("rev-parse", "HEAD")
+    git("push", "-q", "origin", "main")
+    for branch in branches:
+        git("push", "-q", "origin", f"{old_sha}:refs/heads/{branch}")
+    git("fetch", "-q", "origin")
     tools_dir = clone / "tools"
     tools_dir.mkdir(exist_ok=True)
     (tools_dir / "__init__.py").write_text("", encoding="utf-8")
     shutil.copy2(ROOT / "tools/release_train.py", tools_dir / "release_train.py")
-    return clone, git, commits
+    return clone, git, [old_sha, new_sha]
 
 
 class RepositoryFixtureTests(unittest.TestCase):
@@ -510,6 +517,17 @@ class NightlyBranchTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "has no completed real daily run"):
                     train.channel_head("nightly", tested, daily_run="9/2")
 
+    def test_nightly_channel_head_fails_closed_when_local_tracking_ref_missing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            git, commits = repository(folder)
+            git("push", "-q", "origin", f"{commits[1]}:refs/heads/nightly/26.3")
+            git("update-ref", "-d", "refs/remotes/origin/nightly/26.3")
+            with mock.patch.object(train, "ROOT", Path(folder, "clone")), \
+                    mock.patch.object(train, "daily_passed", side_effect=AssertionError("not consulted")), \
+                    mock.patch.object(train, "fork_gate_passed", side_effect=AssertionError("not consulted")):
+                with self.assertRaisesRegex(SystemExit, "origin/nightly/26.3 is not available locally"):
+                    train.channel_head("nightly", "")
+
     def test_the_promotion_chain_hands_the_dailys_own_run_down_to_the_build(self):
         run_id = "${{ github.run_id }}/${{ github.run_attempt }}"
         daily = workflow("daily.yml")["jobs"]["nightly"]
@@ -693,6 +711,64 @@ class AbsentCutoverBranchTests(unittest.TestCase):
                                    env={**os.environ, "GITHUB_REF": ref, "GITHUB_REPOSITORY": REPO,
                                         "GITHUB_EVENT_NAME": DISPATCH, "RELEASES_PAUSED": ""})
                 self.assertNotEqual(r.returncode, 0, ref)
+
+    @needs_runner_shell
+    def test_two_version_cutover_rejects_wrong_version_and_partial_branches(self):
+        gates = (
+            ("daily", next(s for s in workflow("daily.yml")["jobs"]["resolve"]["steps"] if s.get("id") == "auth")["run"]),
+            ("sdk", next(s for s in workflow("sdk-publish.yml")["jobs"]["authorize"]["steps"] if s.get("id") == "authorize")["run"]),
+            ("nightly", next(s for s in workflow("release.yml")["jobs"]["decide"]["steps"] if s.get("id") == "mode")["run"]),
+            ("dev", next(s for s in workflow("release.yml")["jobs"]["decide"]["steps"] if s.get("id") == "mode")["run"]),
+        )
+        sign_step = next(s for s in workflow("sdk-publish.yml")["jobs"]["sign"]["steps"]
+                         if s.get("name") == "The commit is on its branch")["run"]
+        with tempfile.TemporaryDirectory() as folder:
+            clone, git, (v263, v264) = cutover_repo(folder)
+            def check(expected, kinds=("daily", "sdk", "nightly", "dev")):
+                for kind, script in gates:
+                    if kind in kinds:
+                        out = run_gate(script, cwd=clone, KIND=kind, DRY_INPUT="false", GITHUB_REF=MAIN, RELEASES_PAUSED="")
+                        self.assertEqual((out["publish"], out["dry_run"], out["target"]),
+                                         (str(expected).lower(), str(not expected).lower(), "26.4"), kind)
+            # 1) All */26.4 absent -> all fail closed.
+            check(False)
+            # 2) F55 repro #1: */26.4 pointing at the old 26.3 commit -> still fails closed.
+            git("push", "-q", "origin", f"{v263}:refs/heads/nightly/26.4")
+            check(False)
+            for b in ("dev/26.4", "release/26.4"):
+                git("push", "-q", "origin", f"{v263}:refs/heads/{b}")
+            check(False)
+            sign_env = {**os.environ, "COMMIT": v264, "GITHUB_REF_NAME": "main", "TARGET": "26.4",
+                        "CUTOVER_BRANCHES": "dev/26.4,nightly/26.4,release/26.4"}
+            bad_sign = subprocess.run([BASH, "-e", "-c", sign_step], cwd=clone, env=sign_env, capture_output=True, text=True)
+            self.assertNotEqual(bad_sign.returncode, 0)
+            self.assertIn("targets Minecraft '26.3', expected '26.4'", bad_sign.stdout + bad_sign.stderr)
+            # 3) F55 repro #2: only nightly/26.4 at 26.4 (dev/26.4, release/26.4 absent) -> daily/sdk still fail closed.
+            for b in ("dev/26.4", "release/26.4"):
+                git("push", "-q", "origin", f":refs/heads/{b}")
+            git("push", "-q", "--force", "origin", f"{v264}:refs/heads/nightly/26.4")
+            check(False, ("daily", "sdk"))
+            # 4) All three */26.4 at 26.4 -> daily/sdk authorize and sdk-publish sign step passes.
+            for b in ("dev/26.4", "release/26.4"):
+                git("push", "-q", "origin", f"{v264}:refs/heads/{b}")
+            check(True, ("daily", "sdk"))
+            ok_sign = subprocess.run([BASH, "-e", "-c", sign_step], cwd=clone, env=sign_env, capture_output=True, text=True)
+            self.assertEqual(ok_sign.returncode, 0, ok_sign.stdout + ok_sign.stderr)
+
+    def test_ephemeral_sdk_base_uses_versioned_nightly_layout_for_newer_lines(self):
+        cases = (
+            ("prebuilt-game-build.yml", "build", "A native mod with a C source builds through the mod tool", "sdk-base"),
+            ("book-quickstart.yml", "quickstart", "This run's SDK is the Nightly of the SDK folder", "sdk-base"),
+        )
+        for wf, job, step_name, base in cases:
+            with self.subTest(workflow=wf):
+                run = next(s["run"] for s in workflow(wf)["jobs"][job]["steps"] if s.get("name") == step_name)
+                self.assertIn('if [[ "$game" == "26.3" ]]; then', run)
+                self.assertIn(f"{base}/nightly/sdk.json", run)
+                self.assertIn(f"{base}/nightly-$game", run)
+                self.assertIn("tools/release_file.py write --channel nightly", run)
+                self.assertIn("SHA256SUMS.v2.sig", run)
+                self.assertIn('sign_dir "nightly-$game" "$build_id"', run)
 
 
 class StableHeadTests(unittest.TestCase):
