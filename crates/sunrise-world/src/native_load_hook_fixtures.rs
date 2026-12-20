@@ -29,6 +29,7 @@ pub(crate) fn install() {
                     }
                     _ => {}
                 },
+                loot_registry: || None,
                 loot_ability: |tool, ability, _tags, holds| {
                     if tool.item_id() == "test:grant" && ability == "shears_dig" {
                         *holds = true;
