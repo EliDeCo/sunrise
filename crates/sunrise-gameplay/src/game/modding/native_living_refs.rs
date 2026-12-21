@@ -422,9 +422,10 @@ impl ServerGame<'_> {
         living: LivingRef,
         id: &str,
     ) -> Option<f64> {
-        self.native_living_attribute(
+        let target = self.native_living_read_target(lp, living)?;
+        self.native_target_attribute(
             lp,
-            living,
+            target,
             id,
             sunrise_world::attribute_map::ValueKind::Computed,
         )

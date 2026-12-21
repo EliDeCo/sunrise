@@ -304,8 +304,8 @@ impl LivingRef {
 
     /// Read the stack in `slot` (`LivingEntity.getItemBySlot`). Players, mobs, armor stands
     /// and the dragon store all eight slots. An armor stand's body and saddle slots are storage
-    /// only: vanilla's `canUseSlot` refuses them for interaction. On the client only the local
-    /// player's copy is available.
+    /// only: vanilla's `canUseSlot` refuses them for interaction. On a client this reads the
+    /// equipment received for the tracked entity.
     ///
     /// Returns `Some` of `read`'s result, or `None` without calling it if the slot is empty or
     /// unavailable or the handle is stale. This does not load chunks or change equipment.

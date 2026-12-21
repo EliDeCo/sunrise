@@ -592,7 +592,7 @@ what the server sent it (vanilla's `LocalPlayer`, `ClientLevel` and `Entity` fie
 handle, an entity the client doesn't track and a level it doesn't show:
 
 - `host.entity(id)` and `host.level(dimension)`: the local player or an entity the server told the client of, and the
-  one level the client shows. `host.living(entity)` is the local player only.
+  one level the client shows. `host.living(entity)` also resolves tracked living entities.
 - `entity.position(host)`, `rotation(host)` and `delta_movement(host)`: the client's copy, interpolated as it draws it.
 - `entity.name(host)`: the synced custom name or type name, and a player's profile name, from either side's host.
 - `level.block_state(host, pos)`, `block`, `block_property` and `is_loaded`: blocks of the chunks the client holds.
@@ -601,8 +601,8 @@ handle, an entity the client doesn't track and a level it doesn't show:
 - `level.day_time(host)`: the synchronized Overworld clock in ticks (counting past 24000), advanced at the
   server-supplied rate while the client level runs. This remains the Overworld clock in the End, even though
   the sky uses the End's own default clock. Only a handle for the level the client shows can read it.
-- `living.with_equipment(host, slot, read)`, `with_hand_item`, `effect`, `effects`, `potion_affected` (`hasEffect`), `health` and `max_health`, for the local player.
-  Another entity's equipment, effects and health stay server reads, and so does every write.
+- `living.with_equipment(host, slot, read)`, `with_hand_item`, `effect`, `effects`, `potion_affected` (`hasEffect`), `health`, `max_health`, `alive` and `is_tamed`, from the client's copy of tracked living entities.
+  Base attributes, attribute modifiers and every write stay server-only.
 - `player.last_death_location(host)`, for the local player: the position the login and respawn packets carried.
 - `player.with_inventory(host, read)` lends a read-only inventory view in vanilla slot order (0 to 35 main, 36 to 42 equipment).
   Use `view.get(n)` to read slot `n`, or `view.iter().take_while(|(slot, _)| *slot < 36)` for just the main inventory.

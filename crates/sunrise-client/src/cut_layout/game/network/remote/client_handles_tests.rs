@@ -574,7 +574,26 @@ fn client_handle_reads_answer_from_the_clients_copy() {
                     })
                     .is_some()
             );
-            assert!(game.living(lp, other).is_none(), "only the local player");
+            let living = game.living(lp, other).expect("the tracked pig is living");
+            let speed = game.remote_effect_network_id("speed").unwrap();
+            game.handle_packet(
+                lp,
+                C::UpdateMobEffect(play::UpdateMobEffect {
+                    id: 31,
+                    effect: speed,
+                    amplifier: 1,
+                    duration: 600,
+                    flags: 2,
+                }),
+            )
+            .unwrap();
+            let host =
+                &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp };
+            let speed = mod_platform::__private::part_tests::effect_key("minecraft:speed");
+            let effect = living
+                .effect(host, speed)
+                .expect("the received speed effect");
+            assert_eq!((effect.duration, effect.amplifier), (600, 1));
             assert!(game.entity(lp, 99).is_none());
             let untracked = EntityRef::new(
                 me.epoch(),
@@ -598,6 +617,7 @@ fn client_handle_reads_answer_from_the_clients_copy() {
             // The spawn tracks an item before its item-stack metadata supplies a body.
             game.spawn_entity(lp, 32, "minecraft:item", [10.0, 64.0, 12.0], [0.0; 3]);
             let pending = game.entity(lp, 32).unwrap();
+            assert!(game.living(lp, pending).is_none());
             assert_eq!(
                 pending.visit_parts(
                     &sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp: &*lp },

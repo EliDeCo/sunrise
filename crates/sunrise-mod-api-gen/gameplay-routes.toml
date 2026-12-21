@@ -1035,6 +1035,18 @@ kind = "shared_trait"
 lp = "shared"
 owner = "::sunrise_gameplay_common::game::native_living_body::NativeLivingBodyGameExt6<'_>"
 
+[host.client."LivingBackend::living_alive"]
+borrow = "shared"
+kind = "shared_trait"
+lp = "shared"
+owner = "::sunrise_gameplay_common::game::native_living_body::NativeLivingBodyGameExt6<'_>"
+
+[host.client."LivingBackend::living_is_tamed"]
+borrow = "shared"
+kind = "local"
+lp = "shared"
+owner = "crate::game::ClientGame<'_>"
+
 [host.client."LivingBackend::living_health"]
 borrow = "shared"
 kind = "shared_trait"
@@ -2400,6 +2412,18 @@ borrow = "shared"
 kind = "shared_trait"
 lp = "shared"
 owner = "::sunrise_gameplay_common::game::native_living_body::NativeLivingBodyGameExt6<'_>"
+
+[host.server."LivingBackend::living_alive"]
+borrow = "shared"
+kind = "local"
+lp = "shared"
+owner = "crate::game::ServerGame<'_>"
+
+[host.server."LivingBackend::living_is_tamed"]
+borrow = "shared"
+kind = "local"
+lp = "shared"
+owner = "crate::game::ServerGame<'_>"
 
 [host.server."LivingBackend::living_health"]
 borrow = "shared"
@@ -4038,7 +4062,6 @@ server = [
     "LevelWorldgenBackendMut::level_place_feature",
     "LevelWorldgenBackendMut::level_place_placed_feature",
     "LevelWorldgenBackendMut::level_set_biome",
-    "LivingBackend::living_alive",
     "LivingBackend::living_bed_orientation",
     "LivingBackend::living_can_breathe_underwater",
     "LivingBackend::living_can_freeze",
@@ -4046,7 +4069,6 @@ server = [
     "LivingBackend::living_equipment_drop_chance",
     "LivingBackend::living_has_line_of_sight",
     "LivingBackend::living_in_melee_range",
-    "LivingBackend::living_is_tamed",
     "LivingBackend::living_item_use_remaining",
     "LivingBackend::living_kill_credit",
     "LivingBackend::living_last_attacker",
