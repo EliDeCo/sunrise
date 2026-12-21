@@ -471,6 +471,7 @@ impl crate::game::ClientGame<'_> {
         let emissive_sprites = super::client_reload::collect_emissive_sprites();
         crate::game::client_side::mods_client::register_fluid_models(
             self.common.options.execution_role,
+            sunrise_client::fluid_models::register,
         );
         let stage = move |progress: &sunrise_gameplay_common::game::Progress| {
             let Some(client_res) = client_res_slot.get() else {
@@ -904,8 +905,14 @@ fn stage_pack_with_emissive(
                         let game = sunrise_assets::resource_source::ResourceSource::directory(
                             vanilla_root.to_path_buf(),
                         );
-                        HudAtlas::build_over_and_limit(&source, &source, &game, max_atlas_size)
-                            .map_err(|e| e.to_string())
+                        HudAtlas::build_over_and_limit(
+                            &source,
+                            &source,
+                            &game,
+                            max_atlas_size,
+                            &sunrise_client::fluid_models::camera_looks(),
+                        )
+                        .map_err(|e| e.to_string())
                     },
                 );
                 let panorama = sunrise_gameplay_common::game::resource_load::named_scope(

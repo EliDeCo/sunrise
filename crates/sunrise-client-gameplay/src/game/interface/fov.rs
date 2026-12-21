@@ -14,7 +14,7 @@ use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
 
 use sunrise_client::{
     camera::{BobState, CameraFluid, bob_matrix, field_of_view_modifier, spinning_effect_matrix},
-    fog::{FogType, fog_type},
+    fog::{CameraBlockSample, FogType, fog_type},
     hud::HudBatch,
     hud_layout, hud_overlays,
 };
@@ -178,22 +178,46 @@ impl ClientGame<'_> {
     /// then replace the answer (`camera_submersion`). Every client reader of the camera's fluid
     /// reads it.
     pub fn camera_fog_type(&self, lp: &crate::game::ClientTurn, camera: [f64; 3]) -> FogType {
-        let mut fog_type = self.camera_fog_type_seen(lp, camera);
+        self.camera_fog_type_sampled(lp, camera, None)
+    }
+    /// [`Self::camera_fog_type`], keeping the raw state its read of the camera's block found in
+    /// `sample`, when there is one, for the frame's mod fluid test.
+    pub(in crate::game) fn camera_fog_type_sampled(
+        &self,
+        lp: &crate::game::ClientTurn,
+        camera: [f64; 3],
+        sample: Option<&CameraBlockSample>,
+    ) -> FogType {
+        let mut fog_type = self.camera_fog_type_seen(lp, camera, sample);
         self.native_camera_submersion(lp, camera, &mut fog_type);
         fog_type
     }
     /// The fog type at `camera` as the blocks the camera sees there give it. Both paths go
-    /// through the replaceable `fog_type`.
-    fn camera_fog_type_seen(&self, lp: &crate::game::ClientTurn, camera: [f64; 3]) -> FogType {
+    /// through the replaceable `fog_type`. `sample` keeps each read state before `seen` answers.
+    fn camera_fog_type_seen(
+        &self,
+        lp: &crate::game::ClientTurn,
+        camera: [f64; 3],
+        sample: Option<&CameraBlockSample>,
+    ) -> FogType {
         let (world, facts, near) = (
             &lp.common.lv.world,
             self.common.res.facts(),
             self.near_plane(),
         );
         if !mod_api::__private::has_scoped_hook(mod_api::HookId::StateAtViewpoint) {
-            return fog_type(world, facts, camera, &near, &|state, _| state);
+            return match sample {
+                None => fog_type(world, facts, camera, &near, &|state, _| state),
+                Some(sample) => fog_type(world, facts, camera, &near, &|state, at| {
+                    sample.record(state, at);
+                    state
+                }),
+            };
         }
         let seen = |state, [x, y, z]: [i32; 3]| {
+            if let Some(sample) = sample {
+                sample.record(state, [x, y, z]);
+            }
             if !sunrise_gameplay_common::game::api_values::block_state::block_listens(
                 mod_api::HookId::StateAtViewpoint,
                 state,

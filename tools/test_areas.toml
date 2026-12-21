@@ -443,6 +443,8 @@ paths = [
   "crates/sunrise-shader*", "crates/sunrise-hdr/*", "crates/sunrise-client-gameplay/src/game/world/packs/*",
   "crates/sunrise-client-gameplay/src/game/entities/pickups.rs", "crates/sunrise-client-gameplay/src/game/interface/item_draw.rs",
   "crates/sunrise-client-gameplay/src/game/modding/native_block_model_properties.rs",
+  "crates/sunrise-client-gameplay/src/game/interface/block_screen_effect_draw_tests.rs",
+  "crates/sunrise-client-gameplay/src/game/interface/client_reload/texture_atlases.rs",
 ]
 cargo = [
   { package = "sunrise-assets", target = "lib", filter = "" },
@@ -459,6 +461,8 @@ cargo = [
   { package = "sunrise-client-gameplay", target = "lib", filter = "game::client_side::packs::overlay_gate_tests::" },
   { package = "sunrise-client-gameplay", target = "lib", filter = "game::client_side::packs::reload_overlay_deadline_tests::" },
   { package = "sunrise-client-gameplay", target = "lib", filter = "game::client_side::item_draw::tests::pickup_particle_keeps_the_item_model_resolved_when_it_was_taken" },
+  { package = "sunrise-client-gameplay", target = "lib", filter = "game::client_side::block_screen_effect_draw_tests::" },
+  { package = "sunrise-client-gameplay", target = "lib", filter = "game::client_side::client_reload::texture_atlases::tests::" },
   { package = "sunrise-client-render", target = "test:standard_pack_gpu_entities", filter = "" },
   { package = "sunrise-client", target = "lib", filter = "game::server_side::advancements::" }, { package = "sunrise-client-gameplay", target = "lib", filter = "game::server_side::advancements::" }, { package = "sunrise-gameplay", target = "lib", filter = "game::server_side::advancements::" },
   { package = "sunrise-client", target = "lib", filter = "game::client_side::advancements_client::" }, { package = "sunrise-client-gameplay", target = "lib", filter = "game::client_side::advancements_client::" },

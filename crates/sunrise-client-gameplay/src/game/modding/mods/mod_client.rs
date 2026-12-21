@@ -137,13 +137,18 @@ pub fn register_standalone_models(role: ExecutionRole) {
     if let Some(registrations) = collect_standalone_models(role) {
         sunrise_client::models::register_standalone(registrations);
     }
-    register_fluid_models(role);
+    register_fluid_models(role, sunrise_client::fluid_models::register);
 }
 
-/// Recollect before each resource bake, retaining registration-phase attribution.
-pub(in crate::game) fn register_fluid_models(role: ExecutionRole) {
+/// Recollect before each resource bake, retaining registration-phase attribution, and hand the
+/// models to `register`: the game's is `sunrise_client::fluid_models::register`, its
+/// process-wide table.
+pub(in crate::game) fn register_fluid_models(
+    role: ExecutionRole,
+    register: impl FnOnce(Vec<sunrise_mod_package::content::FluidModel>),
+) {
     if let Some(models) = collect_fluid_models(role) {
-        sunrise_client::fluid_models::register(models);
+        register(models);
     }
 }
 
@@ -768,36 +773,45 @@ mod tests {
             .into(),
             || {
                 mod_platform::__private::with_test_packages(&["reload_fluid"], || {
-                    sunrise_client::fluid_models::set_world_looks([
-                        &sunrise_mod_package::content::FluidLook {
-                            id: "reload_fluid:oil".into(),
-                            sprite: None,
-                            tint: None,
-                            world: Some(Default::default()),
-                            bucket_item: None,
-                            measures: Default::default(),
-                        },
-                    ]);
-                    super::register_fluid_models(ExecutionRole::Client);
-                    assert_eq!(
-                        sunrise_client::fluid_models::resolved()[0].still,
-                        "reload_fluid:block/oil_0"
-                    );
+                    // A table of the test's own: the game's process-wide one stays untouched.
+                    let mut table = sunrise_client::fluid_models::FluidData::new();
+                    table.set_looks([&sunrise_mod_package::content::FluidLook {
+                        id: "reload_fluid:oil".into(),
+                        sprite: None,
+                        tint: None,
+                        world: Some(Default::default()),
+                        bucket_item: None,
+                        measures: Default::default(),
+                        camera: Default::default(),
+                    }]);
+                    // The reload's own call, into the test's table.
+                    let reload = |table: &mut sunrise_client::fluid_models::FluidData| {
+                        super::register_fluid_models(ExecutionRole::Client, |models| {
+                            table.set_registered(models)
+                        })
+                    };
+                    reload(&mut table);
+                    assert_eq!(table.resolved()[0].still, "reload_fluid:block/oil_0");
                     generation.store(1, Ordering::SeqCst);
-                    super::register_fluid_models(ExecutionRole::Client);
-                    assert_eq!(
-                        sunrise_client::fluid_models::resolved()[0].still,
-                        "reload_fluid:block/oil_1"
-                    );
+                    reload(&mut table);
+                    assert_eq!(table.resolved()[0].still, "reload_fluid:block/oil_1");
+                    // A server never collects, so its table keeps what it had.
+                    super::register_fluid_models(ExecutionRole::DedicatedServer, |_| {
+                        unreachable!("a server registers no fluid models")
+                    });
                     // An item's fluid layer follows the same reload.
-                    let item_still = || {
-                        sunrise_client::fluid_models::item_appearance("reload_fluid:oil")
+                    let item_still = |table: &sunrise_client::fluid_models::FluidData| {
+                        table
+                            .item_appearance("reload_fluid:oil")
                             .map(|appearance| appearance.still)
                     };
-                    assert_eq!(item_still().as_deref(), Some("reload_fluid:block/oil_1"));
-                    sunrise_client::fluid_models::register(vec![]);
-                    sunrise_client::fluid_models::set_world_looks([]);
-                    assert_eq!(item_still(), None);
+                    assert_eq!(
+                        item_still(&table).as_deref(),
+                        Some("reload_fluid:block/oil_1")
+                    );
+                    table.set_registered(vec![]);
+                    table.set_looks([]);
+                    assert_eq!(item_still(&table), None);
                 });
             },
         );

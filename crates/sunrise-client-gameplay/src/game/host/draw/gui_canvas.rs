@@ -1784,6 +1784,7 @@ mod tests {
             world: None,
             bucket_item: None,
             measures: Default::default(),
+            camera: Default::default(),
         };
         // A zero alpha draws opaque, as in the world.
         let oil = sunrise_client::fluid_models::look_appearance(&look(Some(0x0011_2233)), &[]);
