@@ -41,6 +41,7 @@ fn is_arrow(kind: EntityTypeKey) -> bool {
     kind == entity_types::ARROW
         || kind == entity_types::SPECTRAL_ARROW
         || kind == entity_types::TRIDENT
+        || crate::projectiles::arrow_type_by_key(kind).is_some()
 }
 
 /// Who rides what this tick (`Entity.getPassengers`, `isPassenger`).

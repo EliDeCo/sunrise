@@ -243,7 +243,7 @@ impl crate::game::ServerGame<'_> {
             a.spawn_velocity = Some(velocity);
             a.spawn_rot = Some((p.pitch, p.yaw));
         }
-        let kind = mod_api::__private::resolved_entity_type_key(p.entity_type())?;
+        let kind = p.type_key();
         let mut base = EntityBase::new(
             mod_api::EntityId::new(id)?,
             kind,

@@ -209,6 +209,7 @@ cargo = [
   { package = "sunrise-client", target = "lib", filter = "cut_layout::game::frozen_screen_effects_tests::" },
   { package = "sunrise-client-gameplay", target = "lib", filter = "game::client_side::remote_camera::tests::" },
   { package = "sunrise-sim", target = "lib", filter = "lan::" },
+  { package = "sunrise-gameplay-common", target = "lib", filter = "game::lan_actions::attack_checks::" },
   { package = "sunrise-gameplay", target = "lib", filter = "game::server_side::lan::admission_tests::" },
   { package = "sunrise-protocol", target = "lib", filter = "" },
   { package = "sunrise-client", target = "lib", filter = "game::remote::" }, { package = "sunrise-client-gameplay", target = "lib", filter = "game::remote::" }, { package = "sunrise-gameplay-common", target = "lib", filter = "game::remote::" },
@@ -258,6 +259,7 @@ paths = [
 ]
 cargo = [
   { package = "sunrise-gameplay", target = "lib", filter = "game::server_side::game_server::player_fire_tests::" },
+  { package = "sunrise-sim", target = "lib", filter = "entity_nbt::mod_thrown_nbt_tests::" },
   { package = "sunrise-gameplay", target = "lib", filter = "trident::tests::a_trident_keeps_its_crit_flag_through_summon_data_and_reload" },
   { package = "sunrise-sim", target = "lib", filter = "fire_vanilla" },
   { package = "sunrise-client", target = "lib", filter = "cut_layout::game::general::save_load_tests::" },

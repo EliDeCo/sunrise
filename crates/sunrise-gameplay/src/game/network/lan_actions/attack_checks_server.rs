@@ -115,17 +115,16 @@ impl crate::game::ServerGame<'_> {
     /// `AbstractArrow.isAttackable` for an entity of type `kind`, None for a type that is no
     /// arrow (an arrow, a spectral arrow or a trident).
     fn arrow_attackable(&self, kind: &str) -> Option<bool> {
-        if !matches!(
+        sunrise_gameplay_common::game::lan_actions::attack_checks::arrow_kind_attackable(
             kind,
-            "minecraft:arrow" | "minecraft:spectral_arrow" | "minecraft:trident"
-        ) {
-            return None;
-        }
-        let sync = self.server.lan.as_ref()?.hub.lan.shared.sync();
-        Some(arrow_attackable(
-            &sync.tags,
-            sync.id("minecraft:entity_type", kind),
-        ))
+            || {
+                let sync = self.server.lan.as_ref()?.hub.lan.shared.sync();
+                Some(arrow_attackable(
+                    &sync.tags,
+                    sync.id("minecraft:entity_type", kind),
+                ))
+            },
+        )
     }
     /// The main-hand stack has `minecraft:piercing_weapon` (a spear's).
     pub(in crate::game::server_side) fn holds_piercing_weapon(

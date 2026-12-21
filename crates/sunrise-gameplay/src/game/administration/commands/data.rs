@@ -149,16 +149,11 @@ impl crate::game::ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         key: EntityKey,
-        spectral: bool,
+        kind: &str,
         tag: &Tag,
     ) -> Option<()> {
         // `Entity.load` cannot change the type, and `/data`'s compound has no `id`.
         let mut tag = tag.clone();
-        let kind = if spectral {
-            "minecraft:spectral_arrow"
-        } else {
-            "minecraft:arrow"
-        };
         set_key(&mut tag, "id", Tag::String(kind.into()));
         let (mut new, in_block) = entity_nbt::arrow_from_nbt(
             &tag,
@@ -177,6 +172,7 @@ impl crate::game::ServerGame<'_> {
         self.commit_base(lp, key, &loaded.0);
         let p = lp.common.lv.bodies.projectiles.get_mut(key)?;
         p.kind = new.kind;
+        p.arrow_type = new.arrow_type;
         // Entity.load: setOldPosAndRot.
         p.previous = loaded.0.position();
         (p.yaw, p.pitch) = (new.yaw, new.pitch);

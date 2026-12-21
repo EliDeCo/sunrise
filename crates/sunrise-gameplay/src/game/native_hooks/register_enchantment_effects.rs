@@ -679,7 +679,7 @@ mod tests {
                             bow.data_mut().enchantments = vec![("damage_test:force".into(), 2)];
                             arrow.arrow.as_mut().unwrap().fired_from_weapon = Some(bow);
                             let arrow_id = 500;
-                            let arrow_kind = arrow.kind.type_key();
+                            let arrow_kind = arrow.type_key();
                             let mut arrow_base = sunrise_sim::store::base::EntityBase::new(
                                 mod_api::EntityId::new(arrow_id).unwrap(),
                                 arrow_kind,

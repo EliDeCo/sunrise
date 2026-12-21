@@ -1126,7 +1126,13 @@ fn unregistered_layout_spec(body: Option<&FamilyBody>) -> &'static KindSpec {
 
 /// The spec whose layout carries `kind`'s synced slots; an unregistered kind borrows the vanilla kind laid out as its body's class.
 pub fn layout_kind_spec(kind: EntityTypeKey, body: Option<&FamilyBody>) -> &'static KindSpec {
-    kind_spec(kind).unwrap_or_else(|| unregistered_layout_spec(body))
+    kind_spec(kind).unwrap_or_else(|| {
+        if crate::projectiles::arrow_type_by_key(kind).is_some() {
+            kind_spec(vt::ARROW).expect("arrow is a vanilla kind")
+        } else {
+            unregistered_layout_spec(body)
+        }
+    })
 }
 
 /// The synced slot `index` of `kind`, resolved through `layout_kind_spec`.
@@ -1249,6 +1255,8 @@ impl FamilyBody {
     pub fn for_entity(kind: EntityTypeKey, is_mob: bool, is_thrown_projectile: bool) -> Self {
         if kind_spec(kind).is_some() {
             Self::for_kind(kind)
+        } else if crate::projectiles::arrow_type_by_key(kind).is_some() {
+            Self::for_kind(vt::ARROW)
         } else {
             Self::for_unregistered(is_mob, is_thrown_projectile)
         }
@@ -5454,6 +5462,9 @@ impl<'a> SyncedCols<'a> {
             }
             return Some(match kind_spec(base.kind) {
                 Some(spec) => spec.has_class(class),
+                None if crate::projectiles::arrow_type_by_key(base.kind).is_some() => {
+                    kind_spec(vt::ARROW).is_some_and(|spec| spec.has_class(class))
+                }
                 None => class_lineage(unregistered_class(self.bodies.get(key)))
                     .any(|spec| spec.id == class),
             });

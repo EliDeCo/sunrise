@@ -939,8 +939,8 @@ impl crate::game::ServerGame<'_> {
             );
             // AbstractArrow's constructor asks the weapon for its piercing count.
             let pierce = self.projectile_pierce(lp, stack, ammo);
+            arrow.set_arrow_item(ammo);
             if let Some(a) = arrow.arrow.as_mut() {
-                a.set_item(ammo);
                 a.set_owner(Some(sunrise_sim::mobs::Who::Player));
                 a.fired_from_weapon = weapon.clone();
                 a.pierce = pierce;

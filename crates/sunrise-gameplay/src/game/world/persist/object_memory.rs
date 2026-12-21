@@ -338,7 +338,13 @@ impl crate::game::ServerGame<'_> {
         self.restore_portal_cooldown(lp, id, tag);
         let mut random = random_source::fresh_entity_random();
         let own_uuid = uuid.unwrap_or_else(|| sunrise_sim::save::insecure_uuid(&mut random));
-        let raw = remembered_tags_raw(tag, entity_nbt::PROJECTILE_OWNS);
+        let raw = if p.arrow_type.is_some() {
+            let mut kept = tag.clone();
+            entity_nbt::sanitize_custom_name(&mut kept);
+            Some(kept)
+        } else {
+            remembered_tags_raw(tag, entity_nbt::PROJECTILE_OWNS)
+        };
         let Some(parts) = Self::loaded_parts(
             tag,
             id,

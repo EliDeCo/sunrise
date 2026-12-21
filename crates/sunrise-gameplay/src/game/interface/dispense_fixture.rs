@@ -743,7 +743,7 @@ impl crate::game::ServerGame<'_> {
             arrow.arrow.as_mut().unwrap().pierce =
                 u8::from(op["pierce"].as_bool().unwrap_or(false));
             let id = game.take_entity_id();
-            let mut base = target_base(id, arrow.kind.type_key(), from, 0.0);
+            let mut base = target_base(id, arrow.type_key(), from, 0.0);
             base.velocity = sunrise_core::geometry::Vec3::new(0.0, 0.0, 1.0);
             let (kind, bounds, held) = (base.kind, arrow.bounds_at(from), arrow.clone());
             let key = crate::game::server_side::entity_io::admit_loaded_body(

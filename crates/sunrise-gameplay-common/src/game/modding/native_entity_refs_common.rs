@@ -56,7 +56,7 @@ pub enum ClipRay {
     Unloaded([i32; 3]),
 }
 
-/// The storage family of a store kind (`FAMILY_OF`); a kind past the vanilla table is `General` when the frozen catalog declares it, else a mod's `Projectile` (thrown type) or `Mob` (template-declared type).
+/// The storage family of a store kind (`FAMILY_OF`); a kind past the vanilla table is `General` when the frozen catalog declares it, else a mod's `Projectile` (thrown or arrow type) or `Mob` (template-declared type).
 pub fn store_family(kind: EntityTypeKey) -> Option<Family> {
     if let Some(spec) = kind_spec(kind) {
         return Some(spec.family);
@@ -65,7 +65,9 @@ pub fn store_family(kind: EntityTypeKey) -> Option<Family> {
         return Some(Family::General);
     }
     let id = mod_api::__private::entity_type_name(kind)?;
-    if sunrise_sim::projectiles::is_declared_thrown_id(id) {
+    if sunrise_sim::projectiles::is_declared_thrown_id(id)
+        || sunrise_sim::projectiles::is_declared_arrow_id(id)
+    {
         Some(Family::Projectile)
     } else if sunrise_sim::lan::track::has_template(id) {
         Some(Family::Mob)
@@ -1487,7 +1489,7 @@ mod store_resolution_tests {
             "game::native_entity_refs_common::store_resolution_tests::mod_entity_types_resolve_their_id_and_family",
             || {
                 mod_platform::__private::test_platform::install();
-                let declared = ["ruby:bolt", "ruby:hound", "ruby:orphan"];
+                let declared = ["ruby:bolt", "ruby:dart", "ruby:hound", "ruby:orphan"];
                 mod_api::__private::resolve_entity_types(
                     vt::VANILLA_NAMES.iter().copied().chain(declared),
                     |_| None,
@@ -1495,6 +1497,7 @@ mod store_resolution_tests {
                 .unwrap();
                 assert!(sunrise_sim::lan::track::register_templates([
                     ("ruby:bolt".into(), "minecraft:snowball".into()),
+                    ("ruby:dart".into(), "minecraft:arrow".into()),
                     ("ruby:hound".into(), "minecraft:wolf".into()),
                 ]));
                 assert!(sunrise_sim::projectiles::register_thrown_types([(
@@ -1503,6 +1506,15 @@ mod store_resolution_tests {
                     2.0,
                 )]));
                 sunrise_sim::projectiles::bind_thrown_type_keys(
+                    mod_api::__private::resolved_entity_type_key,
+                )
+                .unwrap();
+                assert!(sunrise_sim::projectiles::register_arrow_types([(
+                    "ruby:dart".into(),
+                    "ruby:shaft".into(),
+                    3.5,
+                )]));
+                sunrise_sim::projectiles::bind_arrow_type_keys(
                     mod_api::__private::resolved_entity_type_key,
                 )
                 .unwrap();
@@ -1525,7 +1537,11 @@ mod store_resolution_tests {
                 assert_eq!(store_kind_id(bolt), Some("ruby:bolt"));
                 assert_eq!(store_family(bolt), Some(Family::Projectile));
 
-                // Registered but neither a template-declared mob nor a thrown type: no family to store it under.
+                let dart = key("ruby:dart");
+                assert_eq!(store_kind_id(dart), Some("ruby:dart"));
+                assert_eq!(store_family(dart), Some(Family::Projectile));
+
+                // Registered but neither a template-declared mob nor a thrown or arrow type: no family to store it under.
                 let orphan = key("ruby:orphan");
                 assert_eq!(store_kind_id(orphan), Some("ruby:orphan"));
                 assert_eq!(store_family(orphan), None);

@@ -41,4 +41,4 @@ icon:
 None
 
 content:
-refused: data/refused_entity_type_thrown_duplicate_item/sunrise/entity_type/second.json: item "refused_entity_type_thrown_duplicate_item:puck" already throws another entity type
+refused: data/refused_entity_type_thrown_duplicate_item/sunrise/entity_type/second.json: item "refused_entity_type_thrown_duplicate_item:puck" is already another entity type's item

@@ -192,6 +192,14 @@ pub(crate) fn register_test_types() {
         ("ruby:tabby".into(), "minecraft:cat".into()),
     ]);
 }
+/// the lib's tests' mod arrow `ruby:dart` from `ruby:shaft` (3.5 damage) and its key: registered once per process.
+#[cfg(test)]
+pub(crate) fn register_test_arrow_types() -> mod_api::EntityTypeKey {
+    let key = mod_api::__private::parts_installation::entity_type_key(u32::MAX);
+    let _ = register_arrow_types([("ruby:dart".into(), "ruby:shaft".into(), 3.5)]);
+    let _ = bind_arrow_type_keys(|id| (id == "ruby:dart").then_some(key));
+    key
+}
 /// the mod type with entity type `id`; out of line, as vanilla's never are.
 #[cold]
 #[inline(never)]
@@ -203,6 +211,116 @@ pub fn thrown_type(id: &str) -> Option<&'static ThrownType> {
 #[inline(never)]
 pub fn thrown_by_item(item: &str) -> Option<&'static ThrownType> {
     thrown_types().iter().find(|t| t.item == item)
+}
+
+/// A content arrow's registered entity type and behavior.
+#[derive(Debug, PartialEq)]
+pub struct ArrowType {
+    pub id: &'static str,
+    pub item: &'static str,
+    pub base_damage: f64,
+    pub texture: &'static str,
+    pub key: mod_api::EntityTypeKey,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrowTexture {
+    Stock(&'static str),
+    Custom(&'static str),
+}
+
+pub const ARROW_BASE_DAMAGE: f64 = 2.0;
+type ArrowDeclaration = (&'static str, &'static str, f64, &'static str);
+static ARROW_DECLARED: std::sync::OnceLock<DeclaredArrows> = std::sync::OnceLock::new();
+struct DeclaredArrows {
+    ordered: Vec<ArrowDeclaration>,
+    ids: crate::fast_hash::FxHashSet<&'static str>, // LOOKUP
+}
+static ARROW_TYPES: std::sync::OnceLock<Vec<ArrowType>> = std::sync::OnceLock::new();
+
+pub fn register_arrow_types(types: impl IntoIterator<Item = (String, String, f64)>) -> bool {
+    if ARROW_DECLARED.get().is_some() {
+        return false;
+    }
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let Some(ordered) = types
+        .into_iter()
+        .map(|(id, item, damage)| {
+            let (namespace, path) = id.split_once(':')?;
+            let texture = leak(format!("{namespace}:entity/projectiles/{path}"));
+            Some((leak(id), leak(item), damage, texture))
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let ids = ordered.iter().map(|d| d.0).collect(); // LOOKUP
+    ARROW_DECLARED.set(DeclaredArrows { ordered, ids }).is_ok()
+}
+
+pub fn declared_arrow_ids() -> impl Iterator<Item = &'static str> {
+    ARROW_DECLARED
+        .get()
+        .into_iter()
+        .flat_map(|d| &d.ordered)
+        .map(|d| d.0)
+}
+
+pub fn is_declared_arrow_id(id: &str) -> bool {
+    ARROW_DECLARED.get().is_some_and(|d| d.ids.contains(id))
+}
+
+pub fn bind_arrow_type_keys(
+    key: impl Fn(&str) -> Option<mod_api::EntityTypeKey>,
+) -> Result<(), Vec<String>> {
+    let declared = ARROW_DECLARED
+        .get()
+        .map_or(&[][..], |d| d.ordered.as_slice());
+    if declared.is_empty() || ARROW_TYPES.get().is_some() {
+        return Ok(());
+    }
+    let mut types = Vec::with_capacity(declared.len());
+    let mut errors = Vec::new();
+    for &(id, item, base_damage, texture) in declared {
+        match key(id) {
+            Some(key) => types.push(ArrowType {
+                id,
+                item,
+                base_damage,
+                texture,
+                key,
+            }),
+            None => errors.push(format!("arrow type {id} has no entity registry slot")),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let _ = ARROW_TYPES.set(types);
+    Ok(())
+}
+
+pub fn arrow_types() -> &'static [ArrowType] {
+    ARROW_TYPES.get().map_or(&[], Vec::as_slice)
+}
+
+pub fn arrow_type(id: &str) -> Option<&'static ArrowType> {
+    arrow_types().iter().find(|t| t.id == id)
+}
+
+pub fn arrow_type_by_key(key: mod_api::EntityTypeKey) -> Option<&'static ArrowType> {
+    arrow_types().iter().find(|t| t.key == key)
+}
+
+pub fn arrow_by_item(item: &str) -> Option<&'static ArrowType> {
+    arrow_types().iter().find(|t| t.item == item)
+}
+
+pub fn is_abstract_arrow(kind: &str) -> bool {
+    matches!(
+        kind,
+        "minecraft:arrow" | "minecraft:spectral_arrow" | "minecraft:trident"
+    ) || arrow_type(kind).is_some()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -460,6 +578,8 @@ pub struct Projectile {
     pub bonus: crate::mobs::gear::ArrowBonus,
     /// Arrows' `AbstractArrow` state (ticked by `arrows::tick`).
     pub arrow: Option<Box<crate::entities::arrows::ArrowState>>,
+    /// The content arrow type this arrow is, the one source of its entity identity.
+    pub arrow_type: Option<&'static ArrowType>,
     /// `AbstractHurtingProjectile.accelerationPower`.
     pub acceleration: f64,
     /// `Entity.onGround` and retained support. Flight sets position directly;
@@ -845,6 +965,33 @@ pub fn egg_chicken_variant(stack: &crate::items::ItemStack) -> Option<String> {
     )
 }
 impl Projectile {
+    /// Applies ammo state, resolving a content arrow's identity, and returns the registered entity type for the new entity base.
+    pub fn set_arrow_item(&mut self, item: &crate::items::ItemStack) -> mod_api::EntityTypeKey {
+        if let Some(arrow) = self.arrow.as_mut() {
+            arrow.set_item(item);
+        }
+        if let ProjectileKind::Arrow { base_damage, .. } = &mut self.kind {
+            self.arrow_type = arrow_by_item(&item.item);
+            if let Some(arrow_type) = self.arrow_type {
+                *base_damage = arrow_type.base_damage;
+            }
+        }
+        self.type_key()
+    }
+
+    /// Selects the arrow texture from the arrow's resolved identity.
+    pub fn arrow_texture(&self) -> ArrowTexture {
+        if let Some(arrow_type) = self.arrow_type {
+            ArrowTexture::Custom(arrow_type.texture)
+        } else if self.is_spectral_arrow() {
+            ArrowTexture::Stock("entity/projectiles/arrow_spectral")
+        } else if self.arrow.as_ref().is_some_and(|a| a.effect_color > 0) {
+            ArrowTexture::Stock("entity/projectiles/arrow_tipped")
+        } else {
+            ArrowTexture::Stock("entity/projectiles/arrow")
+        }
+    }
+
     /// `Entity.makeBoundingBox(at)`: its type's square box on `p`, a wind charge's 0.15 lower (`AbstractWindCharge.makeBoundingBox`).
     pub fn bounds_at(&self, p: Vec3) -> Aabb {
         let half = self.kind.size() / 2.0;
@@ -945,6 +1092,7 @@ impl Projectile {
             fall_distance: 0.0,
             synced_fire: false,
             item,
+            arrow_type: None,
             arrow: kind_is_arrow.then(|| {
                 let mut state = Box::new(crate::entities::arrows::ArrowState::new());
                 if spectral {
@@ -1221,9 +1369,14 @@ impl Projectile {
     pub fn is_spectral_arrow(&self) -> bool {
         matches!(self.kind, ProjectileKind::SpectralArrow { .. })
     }
-    /// Its entity type id.
+    /// Its entity type id; a content arrow's own.
     pub fn entity_type(&self) -> &'static str {
-        self.kind.id()
+        self.arrow_type.map_or_else(|| self.kind.id(), |a| a.id)
+    }
+    /// Its entity type's registry key; a content arrow's own.
+    pub fn type_key(&self) -> mod_api::EntityTypeKey {
+        self.arrow_type
+            .map_or_else(|| self.kind.type_key(), |a| a.key)
     }
     /// `Arrow.ID_EFFECT_COLOR` (`updateColor`): `PotionContents.getColor` of
     /// the contents the arrow carries, from its pickup item, or the effect a
@@ -1912,7 +2065,7 @@ impl Projectile {
         vel: &mut Vec3,
         random: &mut impl RandomSource,
     ) -> (bool, Hit) {
-        sunrise_threads::work::set_entity(sunrise_threads::work::entity_id(self.kind.id()));
+        sunrise_threads::work::set_entity(sunrise_threads::work::entity_id(self.entity_type()));
         self.tick_with(w, pos, vel, random, TickMode::SERVER)
     }
     /// Server step that lets `LlamaSpit.tick` land an entity hit before resuming its motion.
@@ -1923,7 +2076,7 @@ impl Projectile {
         vel: &mut Vec3,
         random: &mut impl RandomSource,
     ) -> (bool, Hit) {
-        sunrise_threads::work::set_entity(sunrise_threads::work::entity_id(self.kind.id()));
+        sunrise_threads::work::set_entity(sunrise_threads::work::entity_id(self.entity_type()));
         self.tick_with(
             w,
             pos,
@@ -4211,7 +4364,7 @@ mod tests {
                 if alive {
                     let mut body = crate::store::base::EntityBase::new(
                         mod_api::EntityId::new(1).unwrap(),
-                        p.kind.type_key(),
+                        p.type_key(),
                         [0; 4],
                         p.pos,
                         crate::store::base::DEFAULT_MAX_AIR,
@@ -4355,6 +4508,20 @@ mod tests {
             assert_eq!(settings(kind), (range, 3, true), "{kind}");
         }
         assert_eq!(settings("ruby:late"), (5, 3, true));
+    }
+
+    #[test]
+    fn mod_arrow_types_report_declared_ids_once_registered() {
+        register_test_arrow_types();
+        assert!(is_declared_arrow_id("ruby:dart"));
+        assert!(!is_declared_arrow_id("ruby:late"));
+        assert!(!is_declared_arrow_id("minecraft:arrow"));
+        assert!(!register_arrow_types([(
+            "ruby:late".into(),
+            "ruby:x".into(),
+            1.0
+        )]));
+        assert!(!is_declared_arrow_id("ruby:late"));
     }
 
     /// `ShulkerBullet.tick` with no target: `applyGravity` (0.04, none under

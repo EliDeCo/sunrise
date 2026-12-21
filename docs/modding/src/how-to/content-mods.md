@@ -1002,9 +1002,9 @@ returns `None` before the effect registry is complete; it never guesses a catego
 #### Entity types
 
 A mod entity type is declared in `data/<id>/sunrise/entity_type/<name>.json`. It copies a vanilla type:
-`minecraft:snowball`, a thrown item projectile, or a living mob (below). A thrown type's `item` is one of the mod's own
-items (one type per item), and `damage` (0 by default) is what a hit deals to anything it hits, as `thrown` damage from
-the thrower (the snowball's 3 to blazes is not copied):
+`minecraft:snowball`, a thrown item projectile, `minecraft:arrow`, an arrow (below), or a living mob (below). A thrown
+type's `item` is one of the mod's own items (one type per item), and `damage` (0 by default) is what a hit deals to
+anything it hits, as `thrown` damage from the thrower (the snowball's 3 to blazes is not copied):
 
 ```json
 { "template": "minecraft:snowball", "item": "ruby:ember", "damage": 2.0 }
@@ -1018,6 +1018,35 @@ mod registers a renderer for it ([entity renderers](client/entity-renderers.md))
 chunk, `/summon <id>:<name>` makes one, and it has its template's row in `entity-types.json`, with `template` naming
 it. A world opened without the
 mod keeps the saved ones as they are, frozen in place. A dispenser does not throw it.
+
+An arrow type copies vanilla's `Arrow`. Its `item` is one of the mod's own items (one type per item): the ammo that
+shoots it, as a mod's `ArrowItem` makes its own arrow in `createArrow`, and what picking it up gives. `base_damage`
+(vanilla's 2.0 by default) is its `AbstractArrow.baseDamage`, which its speed multiplies on a hit. `onHitEntity` rounds
+that product up after clamping it to `0..=i32::MAX`, then a critical arrow adds its random bonus, so a negative base
+damage deals 0, or at most 1 on a critical hit. `damage` is the thrown types' field and is refused, even as 0:
+
+```json
+{ "template": "minecraft:arrow", "item": "ruby:flint_dart", "base_damage": 3.0 }
+```
+
+Which weapons take the item is data, as for vanilla's arrows: a player's bow or crossbow draws it when the item is in
+the `minecraft:arrows` item tag (`ProjectileWeaponItem.ARROW_ONLY`), and a pillager's or piglin's crossbow loads it
+from the mob's hands (`Monster.getProjectile`). A skeleton's bow shoots it when a code mod's `living_get_projectile`
+answer gives the item, and keeps the mob's base damage, which `ProjectileUtil.getMobArrow` sets after `createArrow`. A
+dispenser shoots it as the mod's arrow, as an `ArrowItem` whose `asProjectile` makes its own arrow would. Shot, it is
+that mod's arrow: it flies, sticks, is picked up, crits, pierces, burns and carries its item's potion contents exactly
+as vanilla's arrow does, with the weapon's enchantments applied as to any arrow. It is drawn with vanilla's arrow model
+and the texture `assets/<id>/textures/entity/projectiles/<name>.png` (the missing texture when the pack has none). It
+is saved with its chunk under its own id, `/summon <id>:<name>` makes one (its item and base damage as above unless the
+compound says otherwise), `/data` reads and writes it as an arrow, and it has the arrow's row in `entity-types.json`
+and the arrow's tracking. Vanilla's entity type tags (`minecraft:arrows`, `minecraft:redirectable_projectile`,
+`minecraft:impact_projectiles`...) list vanilla's arrows only: add the type to the ones it belongs in.
+
+A code mod hooks a mod arrow as it hooks vanilla's: `projectile_impact` sees it (its type is the mod's id) and can
+cancel its hit, `host.projectile(entity)` narrows it to a `ProjectileRef` whose pickup, pierce level, base damage and
+critical flag a mod reads and sets, and its entity attachments (`Holder::Entity`) keep the mod's own saved and synced
+data on it ([attachments](../concepts/attachments.md)). A code mod can't yet spawn an arrow type or give it its own
+renderer.
 
 A code mod can spawn a thrown type at a position with a velocity of its own through
 `LevelRef::spawn_entity` with `SpawnBody::Thrown` ([spawning from a level](world/spawning.md#spawning-from-a-level)), or launch one with

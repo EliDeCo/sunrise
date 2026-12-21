@@ -97,6 +97,17 @@ pub(in crate::game) fn flame_geometry(
     }
 }
 
+pub(crate) fn resolve_arrow_sprite(
+    atlas: &sunrise_client::hud::HudAtlas,
+    texture: sunrise_sim::projectiles::ArrowTexture,
+) -> Option<sunrise_client::hud::Rect> {
+    use sunrise_sim::projectiles::ArrowTexture;
+    match texture {
+        ArrowTexture::Stock(texture) => atlas.sprites.get(texture).copied(),
+        ArrowTexture::Custom(texture) => atlas.sprite_or_missing(texture),
+    }
+}
+
 impl crate::game::ClientGame<'_> {
     /// Client-side arrow particles and local sounds.
     pub(in crate::game) fn client_arrow_event(
@@ -614,7 +625,7 @@ impl crate::game::ClientGame<'_> {
             };
             let start = out.len();
             self.mark_entity(start, a.entity_type());
-            let outline = self.thing_outline(lp, p.wire, a.kind.id());
+            let outline = self.thing_outline(lp, p.wire, a.entity_type());
             let pose = &p.pose;
             let key = mod_api::EntityId::new(p.wire)
                 .and_then(|wire| self.client.replicas.key_by_wire(wire));
@@ -751,7 +762,7 @@ impl crate::game::ClientGame<'_> {
         let p = glam::DVec3::from_array(at) - camera;
         let c = p.as_vec3();
         let (_, packed) = Self::projectile_light(lp, a, pos, old_pos, at, alpha);
-        self.run_stock_render_state_modifiers(lp, a.kind.id(), wire, || {
+        self.run_stock_render_state_modifiers(lp, a.entity_type(), wire, || {
             let partial = alpha as f32;
             let [width, height, eye_height] = self.projectile_dimensions(key, a);
             crate::game::client_side::native_render_state_modifiers::basic_entity_render_state(
@@ -769,15 +780,7 @@ impl crate::game::ClientGame<'_> {
         let Some(model) = self.client.arrow_model.as_ref() else {
             return;
         };
-        // SpectralArrowRenderer, and TippableArrowRenderer's `getColor() > 0`.
-        let texture = if a.is_spectral_arrow() {
-            "entity/projectiles/arrow_spectral"
-        } else if a.arrow.as_ref().is_some_and(|s| s.effect_color > 0) {
-            "entity/projectiles/arrow_tipped"
-        } else {
-            "entity/projectiles/arrow"
-        };
-        let Some(r) = atlas.sprites.get(texture).copied() else {
+        let Some(r) = resolve_arrow_sprite(atlas, a.arrow_texture()) else {
             return;
         };
         // ArrowRenderer: `Mth.lerp(partialTick, state.yRotO, state.yRot)`, and the same for the pitch.
@@ -842,7 +845,7 @@ impl crate::game::ClientGame<'_> {
                 continue;
             };
             self.mark_entity(out.len(), a.entity_type());
-            if let Some(rgb) = self.thing_outline(lp, wire, a.kind.id()) {
+            if let Some(rgb) = self.thing_outline(lp, wire, a.entity_type()) {
                 let mark = crate::game::native_block_entity_draw::nested_draws_mark();
                 glowing = Some((out.len(), mark, rgb));
             }
@@ -972,7 +975,7 @@ impl crate::game::ClientGame<'_> {
             // at the renderer's scale for the kind. `packed` is already 15, the
             // renderer's full bright.
             if let Some(stack) = a.item.as_ref() {
-                let mut owner = super::item_draw::owner_at(at, 0.0, a.kind.id());
+                let mut owner = super::item_draw::owner_at(at, 0.0, a.entity_type());
                 owner.entity_id = Some(wire);
                 let state = self.resolve_item(lp, stack, DisplayContext::Ground, Some(&owner), 0);
                 let pose = glam::Mat4::from_translation(c)
@@ -1069,5 +1072,48 @@ impl crate::game::ClientGame<'_> {
                 Some((key, a, at))
             });
         self.projectile_geometry(lp, camera, alpha, live, out);
+    }
+}
+
+#[cfg(test)]
+mod arrow_sprite_tests {
+    use super::resolve_arrow_sprite;
+    use sunrise_client::hud::{HudAtlas, MISSING_SPRITE, Rect};
+    use sunrise_sim::projectiles::ArrowTexture;
+
+    fn rect(u0: f32) -> Rect {
+        Rect {
+            u0,
+            v0: 0.0,
+            u1: u0 + 0.1,
+            v1: 0.1,
+            w: 16,
+            h: 16,
+        }
+    }
+
+    #[test]
+    fn custom_arrow_uses_sprite_or_missing_and_stock_skips_when_absent() {
+        let mut atlas = HudAtlas::boot();
+        let missing = rect(0.1);
+        let custom = rect(0.4);
+        atlas.sprites.insert(MISSING_SPRITE.into(), missing);
+
+        assert_eq!(
+            resolve_arrow_sprite(&atlas, ArrowTexture::Custom("ruby:entity/projectiles/dart")),
+            Some(missing)
+        );
+        assert_eq!(
+            resolve_arrow_sprite(&atlas, ArrowTexture::Stock("entity/projectiles/arrow")),
+            None
+        );
+
+        atlas
+            .sprites
+            .insert("ruby:entity/projectiles/dart".into(), custom);
+        assert_eq!(
+            resolve_arrow_sprite(&atlas, ArrowTexture::Custom("ruby:entity/projectiles/dart")),
+            Some(custom)
+        );
     }
 }

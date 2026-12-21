@@ -410,7 +410,7 @@ pub fn arrow_to_nbt(
         return None;
     };
     let base = Base {
-        id: p.kind.id(),
+        id: p.entity_type(),
         uuid: base.uuid,
         position: base.position(),
         motion: base.velocity,
@@ -484,17 +484,22 @@ pub fn arrow_from_nbt(
     let owner = uuid_from_tag(tag.get("Owner"));
     let from_player = player.is_some() && owner == player;
     // `getDefaultPickupItem`: a `SpectralArrow` is picked up as its own item.
-    let spectral = kind(tag).as_deref() == Some("minecraft:spectral_arrow");
+    let entity_type = kind(tag);
+    let spectral = entity_type.as_deref() == Some("minecraft:spectral_arrow");
+    let mod_arrow = entity_type
+        .as_deref()
+        .and_then(crate::projectiles::arrow_type);
     let default_item = if spectral {
         "minecraft:spectral_arrow"
     } else {
-        "minecraft:arrow"
+        mod_arrow.map_or("minecraft:arrow", |arrow| arrow.item)
     };
     let item = tag
         .get("item")
         .and_then(item_from_nbt)
         .unwrap_or_else(|| crate::items::ItemStack::new(default_item, 1));
-    let base_damage = float(tag.get("damage")).unwrap_or(2.0);
+    let base_damage = float(tag.get("damage"))
+        .unwrap_or_else(|| mod_arrow.map_or(2.0, |arrow| arrow.base_damage));
     let critical = flag(tag, "crit");
     let kind = if spectral {
         ProjectileKind::SpectralArrow {
@@ -509,6 +514,7 @@ pub fn arrow_from_nbt(
         }
     };
     let mut p = Projectile::new(kind, position, from_player.then_some(Who::Player));
+    p.arrow_type = mod_arrow;
     [p.yaw, p.pitch] = loaded_rotation(tag);
     p.set_old_pos_and_rot(position);
     p.left_owner = flag(tag, "LeftOwner");
