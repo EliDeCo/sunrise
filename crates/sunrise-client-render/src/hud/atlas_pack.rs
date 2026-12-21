@@ -618,18 +618,40 @@ impl HudAtlas {
 
 /// Limit the decoded RGBA buffers held during one atlas rebuild to 32 MiB.
 const FLUID_OVERLAY_TEXELS: u64 = 4096 * 2048;
+/// Cap raw PNG bytes per mod fluid overlay to match the 32 MiB decoded budget.
+const FLUID_OVERLAY_MAX_PNG_BYTES: u64 = FLUID_OVERLAY_TEXELS * 4;
+/// Cap companion `.mcmeta` JSON bytes per mod fluid overlay to 64 KiB.
+const FLUID_OVERLAY_MAX_MCMETA_BYTES: u64 = 64 * 1024;
 
-/// The overlay textures `cameras` name, each `assets/<namespace>/textures/<path>.png` of `root`
+/// The overlay textures `ids` name, each `assets/<namespace>/textures/<path>.png` of `root`
 /// decoded whole under [`crate::fluid_models::overlay_sprite`] with its `.mcmeta` sampling. One
-/// the root lacks, that is no PNG, that no atlas `max_atlas_size` texels a side holds, or that
-/// would take the decoded texels past `texels_left`, is left out (and logged), so its look draws
-/// no overlay. The file is read once: the size checked is the one the decoder reads from those
-/// bytes, before it makes any pixel buffer, and each overlay kept spends the texels it holds.
+/// the root lacks, that exceeds [`FLUID_OVERLAY_MAX_PNG_BYTES`], that is no PNG, that no atlas
+/// `max_atlas_size` texels a side holds, or that would take the decoded texels past `texels_left`,
+/// is left out (and logged), so its look draws no overlay. Oversized or unreadable `.mcmeta`
+/// files past [`FLUID_OVERLAY_MAX_MCMETA_BYTES`] are logged and ignored.
 fn fluid_overlays<'a>(
     root: &ResourceSource,
     ids: impl Iterator<Item = &'a str>,
     max_atlas_size: u32,
+    texels_left: u64,
+) -> Vec<(PackedImage, Option<TextureFlags>)> {
+    fluid_overlays_within(
+        root,
+        ids,
+        max_atlas_size,
+        texels_left,
+        FLUID_OVERLAY_MAX_PNG_BYTES,
+        FLUID_OVERLAY_MAX_MCMETA_BYTES,
+    )
+}
+
+fn fluid_overlays_within<'a>(
+    root: &ResourceSource,
+    ids: impl Iterator<Item = &'a str>,
+    max_atlas_size: u32,
     mut texels_left: u64,
+    max_png_bytes: u64,
+    max_mcmeta_bytes: u64,
 ) -> Vec<(PackedImage, Option<TextureFlags>)> {
     let mut ids: Vec<_> = ids.collect();
     ids.sort_unstable();
@@ -638,14 +660,21 @@ fn fluid_overlays<'a>(
         .filter_map(|id| {
             let (namespace, path) = id.split_once(':')?;
             let file = format!("assets/{namespace}/textures/{path}.png");
-            let (w, h, pixels) = fluid_overlay(root, &file, max_atlas_size, texels_left)
-                .map_err(|e| log::warn!("skipped fluid overlay {file}: {e}"))
-                .ok()?;
+            let (w, h, pixels) =
+                fluid_overlay_within(root, &file, max_atlas_size, texels_left, max_png_bytes)
+                    .map_err(|e| log::warn!("skipped fluid overlay {file}: {e}"))
+                    .ok()?;
             texels_left -= (pixels.len() / 4) as u64;
-            let flags = root
-                .read_to_string(&format!("{file}.mcmeta"))
-                .ok()
-                .and_then(|mcmeta| TextureFlags::from_mcmeta(&mcmeta));
+            let flags = match root.read_limited(&format!("{file}.mcmeta"), max_mcmeta_bytes) {
+                Ok(bytes) => std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(TextureFlags::from_mcmeta),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    log::warn!("skipped fluid overlay metadata {file}.mcmeta: {e}");
+                    None
+                }
+            };
             Some((
                 (crate::fluid_models::overlay_sprite(id), w, h, pixels),
                 flags,
@@ -654,15 +683,16 @@ fn fluid_overlays<'a>(
         .collect()
 }
 
-/// One overlay `file` of `root`, read once and decoded only if the size its decoder reads fits
-/// an atlas `max_atlas_size` a side and `texels_left`.
-fn fluid_overlay(
+/// One overlay `file` of `root`, read once within `max_png_bytes` and decoded only if the size
+/// its decoder reads fits an atlas `max_atlas_size` a side and `texels_left`.
+fn fluid_overlay_within(
     root: &ResourceSource,
     file: &str,
     max_atlas_size: u32,
     texels_left: u64,
+    max_png_bytes: u64,
 ) -> Result<(u32, u32, Vec<u8>)> {
-    let bytes = root.read(file)?;
+    let bytes = root.read_limited(file, max_png_bytes)?;
     if png_bytes_size(&bytes).is_none() {
         return Err("no PNG header".into());
     }
@@ -1151,6 +1181,111 @@ mod tests {
         std::fs::write(&file, &large).unwrap();
         assert!(load(5).is_empty());
         assert_eq!(load(6), [(3, 2, 24)]);
+    }
+
+    #[test]
+    fn fluid_overlays_reject_oversized_png_before_decode_without_debiting_budget() {
+        let encode = |w: u32, h: u32, data: &[u8]| {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, w, h);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(data)
+                .unwrap();
+            bytes
+        };
+        let first_png = encode(
+            2,
+            2,
+            &[
+                13, 211, 59, 255, 97, 3, 179, 128, 241, 67, 19, 255, 43, 149, 227, 64,
+            ],
+        );
+        let second_png = encode(2, 2, &[255; 16]);
+        assert!(first_png.len() > second_png.len());
+        let dir = tempfile::tempdir().unwrap();
+        let textures = dir.path().join("assets/demo/textures");
+        std::fs::create_dir_all(&textures).unwrap();
+        std::fs::write(textures.join("first.png"), &first_png).unwrap();
+        std::fs::write(textures.join("second.png"), &second_png).unwrap();
+        let source = ResourceSource::directory(dir.path().to_path_buf());
+        let load = |max_png_bytes| {
+            fluid_overlays_within(
+                &source,
+                ["demo:first", "demo:second"].into_iter(),
+                16,
+                4,
+                max_png_bytes,
+                FLUID_OVERLAY_MAX_MCMETA_BYTES,
+            )
+            .into_iter()
+            .map(|((name, ..), _)| name)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            load(first_png.len() as u64 - 1),
+            ["sunrise/fluid_overlay/demo:second"]
+        );
+        assert_eq!(
+            load(first_png.len() as u64),
+            ["sunrise/fluid_overlay/demo:first"]
+        );
+    }
+
+    #[test]
+    fn fluid_overlays_ignore_oversized_mcmeta_and_keep_valid_mcmeta() {
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[255; 16])
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let textures = dir.path().join("assets/demo/textures");
+        std::fs::create_dir_all(&textures).unwrap();
+        std::fs::write(textures.join("big.png"), &png).unwrap();
+        let mut big_mcmeta = r#"{"texture":{"blur":true}}"#.to_owned();
+        big_mcmeta.extend(std::iter::repeat_n(
+            ' ',
+            FLUID_OVERLAY_MAX_MCMETA_BYTES as usize + 1 - big_mcmeta.len(),
+        ));
+        assert!(big_mcmeta.len() as u64 > FLUID_OVERLAY_MAX_MCMETA_BYTES);
+        std::fs::write(textures.join("big.png.mcmeta"), big_mcmeta).unwrap();
+        std::fs::write(textures.join("ok.png"), &png).unwrap();
+        std::fs::write(
+            textures.join("ok.png.mcmeta"),
+            r#"{"texture":{"blur":true}}"#,
+        )
+        .unwrap();
+        let source = ResourceSource::directory(dir.path().to_path_buf());
+        let overlays: Vec<_> = fluid_overlays(
+            &source,
+            ["demo:big", "demo:ok"].into_iter(),
+            16,
+            FLUID_OVERLAY_TEXELS,
+        )
+        .into_iter()
+        .map(|((name, ..), flags)| (name, flags))
+        .collect();
+        assert_eq!(
+            overlays,
+            [
+                ("sunrise/fluid_overlay/demo:big".to_owned(), None),
+                (
+                    "sunrise/fluid_overlay/demo:ok".to_owned(),
+                    Some(TextureFlags {
+                        blur: true,
+                        clamp: false,
+                    }),
+                ),
+            ]
+        );
     }
 
     #[test]
