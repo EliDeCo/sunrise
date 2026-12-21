@@ -613,6 +613,14 @@ mod tests {
                     game.client.renderer.0.as_ref().unwrap().shader_pack_kind(),
                     Some("iris")
                 );
+                let build_a = game
+                    .client
+                    .renderer
+                    .0
+                    .as_ref()
+                    .unwrap()
+                    .running_shader_pack();
+                assert!(build_a.is_some());
 
                 let gate = game.test_block_next_shader_pack_load();
                 game.client.settings.sunrise.shader_pack = pack_b.clone();
@@ -690,7 +698,12 @@ mod tests {
                         gate.release();
                         game.test_wait_shader_pack_load();
                         assert!(game.render_sequence_frame(lp).unwrap());
-                        assert_ne!(game.client.native_shaders.running, pack_a);
+                        assert_eq!(game.client.native_shaders.running, pack_b);
+                        let renderer = game.client.renderer.0.as_ref().unwrap();
+                        assert_eq!(renderer.shader_pack_kind(), Some("iris"));
+                        let build_b = renderer.running_shader_pack();
+                        assert!(build_b.is_some());
+                        assert_ne!(build_b, build_a);
                         2
                     }
                     other => panic!("unknown case {other}"),

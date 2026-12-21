@@ -1,5 +1,8 @@
 use super::native_entity_refs::tests::with_client_game;
-use super::native_shaders::{fingerprint, outcome, remember};
+use super::native_shaders::{
+    PackValidation, RefusalSignature, RefusedCheck, fingerprint, outcome, read_chosen_sidecar,
+    remember_outcome,
+};
 use super::shader_packs::settle_shader_pack;
 use crate::game::native_hooks::particle_count_tests::frame_scene;
 use crate::game::{ClientGame, ClientTurn};
@@ -15,11 +18,12 @@ use sunrise_shaders::{RenderLayer, Tonemap};
 
 const NAME: &str = "game::client_side::shader_pack_load_tests::async_shader_pack_lifecycle";
 const CASE: &str = "SUNRISE_SHADER_PACK_LOAD_CASE";
-const HDR_CASES: &[&str] = &["hdr", "memo-refused"];
+const HDR_CASES: &[&str] = &["hdr", "memo-refused", "refused-retry-inputs"];
 const CASES: &[&str] = &[
     "switch",
     "immediate",
     "cancel-build",
+    "cancel-building-event",
     "refuse-build",
     "gpu-spawn-failure",
     "open-failure",
@@ -37,6 +41,8 @@ const CASES: &[&str] = &[
     "dimensions",
     "unread-readme",
     "stale-edit",
+    "stale-build",
+    "refresh-readme-vs-edit",
 ];
 
 const VERTEX: &str = "#version 120\n#define TEST_AO\n#ifdef TEST_AO\n#endif\nvarying vec4 glcolor;\nvoid main() {\n    gl_Position = ftransform();\n    glcolor = gl_Color;\n}\n";
@@ -170,6 +176,9 @@ fn finish_load(
     assert_boundary(game, Some(expected), notices);
     assert_eq!(layout(game), building);
     frame(game, lp);
+    assert!(!game.test_requested_shader_pack_running(lp));
+    game.test_wait_shader_pack_load();
+    frame(game, lp);
     assert_boundary(game, Some(expected), notices);
     assert!(game.test_requested_shader_pack_running(lp));
     assert_eq!(renderer(game).shader_pack_kind(), Some("iris"));
@@ -227,6 +236,34 @@ fn run_validate_cases(game: &mut ClientGame<'_>, lp: &mut ClientTurn, case: &str
     std::fs::write(shaders.join("final.fsh"), FINAL_FSH).unwrap();
     let notices = game.client.chat_ui.chat.received;
     pick(game, a);
+    if case == "stale-build" {
+        frame(game, lp);
+        game.test_wait_shader_pack_load();
+        let watch = renderer(game).pack_build_watch();
+        watch.hold();
+        frame(game, lp);
+        assert_boundary(game, Some((41, true)), notices);
+        assert!(renderer(game).shader_pack_build_pending());
+        std::fs::write(
+            shaders.join("final.fsh"),
+            "#version 120\nvoid main() {\n    gl_FragColor = vec4(0.25, 0.25, 0.25, 1.0);\n}\n",
+        )
+        .unwrap();
+        write_ids(&shaders, 99);
+        watch.release();
+        renderer_mut(game).wait_shader_pack_build_for_test();
+        frame(game, lp);
+        assert!(!game.test_requested_shader_pack_running(lp));
+        assert_eq!(renderer(game).shader_pack_kind(), None);
+        game.test_wait_shader_pack_load();
+        frame(game, lp);
+        assert_boundary(game, None, notices);
+        assert!(!renderer(game).shader_pack_build_pending());
+        assert!(game.client.native_shaders.translation.is_loading());
+        finish_load(game, lp, (99, true), notices);
+        assert_pick(game, a);
+        return;
+    }
     let gate = game.test_block_next_shader_pack_before_validate();
     frame(game, lp);
     gate.wait_entered();
@@ -276,7 +313,35 @@ fn try_failure_case(
                     (false, Some(false))
                 }
                 "memo-refused" => {
-                    remember(b, fingerprint(b), IrisCompat::Auto, false);
+                    let selected = b.to_str().unwrap();
+                    let chosen_path =
+                        ClientGame::shader_packs_dir().join(sunrise_shaders::chosen_file(selected));
+                    let (_, chosen_stamp, chosen_hash) = read_chosen_sidecar(&chosen_path).unwrap();
+                    let (_, gpu) = renderer(game).prepare_pack_atlases();
+                    let mut mod_programs = gpu.mod_program_names();
+                    mod_programs.sort();
+                    let sig = RefusalSignature {
+                        iris_compat: IrisCompat::Auto,
+                        dimension_id: "minecraft:overworld",
+                        legacy_dimension: 0,
+                        served_hdr: None,
+                        chosen_hash,
+                        mod_programs,
+                        renderer_layout: renderer(game).shader_pack_input_layout(),
+                        base_macros: gpu.base_macros().clone(),
+                    };
+                    remember_outcome(
+                        b,
+                        PackValidation {
+                            path: b.to_path_buf(),
+                            check: RefusedCheck::Hash(fingerprint(b)),
+                            chosen_path,
+                            chosen_stamp,
+                        },
+                        Some(sig),
+                        IrisCompat::Auto,
+                        false,
+                    );
                     (false, Some(false))
                 }
                 _ => {
@@ -358,6 +423,46 @@ fn try_failure_case(
             assert_stopped(game, vanilla, notices + u64::from(refused));
             true
         }
+        "refused-retry-inputs" => {
+            pick(game, b);
+            renderer_mut(game).set_shader_pack_build_test_mode(ShaderPackBuildTestMode::Refuse);
+            frame(game, lp);
+            game.test_wait_shader_pack_load();
+            frame(game, lp);
+            assert_stopped(game, vanilla, notices + 1);
+            assert_eq!(auto_outcome(b), Some(false));
+            let loads = renderer(game).test_hooks.pack_loads;
+            pick(game, b);
+            frame(game, lp);
+            game.test_wait_shader_pack_load();
+            frame(game, lp);
+            assert_eq!(renderer(game).test_hooks.pack_loads, loads);
+            assert_stopped(game, vanilla, notices + 1);
+            set_dim(lp, Dim::Nether);
+            frame(game, lp);
+            finish_load(game, lp, (72, true), notices + 1);
+            assert_eq!(renderer(game).test_hooks.pack_loads, loads + 1);
+            set_dim(lp, Dim::Overworld);
+            renderer_mut(game).set_shader_pack_build_test_mode(ShaderPackBuildTestMode::Refuse);
+            frame(game, lp);
+            game.test_wait_shader_pack_load();
+            frame(game, lp);
+            assert_stopped(game, vanilla, notices + 2);
+            assert_eq!(auto_outcome(b), Some(false));
+            pick(game, b);
+            game.test_open_shader_options();
+            game.client
+                .settings
+                .shader_options
+                .as_mut()
+                .unwrap()
+                .chosen
+                .insert("TEST_AO".into(), "false".into());
+            game.test_save_shader_options();
+            frame(game, lp);
+            finish_load(game, lp, (72, false), notices + 2);
+            true
+        }
         _ => false,
     }
 }
@@ -386,8 +491,14 @@ fn async_shader_pack_lifecycle() {
             72,
             "separateAo = false\nsunrise.hdr = true\nsunrise.hdr.tonemap = sunrise\n",
         );
-    } else if case == "late-failure" {
+    } else if matches!(case.as_str(), "late-failure" | "cancel-building-event") {
         write_pack(&c, 93, "separateAo = false\n");
+    } else if case == "refused-retry-inputs" {
+        std::fs::write(
+            b.join("shaders/shaders.properties"),
+            "#ifdef TEST_AO\nseparateAo = true\n#else\nseparateAo = false\n#endif\n",
+        )
+        .unwrap();
     } else if case == "cancel-options" {
         std::fs::write(
             a.join("shaders/shaders.properties"),
@@ -416,9 +527,16 @@ fn async_shader_pack_lifecycle() {
             let vanilla = layout(game);
             assert_boundary(game, None, notices);
 
-            if matches!(case.as_str(), "unread-readme" | "stale-edit") {
+            if matches!(case.as_str(), "unread-readme" | "stale-edit" | "stale-build") {
                 run_validate_cases(game, lp, &case, &a);
                 return;
+            }
+            if case == "refresh-readme-vs-edit" {
+                let shaders = a.join("shaders");
+                std::fs::write(a.join("README.md"), "root before\n").unwrap();
+                std::fs::write(shaders.join("README.md"), "shaders before\n").unwrap();
+                std::fs::write(shaders.join("final.vsh"), FINAL_VSH).unwrap();
+                std::fs::write(shaders.join("final.fsh"), FINAL_FSH).unwrap();
             }
             if case == "dimensions" {
                 set_dim(lp, extra_dim("test:first"));
@@ -475,6 +593,52 @@ fn async_shader_pack_lifecycle() {
             if try_failure_case(game, lp, &case, &a, &b, vanilla, notices) {
                 return;
             }
+            if case == "refresh-readme-vs-edit" {
+                let loads = renderer(game).test_hooks.pack_loads;
+                let shaders = a.join("shaders");
+                std::fs::write(a.join("README.md"), "edited root readme\n").unwrap();
+                std::fs::write(shaders.join("README.md"), "edited shaders readme\n").unwrap();
+                game.client.native_shaders.pick_hdr.get_mut().forget();
+                let r = game.client.renderer.0.as_deref_mut();
+                game.client.native_shaders.translation.pack_files_changed(r);
+                frame(game, lp);
+                game.test_wait_shader_pack_load();
+                frame(game, lp);
+                assert!(game.test_requested_shader_pack_running(lp));
+                assert_eq!(renderer(game).test_hooks.pack_loads, loads);
+                assert_running_a(game, old_layout, old_revision, notices);
+                std::fs::write(
+                    shaders.join("final.fsh"),
+                    "#version 120\nvoid main() {\n    gl_FragColor = vec4(0.4, 0.4, 0.4, 1.0);\n}\n",
+                )
+                .unwrap();
+                write_ids(&shaders, 84);
+                game.client.native_shaders.pick_hdr.get_mut().forget();
+                let r = game.client.renderer.0.as_deref_mut();
+                game.client.native_shaders.translation.pack_files_changed(r);
+                frame(game, lp);
+                game.test_wait_shader_pack_load();
+                frame(game, lp);
+                assert!(game.client.native_shaders.translation.is_loading());
+                finish_load(game, lp, (84, true), notices);
+                assert_eq!(renderer(game).test_hooks.pack_loads, loads + 1);
+                std::fs::write(
+                    shaders.join("final.fsh"),
+                    "#version 120\nvoid main() {\n    gl_FragColor = vec4(0.6, 0.6, 0.6, 1.0); // auto\n}\n",
+                )
+                .unwrap();
+                write_ids(&shaders, 105);
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+                frame(game, lp);
+                assert!(!game.test_requested_shader_pack_running(lp));
+                assert!(!game.client.native_shaders.translation.is_loading());
+                game.test_wait_shader_pack_load();
+                frame(game, lp);
+                assert!(game.client.native_shaders.translation.is_loading());
+                finish_load(game, lp, (105, true), notices);
+                assert_eq!(renderer(game).test_hooks.pack_loads, loads + 2);
+                return;
+            }
 
             let target = if matches!(case.as_str(), "cancel-options" | "dimensions") {
                 &a
@@ -485,7 +649,8 @@ fn async_shader_pack_lifecycle() {
             if case == "dimensions" {
                 set_dim(lp, extra_dim("test:second"));
             } else if case == "cancel-options" {
-                game.refresh_identity();
+                let r = game.client.renderer.0.as_deref_mut();
+                game.client.native_shaders.translation.pick_changed(r);
             }
 
             let next = game.test_block_next_shader_pack_load();
@@ -538,6 +703,37 @@ fn async_shader_pack_lifecycle() {
                     assert_stopped(game, vanilla, notices);
                     assert_eq!(auto_outcome(&b), None);
                     assert!(game.client.settings.sunrise.shader_pack.is_empty());
+                }
+                "cancel-building-event" => {
+                    let watch = renderer(game).pack_build_watch();
+                    watch.hold();
+                    next.release();
+                    game.test_wait_shader_pack_load();
+                    frame(game, lp);
+                    assert_boundary(game, Some((72, false)), notices);
+                    assert!(renderer(game).shader_pack_build_pending());
+                    pick(game, &c);
+                    let r = game.client.renderer.0.as_deref_mut();
+                    game.client.native_shaders.translation.pick_changed(r);
+                    let gate = game.test_block_next_shader_pack_load();
+                    frame(game, lp);
+                    gate.wait_entered();
+                    assert_boundary(game, None, notices);
+                    assert_eq!(renderer(game).shader_pack_kind(), None);
+                    gate.release();
+                    game.test_wait_shader_pack_load();
+                    frame(game, lp);
+                    assert_boundary(game, Some((93, false)), notices);
+                    assert!(renderer(game).shader_pack_build_pending());
+                    game.reset_client_world(lp, 1);
+                    let gate2 = game.test_block_next_shader_pack_load();
+                    frame(game, lp);
+                    gate2.wait_entered();
+                    assert_boundary(game, None, notices);
+                    assert_eq!(renderer(game).shader_pack_kind(), None);
+                    watch.release();
+                    gate2.release();
+                    finish_load(game, lp, (93, false), notices);
                 }
                 "off" | "cancel-mods" => {
                     if case == "off" {
@@ -629,4 +825,25 @@ fn async_shader_pack_lifecycle() {
             }
         });
     });
+}
+
+#[test]
+fn panic_pack_guard_captures_read_files_for_in_place_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let shaders = dir.path().join("shaders");
+    std::fs::create_dir_all(&shaders).unwrap();
+    std::fs::write(dir.path().join("README.md"), "before\n").unwrap();
+    std::fs::write(shaders.join("final.fsh"), "#version 120\nvoid main() {}\n").unwrap();
+    let inputs =
+        super::shader_pack_load::test_capture_panic_inputs(dir.path()).expect("captured on unwind");
+    let validation = super::native_shaders::PackValidation::from_inputs(
+        dir.path().to_path_buf(),
+        Some(inputs),
+        dir.path().join("pack.txt"),
+        super::native_shaders::SidecarStamp::Missing,
+    );
+    std::fs::write(dir.path().join("README.md"), "after\n").unwrap();
+    assert!(validation.unchanged_on_disk());
+    std::fs::write(shaders.join("final.fsh"), "#version 120\n// fixed\n").unwrap();
+    assert!(!validation.unchanged_on_disk());
 }

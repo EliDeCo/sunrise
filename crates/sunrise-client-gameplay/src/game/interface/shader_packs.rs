@@ -377,13 +377,11 @@ impl crate::game::ClientGame<'_> {
         true
     }
 
-    /// What a renderer made now readies for the pick, with zero filesystem I/O once a renderer
-    /// exists (`cached_pack_shape`); initial renderer creation before the frame loop may read
-    /// `shaders.properties` once (`pack_shape`).
+    /// Zero-I/O shape once a renderer has ever been installed (including device recovery).
     pub(in crate::game) fn picked_pack_shape(&self) -> PickedPack {
         let switch = super::native_shaders::linear_frame_switch();
         let mut pick_hdr = self.client.native_shaders.pick_hdr.borrow_mut();
-        if self.client.renderer.0.is_none() {
+        if self.client.renderer.0.is_none() && !self.client.native_shaders.has_had_renderer {
             pack_shape(&self.client.settings, switch, &mut pick_hdr)
         } else {
             cached_pack_shape(&self.client.settings, switch, &mut pick_hdr)
@@ -577,6 +575,12 @@ impl PickHdr {
         self.revision
     }
 
+    pub(super) fn restore_unchanged(&mut self, picked: &str, mode: IrisCompat) {
+        if self.pick == picked && self.mode == mode && self.hdr.is_none() {
+            self.hdr = Some(self.last_hdr);
+        }
+    }
+
     /// The pick's files or chosen options may have changed: invalidate cached read and bump revision.
     pub(in crate::game) fn forget(&mut self) {
         self.hdr = None;
@@ -584,11 +588,8 @@ impl PickHdr {
     }
 
     fn clear(&mut self) {
-        if self.hdr.is_some() || self.last_hdr.is_some() {
-            self.hdr = None;
-            self.last_hdr = None;
-            self.revision = self.revision.wrapping_add(1);
-        }
+        self.hdr = None;
+        self.last_hdr = None;
     }
 
     fn follow(&mut self, picked: &str, mode: IrisCompat) {
@@ -1096,12 +1097,22 @@ impl crate::game::ClientGame<'_> {
             let had_pack = !self.client.native_shaders.picked.is_empty()
                 || !self.client.native_shaders.running.is_empty()
                 || self.client.pack_ids.is_some()
-                || self.client.native_shaders.translation.is_loading();
+                || self.client.native_shaders.translation.is_loading()
+                || self
+                    .client
+                    .native_shaders
+                    .translation
+                    .take_needs_metadata_clear();
             self.client.native_shaders.picked.clear();
             self.client
                 .native_shaders
                 .translation
                 .cancel_all(self.client.renderer.0.as_deref_mut());
+            let _ = self
+                .client
+                .native_shaders
+                .translation
+                .take_needs_metadata_clear();
             if had_pack {
                 self.drop_published_shader_pack(lp);
             }
@@ -1401,8 +1412,6 @@ impl crate::game::ClientGame<'_> {
         let mode = self.client.settings.sunrise.iris_compat_of(name);
         self.client.settings.shader_options =
             read_shader_options(name, &self.client.settings.language, &macros, mode);
-        // What was read is the pick's answer now: a pack replaced under its name that answers
-        // otherwise loads again (`NativeShaders::stale_identity`).
         if let Some(o) = &self.client.settings.shader_options
             && o.pack == picked_pack(&self.client.settings)
         {
@@ -2514,51 +2523,55 @@ pub(in crate::game) mod native_pack_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// A pack loaded with one Iris compatibility switch and answer is stale once the pick's
-    /// switch is another, or once the pick's answer read again differs (the pack replaced under
-    /// its name), so the game drops it before its poll can install it; once dropped, or with the
-    /// same switch and answer, it isn't. Nothing loaded is never stale.
     #[test]
     fn a_load_from_other_inputs_than_the_picks_is_dropped() {
-        let mut shaders = crate::game::native_shaders::NativeShaders::default();
-        assert!(!shaders.stale_identity(IrisCompat::Off));
-        shaders.identity_build = Some((IrisCompat::Auto, true));
-        shaders.identity_seen = Some(true);
-        assert!(!shaders.stale_identity(IrisCompat::Auto));
-        assert!(shaders.stale_identity(IrisCompat::Off));
-        assert_eq!(shaders.identity_build, None);
-        assert!(!shaders.stale_identity(IrisCompat::Off));
-        shaders.identity_build = Some((IrisCompat::On, true));
-        assert!(shaders.stale_identity(IrisCompat::Auto));
-        shaders.identity_build = Some((IrisCompat::Auto, true));
-        shaders.identity_seen = Some(false);
-        assert!(
-            shaders.stale_identity(IrisCompat::Auto),
-            "answered otherwise"
+        use crate::game::client_side::shader_pack_load::ShaderPackLoader;
+        let mut loader = ShaderPackLoader::default();
+        let path = std::path::PathBuf::from("pack");
+        let auto_key =
+            ShaderPackLoader::test_key_for_compat(path.clone(), "pack", IrisCompat::Auto);
+        let off_key = ShaderPackLoader::test_key_for_compat(path.clone(), "pack", IrisCompat::Off);
+        let on_key = ShaderPackLoader::test_key_for_compat(path.clone(), "pack", IrisCompat::On);
+        let validation = crate::game::native_shaders::PackValidation::for_open_failure(
+            &path,
+            path.with_extension("txt"),
+            crate::game::native_shaders::SidecarStamp::Missing,
         );
+        assert!(!loader.matches_active_key(&off_key));
+        loader.test_seed_stage(auto_key.clone(), validation.clone(), true);
+        assert!(loader.matches_active_key(&auto_key));
+        assert!(!loader.matches_active_key(&off_key));
+        loader.test_cancel_pending_without_renderer();
+        assert!(!loader.is_loading());
+        assert!(loader.take_needs_metadata_clear());
+        assert!(!loader.matches_active_key(&off_key));
+        loader.test_seed_stage(on_key.clone(), validation, true);
+        assert!(loader.matches_active_key(&on_key));
+        assert!(!loader.matches_active_key(&auto_key));
     }
 
-    /// A pack replaced under its name whose new files no longer ask, with the same HDR request:
-    /// the pick's answer read again differs from the one its build ran with, so the build is stale.
     #[test]
     fn a_pack_replaced_under_its_name_with_another_answer_loads_again() {
+        use crate::game::client_side::shader_pack_load::ShaderPackLoader;
         let root =
             std::env::temp_dir().join(format!("sunrise-iris-replaced-{}", std::process::id()));
         let path = hdr_pack(&root, "replaced", "sunrise.hdr = true\n");
         std::fs::write(path.join("shaders/final.fsh"), "#ifdef IS_IRIS\n#endif\n").unwrap();
         std::fs::write(path.join("shaders/final.vsh"), "void main() {}\n").unwrap();
         let name = path.to_string_lossy().into_owned();
-        let mut shaders = crate::game::native_shaders::NativeShaders::default();
-        let read_id = |p: &std::path::Path| {
-            let pack = sunrise_shaders::Pack::open(p).unwrap();
-            super::identity_on_pack(&pack, IrisCompat::Auto, &name)
-        };
-        let seen = Some(read_id(&path));
-        assert_eq!(seen, Some(true));
-        shaders.identity_build = Some((IrisCompat::Auto, true));
-        shaders.identity_seen = seen;
-        assert!(!shaders.stale_identity(IrisCompat::Auto));
-        // Replaced: the same name and HDR request, a program that no longer asks.
+        let chosen_path = path.with_extension("txt");
+        let pack = sunrise_shaders::Pack::open(&path).unwrap().track_reads();
+        assert!(super::identity_on_pack(&pack, IrisCompat::Auto, &name));
+        let validation = crate::game::native_shaders::PackValidation::from_inputs(
+            path.clone(),
+            pack.tracked_inputs(),
+            chosen_path,
+            crate::game::native_shaders::SidecarStamp::Missing,
+        );
+        let mut loader = ShaderPackLoader::default();
+        let key = ShaderPackLoader::test_key_for_compat(path.clone(), &name, IrisCompat::Auto);
+        loader.test_seed_stage(key, validation.clone(), false);
+        assert!(validation.unchanged_on_disk());
         std::fs::remove_dir_all(&path).unwrap();
         let path = hdr_pack(&root, "replaced", "sunrise.hdr = true\n");
         std::fs::write(path.join("shaders/final.fsh"), "void main() {}\n").unwrap();
@@ -2568,9 +2581,11 @@ pub(in crate::game) mod native_pack_tests {
             a.answer(&name, &path, IrisCompat::Auto),
             Some(Tonemap::Pack)
         );
-        shaders.identity_seen = Some(read_id(&path));
-        assert_eq!(shaders.identity_seen, Some(false));
-        assert!(shaders.stale_identity(IrisCompat::Auto));
+        let replaced = sunrise_shaders::Pack::open(&path).unwrap();
+        assert!(!super::identity_on_pack(&replaced, IrisCompat::Auto, &name));
+        loader.pack_files_changed(None);
+        assert!(loader.test_needs_revalidation());
+        assert!(!validation.unchanged_on_disk());
         assert_eq!(
             b.answer(&name, &path, IrisCompat::Auto),
             Some(Tonemap::Pack)

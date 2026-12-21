@@ -234,6 +234,8 @@ fn an_unserved_build_is_still_taken_across_a_dimension_change() {
             );
             built(game);
             loader_frame(game, lp);
+            game.test_wait_shader_pack_load();
+            loader_frame(game, lp);
             assert_eq!(
                 outcome(
                     &path,

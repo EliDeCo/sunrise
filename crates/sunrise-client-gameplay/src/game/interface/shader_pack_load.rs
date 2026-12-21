@@ -5,21 +5,48 @@ mod ids;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use ids::ShaderPackLoadGate;
+#[cfg(test)]
+pub(super) use ids::test_capture_panic_inputs;
 
 use self::ids::{
     LoadKey, LoadRevisions, LoadStage, LoadedPack, PackJob, PackLoadOutcome, PackLoadRequest,
-    PackLoadWorker, finalize_loaded_hdr, lava_layers_from_sprites, log_installed_pack,
-    log_loaded_pack, snapshot_pack_tags,
+    PackLoadWorker, ValidatePurpose, WorkerCommand, finalize_loaded_hdr, lava_layers_from_sprites,
+    log_installed_pack, log_loaded_pack, snapshot_pack_tags,
 };
 use super::Dim;
-use super::native_shaders::{linear_frame_switch, refused_check, remember, remember_inputs};
+use super::native_shaders::{
+    PackValidation, RefusalSignature, linear_frame_switch, refused_entry, remember_outcome,
+};
 use super::shader_packs::{WorldTags, active_pack, is_unsupported_name, picked_pack, served_hdr};
 use std::sync::{Arc, atomic::Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use sunrise_client_render::gfx::{PreparedPackAtlases, Renderer};
 use sunrise_shaders::Tonemap;
 
 const MAX_STALE_RETRIES: u8 = 2;
+const REVALIDATE_INTERVAL: Duration = Duration::from_secs(1);
+
+enum SpawnFailure {
+    Abort(String, i32, bool, std::io::Error),
+    Refresh(String, std::io::Error),
+}
+
+fn job_expects_worker(stage: &LoadStage) -> bool {
+    matches!(
+        stage,
+        LoadStage::Loading { request: None, .. } | LoadStage::Validating { pending: false, .. }
+    )
+}
+
+fn restore_settled(validation: PackValidation, was_installed: bool) -> LoadStage {
+    if was_installed {
+        LoadStage::Installed { validation }
+    } else {
+        LoadStage::Finished {
+            validation: Some(validation),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(in crate::game) struct ShaderPackLoader {
@@ -27,8 +54,10 @@ pub(in crate::game) struct ShaderPackLoader {
     worker: Option<PackLoadWorker>,
     generation: u64,
     revisions: LoadRevisions,
+    last_pick_hdr_revision: u64,
     remesh: bool,
     needs_metadata_clear: bool,
+    needs_revalidation: bool,
     #[cfg(any(test, feature = "test-support"))]
     next_gate: Option<ids::WorkerGate>,
     #[cfg(any(test, feature = "test-support"))]
@@ -36,65 +65,106 @@ pub(in crate::game) struct ShaderPackLoader {
 }
 
 impl ShaderPackLoader {
-    pub(in crate::game) fn renderer_replaced(&mut self, renderer: Option<&mut Renderer>) {
+    fn invalidate(&mut self, r: Option<&mut Renderer>, bump: impl FnOnce(&mut LoadRevisions)) {
+        bump(&mut self.revisions);
+        self.needs_revalidation = false;
+        self.cancel_pending(r);
+    }
+    pub(in crate::game) fn renderer_replaced(&mut self, r: Option<&mut Renderer>) {
         self.revisions.renderer_epoch = self.revisions.renderer_epoch.wrapping_add(1);
-        self.cancel_all(renderer);
+        self.cancel_all(r);
         self.needs_metadata_clear = true;
     }
-
-    pub(in crate::game) fn resources_changed(&mut self, renderer: Option<&mut Renderer>) {
-        self.revisions.resource = self.revisions.resource.wrapping_add(1);
-        self.cancel_pending(renderer);
+    pub(in crate::game) fn resources_changed(&mut self, r: Option<&mut Renderer>) {
+        self.invalidate(r, |v| v.resource = v.resource.wrapping_add(1));
     }
-
-    pub(in crate::game) fn world_changed(&mut self, renderer: Option<&mut Renderer>) {
-        self.revisions.world = self.revisions.world.wrapping_add(1);
-        self.cancel_pending(renderer);
+    pub(in crate::game) fn world_changed(&mut self, r: Option<&mut Renderer>) {
+        self.invalidate(r, |v| v.world = v.world.wrapping_add(1));
     }
-
-    pub(in crate::game) fn pick_changed(&mut self, renderer: Option<&mut Renderer>) {
-        self.revisions.pick = self.revisions.pick.wrapping_add(1);
-        self.cancel_pending(renderer);
+    pub(in crate::game) fn pick_changed(&mut self, r: Option<&mut Renderer>) {
+        self.invalidate(r, |v| v.pick = v.pick.wrapping_add(1));
     }
-
-    pub(in crate::game) fn mods_changed(&mut self, renderer: Option<&mut Renderer>) {
-        self.revisions.mods = self.revisions.mods.wrapping_add(1);
-        self.cancel_pending(renderer);
+    pub(in crate::game) fn mods_changed(&mut self, r: Option<&mut Renderer>) {
+        self.invalidate(r, |v| v.mods = v.mods.wrapping_add(1));
     }
-
-    pub(in crate::game) fn options_changed(&mut self, renderer: Option<&mut Renderer>) {
-        self.revisions.options = self.revisions.options.wrapping_add(1);
-        self.cancel_pending(renderer);
+    pub(in crate::game) fn options_changed(&mut self, r: Option<&mut Renderer>) {
+        self.invalidate(r, |v| v.options = v.options.wrapping_add(1));
     }
 
     pub(in crate::game) fn pack_files_changed(&mut self, renderer: Option<&mut Renderer>) {
-        self.revisions.pack_files = self.revisions.pack_files.wrapping_add(1);
-        self.cancel_pending(renderer);
+        let can_revalidate = self.active.as_ref().is_some_and(|job| {
+            matches!(
+                job.stage,
+                LoadStage::Installed { .. }
+                    | LoadStage::Finished {
+                        validation: Some(_)
+                    }
+                    | LoadStage::Validating {
+                        purpose: ValidatePurpose::Refresh { .. },
+                        ..
+                    }
+            )
+        });
+        if can_revalidate {
+            self.needs_revalidation = true;
+            return;
+        }
+        self.invalidate(renderer, |r| r.pack_files = r.pack_files.wrapping_add(1));
+    }
+
+    fn sync_pick_hdr_revision(&mut self, rev: u64, renderer: Option<&mut Renderer>) {
+        if rev != self.last_pick_hdr_revision {
+            self.last_pick_hdr_revision = rev;
+            self.pack_files_changed(renderer);
+        }
     }
 
     pub(in crate::game) fn is_loading(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|job| matches!(job.stage, LoadStage::Loading { .. }))
+            || self.has_staged_metadata()
+    }
+
+    fn has_staged_metadata(&self) -> bool {
         self.active.as_ref().is_some_and(|job| {
             matches!(
                 job.stage,
-                LoadStage::Loading { .. } | LoadStage::Building { .. }
+                LoadStage::Building { .. }
+                    | LoadStage::Validating {
+                        purpose: ValidatePurpose::BeforeInstall { .. },
+                        ..
+                    }
             )
         })
     }
 
+    pub(super) fn take_needs_metadata_clear(&mut self) -> bool {
+        std::mem::take(&mut self.needs_metadata_clear)
+    }
+    pub(super) fn matches_active_key(&self, key: &LoadKey) -> bool {
+        self.active.as_ref().is_some_and(|job| &job.key == key)
+    }
     pub(super) fn mark_remesh(&mut self) {
         self.remesh = true;
     }
-
     pub(super) fn take_remesh(&mut self) -> bool {
         std::mem::take(&mut self.remesh)
     }
 
     pub(super) fn cancel_all(&mut self, renderer: Option<&mut Renderer>) {
+        if self.has_staged_metadata() {
+            self.needs_metadata_clear = true;
+        }
         self.active = None;
+        self.needs_revalidation = false;
         self.cancel_work(renderer);
     }
 
     fn cancel_pending(&mut self, renderer: Option<&mut Renderer>) {
+        if self.has_staged_metadata() {
+            self.needs_metadata_clear = true;
+        }
         if self.is_loading() {
             self.active = None;
         }
@@ -115,41 +185,105 @@ impl ShaderPackLoader {
         self.generation
     }
 
+    fn try_begin_validation(&mut self, build_ready: bool) -> bool {
+        let Some(job) = self.active.as_mut() else {
+            return false;
+        };
+        let due = self.needs_revalidation || job.last_validated.elapsed() >= REVALIDATE_INTERVAL;
+        let empty = LoadStage::Finished { validation: None };
+        let (validation, purpose, clear_reval) = match std::mem::replace(&mut job.stage, empty) {
+            LoadStage::Building {
+                validation,
+                signature,
+            } if build_ready => (
+                validation,
+                ValidatePurpose::BeforeInstall { signature },
+                false,
+            ),
+            LoadStage::Installed { validation } if due => (
+                validation,
+                ValidatePurpose::Refresh {
+                    was_installed: true,
+                },
+                true,
+            ),
+            LoadStage::Finished {
+                validation: Some(validation),
+            } if due => (
+                validation,
+                ValidatePurpose::Refresh {
+                    was_installed: false,
+                },
+                true,
+            ),
+            other => {
+                job.stage = other;
+                return false;
+            }
+        };
+        if clear_reval {
+            self.needs_revalidation = false;
+        }
+        let next_gen = self.next_generation();
+        let job = self.active.as_mut().expect("active job");
+        job.generation = next_gen;
+        job.stage = LoadStage::Validating {
+            validation,
+            purpose,
+            pending: true,
+        };
+        true
+    }
+
     fn take_ready_worker(&mut self) -> Option<(PackLoadWorker, PackJob)> {
         let ready = self.active.as_ref().is_some_and(|job| {
-            matches!(job.stage, LoadStage::Loading { .. })
+            job_expects_worker(&job.stage)
                 && self
                     .worker
                     .as_ref()
                     .is_some_and(|w| w.generation == job.generation && w.is_finished())
         });
-        ready.then(|| {
-            (
-                self.worker.take().expect("ready worker"),
-                self.active.take().expect("active loading job"),
-            )
-        })
+        ready.then(|| (self.worker.take().unwrap(), self.active.take().unwrap()))
     }
 
-    fn spawn_queued(&mut self) -> Result<(), (String, i32, std::io::Error)> {
+    fn spawn_queued(&mut self) -> Result<(), SpawnFailure> {
         if self.worker.is_some() {
             return Ok(());
         }
         let Some(job) = self.active.as_mut() else {
             return Ok(());
         };
-        let LoadStage::Loading { request, .. } = &mut job.stage else {
-            return Ok(());
+        let command = match &mut job.stage {
+            LoadStage::Loading { request, .. } => WorkerCommand::Load(match request.take() {
+                Some(request) => request,
+                None => return Ok(()),
+            }),
+            LoadStage::Validating {
+                validation,
+                pending,
+                ..
+            } if *pending => {
+                *pending = false;
+                WorkerCommand::Validate {
+                    generation: job.generation,
+                    key: job.key.clone(),
+                    validation: validation.clone(),
+                }
+            }
+            _ => return Ok(()),
         };
-        let Some(request) = request.take() else {
-            return Ok(());
-        };
+        #[cfg(any(test, feature = "test-support"))]
+        let is_load = matches!(&command, WorkerCommand::Load(_));
+        #[cfg(any(test, feature = "test-support"))]
+        let gate = is_load.then(|| self.next_gate.take()).flatten();
+        #[cfg(any(test, feature = "test-support"))]
+        let fail_spawn = is_load && std::mem::take(&mut self.fail_next_spawn);
         match PackLoadWorker::spawn(
-            *request,
+            command,
             #[cfg(any(test, feature = "test-support"))]
-            self.next_gate.take(),
+            gate,
             #[cfg(any(test, feature = "test-support"))]
-            std::mem::take(&mut self.fail_next_spawn),
+            fail_spawn,
         ) {
             Ok(worker) => {
                 self.worker = Some(worker);
@@ -157,8 +291,27 @@ impl ShaderPackLoader {
             }
             Err(error) => {
                 let (name, dim) = (job.key.selected.clone(), job.key.dimension);
-                job.stage = LoadStage::Finished;
-                Err((name, dim, error))
+                let empty = LoadStage::Finished { validation: None };
+                match std::mem::replace(&mut job.stage, empty) {
+                    LoadStage::Loading { .. } => Err(SpawnFailure::Abort(name, dim, false, error)),
+                    LoadStage::Validating {
+                        purpose: ValidatePurpose::BeforeInstall { .. },
+                        ..
+                    } => Err(SpawnFailure::Abort(name, dim, true, error)),
+                    LoadStage::Validating {
+                        validation,
+                        purpose: ValidatePurpose::Refresh { was_installed },
+                        ..
+                    } => {
+                        job.last_validated = Instant::now();
+                        job.stage = restore_settled(validation, was_installed);
+                        Err(SpawnFailure::Refresh(name, error))
+                    }
+                    other => {
+                        job.stage = other;
+                        Ok(())
+                    }
+                }
             }
         }
     }
@@ -167,8 +320,7 @@ impl ShaderPackLoader {
         if self.worker.as_ref().is_some_and(|w| {
             w.is_finished()
                 && self.active.as_ref().is_none_or(|job| {
-                    job.generation != w.generation
-                        || !matches!(job.stage, LoadStage::Loading { .. })
+                    job.generation != w.generation || !job_expects_worker(&job.stage)
                 })
         }) {
             self.worker = None;
@@ -190,26 +342,75 @@ impl ShaderPackLoader {
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn wait_for_load(&mut self) {
         if let Some(worker) = self.worker.as_mut() {
-            worker.join_ready();
+            worker.wait_ready();
         }
         self.discard_obsolete_worker();
         if self.worker.is_none()
-            && let Some(job) = self.active.as_mut()
-            && let LoadStage::Loading { request, .. } = &mut job.stage
-            && let Some(request) = request.take()
-            && let Ok(mut worker) = PackLoadWorker::spawn(
-                *request,
-                self.next_gate.take(),
-                std::mem::take(&mut self.fail_next_spawn),
-            )
+            && self.spawn_queued().is_ok()
+            && let Some(worker) = self.worker.as_mut()
         {
-            worker.join_ready();
-            self.worker = Some(worker);
+            worker.wait_ready();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_key_for_compat(
+        path: std::path::PathBuf,
+        selected: &str,
+        iris_compat: sunrise_client_render::graphics::IrisCompat,
+    ) -> LoadKey {
+        LoadKey::test_compat(path, selected, iris_compat)
+    }
+    #[cfg(test)]
+    pub(super) fn test_seed_stage(
+        &mut self,
+        key: LoadKey,
+        validation: PackValidation,
+        building: bool,
+    ) {
+        let generation = self.next_generation();
+        let stage = if building {
+            LoadStage::Building {
+                validation,
+                signature: RefusalSignature {
+                    iris_compat: key.iris_compat,
+                    dimension_id: key.dimension_id,
+                    legacy_dimension: key.dimension,
+                    served_hdr: key.served_hdr,
+                    chosen_hash: 0,
+                    mod_programs: Vec::new(),
+                    renderer_layout: key.renderer_layout,
+                    base_macros: sunrise_shaders::Macros::standard(),
+                },
+            }
+        } else {
+            LoadStage::Installed { validation }
+        };
+        let now = Instant::now();
+        self.active = Some(PackJob {
+            generation,
+            key,
+            started: now,
+            last_validated: now,
+            stale_retries: 0,
+            stage,
+        });
+    }
+    #[cfg(test)]
+    pub(super) fn test_needs_revalidation(&self) -> bool {
+        self.needs_revalidation
+    }
+    #[cfg(test)]
+    pub(super) fn test_cancel_pending_without_renderer(&mut self) {
+        self.cancel_pending(None);
     }
 }
 
 impl crate::game::ClientGame<'_> {
+    fn pack_loader(&mut self) -> &mut ShaderPackLoader {
+        &mut self.client.native_shaders.translation
+    }
+
     fn served_hdr_for(&self, selected: &str) -> Option<Tonemap> {
         let renderer = self.client.renderer.0.as_deref()?;
         if !linear_frame_switch() || selected.is_empty() {
@@ -229,7 +430,6 @@ impl crate::game::ClientGame<'_> {
         selected: &str,
         renderer: &Renderer,
     ) -> LoadKey {
-        let loader = &self.client.native_shaders.translation;
         let dim = lp.common.lv.dim();
         let dimension = match dim {
             Dim::Overworld | Dim::Extra(_) => 0,
@@ -244,8 +444,7 @@ impl crate::game::ClientGame<'_> {
             iris_compat: self.client.settings.sunrise.iris_compat_of(selected),
             served_hdr: self.served_hdr_for(selected),
             linear_frame_switch: linear_frame_switch(),
-            revisions: loader.revisions.clone(),
-            pick_hdr_revision: self.client.native_shaders.pick_hdr.borrow().revision(),
+            revisions: self.client.native_shaders.translation.revisions.clone(),
             renderer_layout: renderer.shader_pack_input_layout(),
             registry: std::ptr::from_ref(self.common.pack.assets.registry) as usize,
             biomes: Arc::as_ptr(world_biomes!(self.common)) as usize,
@@ -253,10 +452,67 @@ impl crate::game::ClientGame<'_> {
         }
     }
 
-    pub(super) fn advance_shader_pack(&mut self, lp: &mut crate::game::ClientTurn) -> bool {
-        if std::mem::take(&mut self.client.native_shaders.translation.needs_metadata_clear) {
-            self.clear_published_shader_metadata(lp);
+    fn clear_stale_metadata_if_needed(&mut self, lp: &mut crate::game::ClientTurn) {
+        let no_pack = self
+            .client
+            .renderer
+            .0
+            .as_deref()
+            .is_none_or(|r| r.shader_pack_kind().is_none());
+        if self.pack_loader().take_needs_metadata_clear() && no_pack {
+            self.drop_published_shader_pack(lp);
         }
+    }
+
+    fn retry_stale_load(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        mut job: PackJob,
+        phase: &str,
+    ) {
+        if job.stale_retries < MAX_STALE_RETRIES {
+            log::info!(
+                "shader pack {}: files changed {phase}, retrying ({}/{MAX_STALE_RETRIES})",
+                job.key.selected,
+                job.stale_retries + 1
+            );
+            self.queue_shader_pack_load(job.key, job.stale_retries + 1);
+            return;
+        }
+        log::warn!(
+            "shader pack {}: files kept changing {phase}; stopping",
+            job.key.selected
+        );
+        self.shader_pack_without_pack(lp, job.key.dimension);
+        job.stage = LoadStage::Finished { validation: None };
+        self.pack_loader().active = Some(job);
+    }
+
+    fn record_refusal_stage(
+        job: &mut PackJob,
+        validation: Option<PackValidation>,
+        signature: Option<RefusalSignature>,
+    ) {
+        let stored = validation.clone().unwrap_or_else(|| {
+            PackValidation::from_inputs(
+                job.key.path.clone(),
+                None,
+                std::path::PathBuf::new(),
+                super::native_shaders::SidecarStamp::Missing,
+            )
+        });
+        remember_outcome(&job.key.path, stored, signature, job.key.iris_compat, false);
+        job.stage = LoadStage::Finished { validation };
+    }
+
+    pub(super) fn advance_shader_pack(&mut self, lp: &mut crate::game::ClientTurn) -> bool {
+        let pick_hdr_rev = self.client.native_shaders.pick_hdr.borrow().revision();
+        let r = self.client.renderer.0.as_deref_mut();
+        self.client
+            .native_shaders
+            .translation
+            .sync_pick_hdr_revision(pick_hdr_rev, r);
+        self.clear_stale_metadata_if_needed(lp);
         let selected = picked_pack(&self.client.settings).to_owned();
         let name_unsupported = is_unsupported_name(&selected);
         if name_unsupported {
@@ -281,20 +537,13 @@ impl crate::game::ClientGame<'_> {
             .0
             .as_deref()
             .filter(|_| enabled)
-            .map(|renderer| self.current_shader_load_key(lp, &selected, renderer));
+            .map(|r| self.current_shader_load_key(lp, &selected, r));
         let loader = &mut self.client.native_shaders.translation;
-        let still_selected = loader
-            .active
-            .as_ref()
-            .is_some_and(|job| key.as_ref() == Some(&job.key));
-        let was_building = !still_selected
-            && loader
-                .active
-                .as_ref()
-                .is_some_and(|job| matches!(job.stage, LoadStage::Building { .. }));
+        let still_selected = key.as_ref().is_some_and(|k| loader.matches_active_key(k));
         let had_active = loader.active.is_some();
         if !enabled {
             loader.cancel_all(self.client.renderer.0.as_deref_mut());
+            let _ = loader.take_needs_metadata_clear();
             loader.discard_obsolete_worker();
             if was_picked
                 || had_active
@@ -309,15 +558,11 @@ impl crate::game::ClientGame<'_> {
             return false;
         }
         if !still_selected {
+            loader.needs_revalidation = false;
             loader.cancel_pending(self.client.renderer.0.as_deref_mut());
-            if was_building {
-                self.clear_published_shader_metadata(lp);
-            }
+            self.clear_stale_metadata_if_needed(lp);
         }
-        self.client
-            .native_shaders
-            .translation
-            .discard_obsolete_worker();
+        self.pack_loader().discard_obsolete_worker();
         if let Some(r) = &self.client.renderer.0 {
             r.reap_pack_builds();
         }
@@ -326,20 +571,26 @@ impl crate::game::ClientGame<'_> {
             self.reload_packs(lp);
             return false;
         }
-        if self.client.pack_reload.0.is_some() {
+        if self.client.pack_reload.0.is_some() || key.is_none() {
             return true;
         }
-        let Some(key) = key else {
-            return true;
-        };
         if still_selected {
             self.poll_active_shader_load(lp);
         } else {
-            self.queue_shader_pack_load(key, 0);
+            self.queue_shader_pack_load(key.unwrap(), 0);
         }
-        if let Err((name, dim, error)) = self.client.native_shaders.translation.spawn_queued() {
-            log::error!("shader pack {name}: no thread to load it on: {error}");
-            self.shader_pack_without_pack(lp, dim);
+        match self.pack_loader().spawn_queued() {
+            Ok(()) => {}
+            Err(SpawnFailure::Abort(name, dim, cancel_gpu, error)) => {
+                log::error!("shader pack {name}: no thread to load/validate it on: {error}");
+                if cancel_gpu && let Some(r) = self.client.renderer.0.as_deref_mut() {
+                    let _ = r.cancel_shader_pack_build();
+                }
+                self.shader_pack_without_pack(lp, dim);
+            }
+            Err(SpawnFailure::Refresh(name, error)) => {
+                log::error!("shader pack {name}: no thread to validate refresh on: {error}");
+            }
         }
         true
     }
@@ -361,31 +612,31 @@ impl crate::game::ClientGame<'_> {
             self.common.server_items.as_ref(),
             items,
         );
-        let biomes = world_biomes!(self.common)
-            .list
-            .iter()
-            .map(|b| b.name.clone())
-            .collect();
-        let loader = &mut self.client.native_shaders.translation;
-        let generation = loader.next_generation();
+        let generation = self.client.native_shaders.translation.next_generation();
         let request = PackLoadRequest {
             generation,
             key: key.clone(),
             shader_packs_dir: Self::shader_packs_dir(),
-            known_refused: refused_check(&key.path, key.iris_compat),
+            known_refused: refused_entry(&key.path, key.iris_compat),
             gpu,
             lava_layers,
-            biomes,
+            biomes: world_biomes!(self.common)
+                .list
+                .iter()
+                .map(|b| b.name.clone())
+                .collect(),
             registry: self.common.pack.assets.registry,
             facts: self.common.res.shared_facts(),
             resources: self.common.pack.source.clone(),
             fluids: sunrise_world::fluid::mod_fluids(),
             tags,
         };
-        loader.active = Some(PackJob {
+        let now = Instant::now();
+        self.pack_loader().active = Some(PackJob {
             generation,
             key,
-            started: Instant::now(),
+            started: now,
+            last_validated: now,
             stale_retries,
             stage: LoadStage::Loading {
                 request: Some(Box::new(request)),
@@ -398,30 +649,17 @@ impl crate::game::ClientGame<'_> {
     fn poll_active_shader_load(&mut self, lp: &mut crate::game::ClientTurn) {
         let build_ready = self
             .client
-            .native_shaders
-            .translation
-            .active
-            .as_ref()
-            .is_some_and(|job| matches!(job.stage, LoadStage::Building { .. }))
-            && self
-                .client
-                .renderer
-                .0
-                .as_deref()
-                .is_some_and(Renderer::shader_pack_build_ready);
-        if build_ready {
-            self.settle_gpu_build(lp);
+            .renderer
+            .0
+            .as_deref()
+            .is_some_and(Renderer::shader_pack_build_ready);
+        if self.pack_loader().try_begin_validation(build_ready) {
             return;
         }
-        let Some((worker, mut job)) = self.client.native_shaders.translation.take_ready_worker()
-        else {
+        let Some((worker, mut job)) = self.pack_loader().take_ready_worker() else {
             return;
         };
-        let LoadStage::Loading { atlases, bound, .. } =
-            std::mem::replace(&mut job.stage, LoadStage::Finished)
-        else {
-            unreachable!("ready worker belongs to a loading job");
-        };
+        let stage = std::mem::replace(&mut job.stage, LoadStage::Finished { validation: None });
         let reply = worker.finish();
         if reply
             .as_ref()
@@ -429,60 +667,124 @@ impl crate::game::ClientGame<'_> {
         {
             return;
         }
-        match reply.map(|r| r.outcome) {
+        let outcome = reply.map(|r| r.outcome);
+        match stage {
+            LoadStage::Loading { atlases, bound, .. } => self.finish_worker_load(
+                lp,
+                job,
+                outcome,
+                atlases.expect("staged atlases"),
+                bound.expect("staged tag binding"),
+            ),
+            LoadStage::Validating {
+                validation,
+                purpose,
+                ..
+            } => self.finish_validation(lp, job, validation, purpose, outcome),
+            _ => unreachable!("ready worker belongs to a loading or validating job"),
+        }
+    }
+
+    fn finish_worker_load(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        mut job: PackJob,
+        outcome: Option<PackLoadOutcome>,
+        atlases: PreparedPackAtlases,
+        bound: WorldTags,
+    ) {
+        match outcome {
             Some(PackLoadOutcome::Loaded(loaded)) => {
-                self.handoff_loaded_pack(
-                    lp,
-                    job,
-                    *loaded,
-                    atlases.expect("staged atlases"),
-                    bound.expect("staged tag binding"),
-                );
+                self.handoff_loaded_pack(lp, job, *loaded, atlases, bound);
                 return;
             }
             Some(PackLoadOutcome::Unsupported) => {
                 self.shader_pack_unsupported(lp, &job.key.selected);
                 self.shader_pack_without_pack(lp, job.key.dimension);
             }
-            Some(PackLoadOutcome::RefusedCached) => {
+            Some(PackLoadOutcome::RefusedCached { validation }) => {
+                job.stage = LoadStage::Finished { validation };
                 self.shader_pack_without_pack(lp, job.key.dimension);
             }
-            Some(PackLoadOutcome::OpenFailed { error, stamp }) => {
+            Some(PackLoadOutcome::OpenFailed {
+                error,
+                validation,
+                signature,
+            }) => {
                 log::warn!("shader pack {}: {error}", job.key.selected);
-                remember(&job.key.path, stamp, job.key.iris_compat, false);
+                Self::record_refusal_stage(&mut job, Some(validation), Some(signature));
                 self.shader_pack_without_pack(lp, job.key.dimension);
             }
-            Some(PackLoadOutcome::Panicked { error, stamp }) => {
-                remember(&job.key.path, stamp, job.key.iris_compat, false);
+            Some(PackLoadOutcome::Panicked {
+                error,
+                validation,
+                signature,
+            }) => {
+                Self::record_refusal_stage(&mut job, validation, signature);
                 self.shader_pack_failed_recorded(lp, &job.key.selected, job.key.dimension, &error);
             }
-            Some(PackLoadOutcome::StaleFiles) if job.stale_retries < MAX_STALE_RETRIES => {
-                log::info!(
-                    "shader pack {}: files changed during load, retrying ({}/{MAX_STALE_RETRIES})",
-                    job.key.selected,
-                    job.stale_retries + 1
-                );
-                self.queue_shader_pack_load(job.key, job.stale_retries + 1);
+            Some(PackLoadOutcome::StaleFiles) => {
+                self.retry_stale_load(lp, job, "during load");
                 return;
             }
-            Some(PackLoadOutcome::StaleFiles) => {
-                log::warn!(
-                    "shader pack {}: files kept changing during load; stopping",
-                    job.key.selected
-                );
-                self.shader_pack_without_pack(lp, job.key.dimension);
+            Some(PackLoadOutcome::Cancelled | PackLoadOutcome::Validated { .. }) => return,
+            None => self.shader_pack_failed_recorded(
+                lp,
+                &job.key.selected,
+                job.key.dimension,
+                "loading thread ended without a reply",
+            ),
+        }
+        job.last_validated = Instant::now();
+        self.pack_loader().active = Some(job);
+    }
+
+    fn finish_validation(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        mut job: PackJob,
+        validation: PackValidation,
+        purpose: ValidatePurpose,
+        outcome: Option<PackLoadOutcome>,
+    ) {
+        let unchanged = match outcome {
+            Some(PackLoadOutcome::Validated { unchanged }) => Some(unchanged),
+            _ => None,
+        };
+        match (purpose, unchanged) {
+            (ValidatePurpose::BeforeInstall { signature }, Some(true)) => {
+                self.settle_gpu_build(lp, job, validation, signature);
             }
-            Some(PackLoadOutcome::Cancelled) => return,
-            None => {
-                self.shader_pack_failed_recorded(
-                    lp,
-                    &job.key.selected,
-                    job.key.dimension,
-                    "loading thread ended without a reply",
-                );
+            (ValidatePurpose::BeforeInstall { .. }, other) => {
+                if let Some(r) = self.client.renderer.0.as_deref_mut() {
+                    let _ = r.cancel_shader_pack_build();
+                }
+                self.pack_loader().needs_metadata_clear = true;
+                self.clear_stale_metadata_if_needed(lp);
+                if other == Some(false) {
+                    self.retry_stale_load(lp, job, "while building");
+                }
+            }
+            (ValidatePurpose::Refresh { .. }, Some(false)) => {
+                let loader = self.pack_loader();
+                loader.needs_revalidation = false;
+                loader.revisions.pack_files = loader.revisions.pack_files.wrapping_add(1);
+                job.key.revisions.pack_files = loader.revisions.pack_files;
+                self.queue_shader_pack_load(job.key, 0);
+            }
+            (ValidatePurpose::Refresh { was_installed }, other) => {
+                if other == Some(true) {
+                    job.last_validated = Instant::now();
+                    self.client
+                        .native_shaders
+                        .pick_hdr
+                        .get_mut()
+                        .restore_unchanged(&job.key.selected, job.key.iris_compat);
+                }
+                job.stage = restore_settled(validation, was_installed);
+                self.pack_loader().active = Some(job);
             }
         }
-        self.client.native_shaders.translation.active = Some(job);
     }
 
     fn handoff_loaded_pack(
@@ -504,14 +806,11 @@ impl crate::game::ClientGame<'_> {
                 .get_mut()
                 .seed(&name, job.key.iris_compat, hdr, notes)
         {
-            let _ = self.reconcile_shader_pack_frame(lp);
-            if self
-                .client
-                .native_shaders
-                .translation
-                .revisions
-                .renderer_epoch
-                != job.key.revisions.renderer_epoch
+            if self.reconcile_shader_pack_frame(lp) {
+                let _ = self.pack_loader().take_needs_metadata_clear();
+                self.drop_published_shader_pack(lp);
+            }
+            if self.pack_loader().revisions.renderer_epoch != job.key.revisions.renderer_epoch
                 || self.served_hdr_for(&name) != job.key.served_hdr
             {
                 return;
@@ -542,42 +841,53 @@ impl crate::game::ClientGame<'_> {
             loaded.terrain_draws,
         );
         self.client.native_shaders.running.clear();
+        #[cfg(any(test, feature = "test-support"))]
+        let sync_test_build = matches!(
+            renderer.test_hooks.shader_pack_build_test_mode,
+            Some(
+                sunrise_client_render::gfx::ShaderPackBuildTestMode::Immediate
+                    | sunrise_client_render::gfx::ShaderPackBuildTestMode::Refuse
+            )
+        );
+        #[cfg(not(any(test, feature = "test-support")))]
+        let sync_test_build = false;
         renderer.load_shader_pack(job.key.dimension, loaded.post, table, name, job.started);
         if !renderer.shader_pack_build_pending() {
             self.client.pack_ids = None;
             self.set_translucent_layers(lp, Vec::new());
-            job.stage = LoadStage::Finished;
-            self.client.native_shaders.translation.active = Some(job);
+            job.last_validated = Instant::now();
+            job.stage = LoadStage::Finished {
+                validation: Some(loaded.validation),
+            };
+            self.pack_loader().active = Some(job);
             return;
         }
         job.key.renderer_layout = renderer.shader_pack_input_layout();
-        let build_ready = renderer.shader_pack_build_ready();
+        let build_ready = sync_test_build && renderer.shader_pack_build_ready();
         self.client.pack_ids = Some(pack_ids);
         self.sync_pack_ids();
         self.set_translucent_layers(lp, Vec::new());
-        let loader = &mut self.client.native_shaders.translation;
-        loader.mark_remesh();
-        job.stage = LoadStage::Building {
-            inputs: loaded.tracked,
-        };
-        loader.active = Some(job);
+        self.pack_loader().mark_remesh();
         if build_ready {
-            self.settle_gpu_build(lp);
+            // Immediate / synchronous test build runs right after end-of-load worker validation.
+            self.settle_gpu_build(lp, job, loaded.validation, loaded.signature);
+            return;
         }
+        job.stage = LoadStage::Building {
+            validation: loaded.validation,
+            signature: loaded.signature,
+        };
+        self.pack_loader().active = Some(job);
     }
 
-    fn settle_gpu_build(&mut self, lp: &mut crate::game::ClientTurn) {
-        let mut job = self
-            .client
-            .native_shaders
-            .translation
-            .active
-            .take()
-            .expect("building shader pack job");
-        let LoadStage::Building { inputs } = std::mem::replace(&mut job.stage, LoadStage::Finished)
-        else {
-            unreachable!("settle_gpu_build requires LoadStage::Building");
-        };
+    fn settle_gpu_build(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        mut job: PackJob,
+        validation: PackValidation,
+        signature: RefusalSignature,
+    ) {
+        job.stage = LoadStage::Finished { validation: None };
         let poll = self
             .client
             .renderer
@@ -587,10 +897,16 @@ impl crate::game::ClientGame<'_> {
         if let Some((dimension, name, started, report)) = poll {
             match report {
                 Ok(Some((programs, notes))) => {
-                    remember_inputs(&job.key.path, inputs, job.key.iris_compat, true);
+                    remember_outcome(
+                        &job.key.path,
+                        validation.clone(),
+                        Some(signature),
+                        job.key.iris_compat,
+                        true,
+                    );
                     self.client.native_shaders.running =
                         job.key.path.to_string_lossy().into_owned();
-                    job.stage = LoadStage::Installed;
+                    job.stage = LoadStage::Installed { validation };
                     let running = self
                         .client
                         .renderer
@@ -599,50 +915,75 @@ impl crate::game::ClientGame<'_> {
                         .and_then(Renderer::running_shader_pack);
                     log_installed_pack(&name, &programs, &notes, started, running);
                 }
-                Ok(None) => {
-                    remember_inputs(&job.key.path, inputs, job.key.iris_compat, false);
+                Err(refused) if refused.is_cancelled() => {
                     self.shader_pack_without_pack(lp, dimension);
                 }
-                Err(refused) if refused.is_cancelled() => {
+                Ok(None) => {
+                    Self::record_refusal_stage(&mut job, Some(validation), Some(signature));
                     self.shader_pack_without_pack(lp, dimension);
                 }
                 Err(refused) => {
                     for note in refused.notes {
                         log::warn!("shader pack {name}: {note}");
                     }
-                    remember_inputs(&job.key.path, inputs, job.key.iris_compat, false);
+                    Self::record_refusal_stage(&mut job, Some(validation), Some(signature));
                     self.shader_pack_failed_recorded(lp, &name, dimension, &refused.reason);
                 }
             }
         }
-        self.client.native_shaders.translation.active = Some(job);
+        job.last_validated = Instant::now();
+        self.pack_loader().active = Some(job);
     }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn requested_shader_pack_running(&self, lp: &crate::game::ClientTurn) -> bool {
         let selected = picked_pack(&self.client.settings);
-        if selected.is_empty() || is_unsupported_name(selected) {
-            return false;
-        }
         let path = Self::shader_packs_dir().join(selected);
         let file = path.file_name().unwrap_or_default().to_string_lossy();
-        if active_pack(&file, &self.client.settings.mods).is_empty() {
-            return false;
-        }
         let Some(renderer) = self.client.renderer.0.as_deref() else {
             return false;
         };
         let loader = &self.client.native_shaders.translation;
-        if loader.is_loading()
+        if selected.is_empty()
+            || is_unsupported_name(selected)
+            || active_pack(&file, &self.client.settings.mods).is_empty()
+            || loader.is_loading()
+            || loader.needs_revalidation
             || renderer.shader_pack_build_pending()
             || renderer.shader_pack_kind() != Some("iris")
         {
             return false;
         }
         let expected = self.current_shader_load_key(lp, selected, renderer);
-        loader
-            .active
-            .as_ref()
-            .is_some_and(|job| matches!(job.stage, LoadStage::Installed) && job.key == expected)
-            && self.client.native_shaders.running == expected.path.to_string_lossy()
+        loader.active.as_ref().is_some_and(|job| {
+            matches!(job.stage, LoadStage::Installed { .. }) && job.key == expected
+        }) && self.client.native_shaders.running == expected.path.to_string_lossy()
+    }
+}
+
+#[cfg(test)]
+mod refresh_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_refresh_retries_finished_failure_with_unknown_inputs() {
+        let mut loader = ShaderPackLoader::default();
+        let key = ShaderPackLoader::test_key_for_compat(
+            std::path::PathBuf::from("pack"),
+            "pack",
+            sunrise_client_render::graphics::IrisCompat::Auto,
+        );
+        loader.active = Some(PackJob {
+            generation: loader.next_generation(),
+            key: key.clone(),
+            started: Instant::now(),
+            last_validated: Instant::now(),
+            stale_retries: 0,
+            stage: LoadStage::Finished { validation: None },
+        });
+        loader.pack_files_changed(None);
+        assert!(!loader.needs_revalidation);
+        assert_eq!(loader.revisions.pack_files, 1);
+        assert!(loader.matches_active_key(&key));
     }
 }

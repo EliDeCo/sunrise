@@ -1,6 +1,8 @@
 //! Off-frame shader pack load worker pipeline, message types, test gate, and ID resolution.
 
-use super::super::native_shaders::{RefusedCheck, fingerprint};
+use super::super::native_shaders::{
+    PackValidation, RefusalEntry, RefusalSignature, SidecarStamp, read_chosen_sidecar,
+};
 use super::super::pack_layers::PackLayers;
 use super::super::shader_packs::{
     IdFiles, NamedIds, PackIds, WorldTags, block_item_ids_with, hdr_request, pack_load_line,
@@ -12,7 +14,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use sunrise_client::gfx::pack_atlas::{TerrainBindings, TerrainDraws};
 use sunrise_client_render::gfx::{PackGpuSnapshot, PreparedPackAtlases};
 use sunrise_client_render::graphics::IrisCompat;
@@ -20,11 +22,13 @@ use sunrise_items::blocks::BlockFacts;
 use sunrise_items::items::{EntityTypeTags, Items};
 use sunrise_level::fast_hash::FxHashMap;
 use sunrise_shaders::{
-    BlockIds, BlockLayers, Macros, Pack, PackInputs, Properties, TagMembers, Tonemap,
-    dimension_folder_named, load_post_cancellable,
+    BlockIds, BlockLayers, Macros, Pack, Properties, TagMembers, Tonemap, dimension_folder_named,
+    load_post_cancellable,
 };
 use sunrise_world::fluid::{ModFluid, ModFluidType};
 use sunrise_world::registry::BlockRegistry;
+
+const WORKER_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default, Clone, PartialEq, Eq)]
 pub(super) struct LoadRevisions {
@@ -38,7 +42,7 @@ pub(super) struct LoadRevisions {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct LoadKey {
+pub(in crate::game::client_side) struct LoadKey {
     pub(super) path: PathBuf,
     pub(super) selected: String,
     pub(super) dimension_id: &'static str,
@@ -47,11 +51,30 @@ pub(super) struct LoadKey {
     pub(super) served_hdr: Option<Tonemap>,
     pub(super) linear_frame_switch: bool,
     pub(super) revisions: LoadRevisions,
-    pub(super) pick_hdr_revision: u64,
     pub(super) renderer_layout: (bool, u32, Option<Tonemap>),
     pub(super) registry: usize,
     pub(super) biomes: usize,
     pub(super) fluids_revision: u64,
+}
+
+#[cfg(test)]
+impl LoadKey {
+    pub(super) fn test_compat(path: PathBuf, selected: &str, iris_compat: IrisCompat) -> Self {
+        Self {
+            path,
+            selected: selected.to_owned(),
+            dimension_id: "minecraft:overworld",
+            dimension: 0,
+            iris_compat,
+            served_hdr: None,
+            linear_frame_switch: false,
+            revisions: LoadRevisions::default(),
+            renderer_layout: (false, 0, None),
+            registry: 0,
+            biomes: 0,
+            fluids_revision: 0,
+        }
+    }
 }
 
 pub(super) struct OwnedPackTags {
@@ -98,7 +121,7 @@ pub(super) struct PackLoadRequest {
     pub(super) generation: u64,
     pub(super) key: LoadKey,
     pub(super) shader_packs_dir: PathBuf,
-    pub(super) known_refused: Option<RefusedCheck>,
+    pub(super) known_refused: Option<RefusalEntry>,
     pub(super) gpu: PackGpuSnapshot,
     pub(super) lava_layers: Vec<u16>,
     pub(super) biomes: Vec<String>,
@@ -163,17 +186,40 @@ pub(super) struct LoadedPack {
     pub(super) terrain_bindings: TerrainBindings,
     pub(super) terrain_draws: TerrainDraws,
     pub(super) ids: BuiltPackIds,
-    pub(super) tracked: Option<PackInputs>,
+    pub(super) validation: PackValidation,
+    pub(super) signature: RefusalSignature,
 }
 
 pub(super) enum PackLoadOutcome {
     Unsupported,
-    RefusedCached,
+    RefusedCached {
+        validation: Option<PackValidation>,
+    },
     Cancelled,
     StaleFiles,
-    OpenFailed { error: String, stamp: Option<u64> },
-    Panicked { error: String, stamp: Option<u64> },
+    OpenFailed {
+        error: String,
+        validation: PackValidation,
+        signature: RefusalSignature,
+    },
+    Panicked {
+        error: String,
+        validation: Option<PackValidation>,
+        signature: Option<RefusalSignature>,
+    },
     Loaded(Box<LoadedPack>),
+    Validated {
+        unchanged: bool,
+    },
+}
+
+pub(super) enum WorkerCommand {
+    Load(Box<PackLoadRequest>),
+    Validate {
+        generation: u64,
+        key: LoadKey,
+        validation: PackValidation,
+    },
 }
 
 pub(super) struct PackLoadReply {
@@ -184,6 +230,7 @@ pub(super) struct PackLoadReply {
 
 const _: fn() = || {
     fn assert_owned<T: Send + 'static>() {}
+    assert_owned::<WorkerCommand>();
     assert_owned::<PackLoadRequest>();
     assert_owned::<PackLoadReply>();
 };
@@ -228,7 +275,15 @@ impl ShaderPackLoadGate {
     }
 
     pub fn wait_entered(&self) {
-        let _ = self.entered.recv();
+        match self.entered.recv_timeout(WORKER_WAIT_TIMEOUT) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("timed out waiting for shader pack worker to enter gate");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("shader pack worker exited before entering gate");
+            }
+        }
     }
 
     pub fn release(mut self) {
@@ -262,19 +317,26 @@ impl Drop for ShaderPackLoadGate {
 #[cfg(any(test, feature = "test-support"))]
 fn wait_gate(gate: &WorkerGate, cancel: &AtomicBool) -> Option<LoadTestAction> {
     let _ = gate.entered.send(());
+    let deadline = Instant::now() + WORKER_WAIT_TIMEOUT;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        match gate
-            .release
-            .recv_timeout(std::time::Duration::from_millis(5))
-        {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for shader pack load gate release"
+        );
+        match gate.release.recv_timeout(Duration::from_millis(5)) {
             Ok(action) => return Some(action),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
         }
     }
+}
+
+pub(super) enum ValidatePurpose {
+    BeforeInstall { signature: RefusalSignature },
+    Refresh { was_installed: bool },
 }
 
 pub(super) enum LoadStage {
@@ -284,26 +346,46 @@ pub(super) enum LoadStage {
         bound: Option<WorldTags>,
     },
     Building {
-        inputs: Option<PackInputs>,
+        validation: PackValidation,
+        signature: RefusalSignature,
     },
-    Installed,
-    Finished,
+    Validating {
+        validation: PackValidation,
+        purpose: ValidatePurpose,
+        pending: bool,
+    },
+    Installed {
+        validation: PackValidation,
+    },
+    Finished {
+        validation: Option<PackValidation>,
+    },
 }
 
 pub(super) struct PackJob {
     pub(super) generation: u64,
     pub(super) key: LoadKey,
     pub(super) started: Instant,
+    pub(super) last_validated: Instant,
     pub(super) stale_retries: u8,
     pub(super) stage: LoadStage,
+}
+
+struct DoneGuard(Arc<AtomicBool>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 pub(super) struct PackLoadWorker {
     pub(super) generation: u64,
     pub(super) cancel: Arc<AtomicBool>,
-    pub(super) thread: Option<std::thread::JoinHandle<PackLoadReply>>,
-    #[cfg(any(test, feature = "test-support"))]
-    pub(super) ready: Option<std::thread::Result<PackLoadReply>>,
+    done: Arc<AtomicBool>,
+    rx: std::sync::mpsc::Receiver<PackLoadReply>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    ready: Option<Option<PackLoadReply>>,
 }
 
 impl Drop for PackLoadWorker {
@@ -314,7 +396,7 @@ impl Drop for PackLoadWorker {
 
 impl PackLoadWorker {
     pub(super) fn spawn(
-        request: PackLoadRequest,
+        command: WorkerCommand,
         #[cfg(any(test, feature = "test-support"))] gate: Option<WorkerGate>,
         #[cfg(any(test, feature = "test-support"))] fail_spawn: bool,
     ) -> std::io::Result<Self> {
@@ -322,58 +404,133 @@ impl PackLoadWorker {
         if fail_spawn {
             return Err(std::io::Error::other("forced pack load spawn failure"));
         }
-        let generation = request.generation;
+        let generation = match &command {
+            WorkerCommand::Load(req) => req.generation,
+            WorkerCommand::Validate { generation, .. } => *generation,
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_done = done.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
-            .name("Shader pack load".into())
+            .name("shader-pack-load".into())
+            .stack_size(sunrise_threads::GAME_THREAD_STACK_BYTES)
             .spawn(move || {
-                let generation = request.generation;
-                let key = request.key.clone();
-                let outcome = run_pack_load(
-                    request,
-                    worker_cancel,
-                    #[cfg(any(test, feature = "test-support"))]
-                    gate,
-                );
-                PackLoadReply {
-                    generation,
-                    key,
-                    outcome,
-                }
+                // Guard drops after `tx` so `done` is only observed once the reply channel settles.
+                let _done = DoneGuard(worker_done);
+                let tx = tx;
+                let reply = match command {
+                    WorkerCommand::Load(request) => {
+                        let generation = request.generation;
+                        let key = request.key.clone();
+                        let outcome = run_pack_load(
+                            *request,
+                            worker_cancel,
+                            #[cfg(any(test, feature = "test-support"))]
+                            gate,
+                        );
+                        PackLoadReply {
+                            generation,
+                            key,
+                            outcome,
+                        }
+                    }
+                    WorkerCommand::Validate {
+                        generation,
+                        key,
+                        validation,
+                    } => {
+                        let outcome = if worker_cancel.load(Ordering::Relaxed) {
+                            PackLoadOutcome::Cancelled
+                        } else {
+                            PackLoadOutcome::Validated {
+                                unchanged: validation.unchanged_on_disk(),
+                            }
+                        };
+                        PackLoadReply {
+                            generation,
+                            key,
+                            outcome,
+                        }
+                    }
+                };
+                let _ = tx.send(reply);
             })?;
         Ok(Self {
             generation,
             cancel,
+            done,
+            rx,
             thread: Some(thread),
-            #[cfg(any(test, feature = "test-support"))]
             ready: None,
         })
     }
 
     pub(super) fn is_finished(&self) -> bool {
-        #[cfg(any(test, feature = "test-support"))]
-        if self.ready.is_some() {
-            return true;
-        }
-        self.thread
-            .as_ref()
-            .is_some_and(|thread| thread.is_finished())
+        self.ready.is_some() || self.done.load(Ordering::Acquire)
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn join_ready(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            self.ready = Some(thread.join());
+    pub(super) fn wait_ready(&mut self) {
+        if self.ready.is_some() {
+            return;
+        }
+        match self.rx.recv_timeout(WORKER_WAIT_TIMEOUT) {
+            Ok(reply) => self.ready = Some(Some(reply)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => self.ready = Some(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("timed out waiting for shader pack worker reply");
+            }
         }
     }
 
     pub(super) fn finish(mut self) -> Option<PackLoadReply> {
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(ready) = self.ready.take() {
-            return ready.ok();
+        let reply = if let Some(ready) = self.ready.take() {
+            ready
+        } else {
+            match self.rx.recv_timeout(WORKER_WAIT_TIMEOUT) {
+                Ok(reply) => Some(reply),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("timed out waiting for shader pack worker reply");
+                }
+            }
+        };
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
-        self.thread.take()?.join().ok()
+        reply
+    }
+}
+
+struct PanicPackGuard<'a> {
+    pack: Pack,
+    out: &'a std::sync::Mutex<Option<sunrise_shaders::PackInputs>>,
+}
+
+impl std::ops::Deref for PanicPackGuard<'_> {
+    type Target = Pack;
+
+    fn deref(&self) -> &Pack {
+        &self.pack
+    }
+}
+
+impl std::ops::DerefMut for PanicPackGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Pack {
+        &mut self.pack
+    }
+}
+
+impl Drop for PanicPackGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Some(inputs) = self.pack.tracked_inputs()
+            && let Ok(mut slot) = self.out.lock()
+        {
+            *slot = Some(inputs);
+        }
     }
 }
 
@@ -384,6 +541,9 @@ fn run_pack_load(
 ) -> PackLoadOutcome {
     let _span = sunrise_level::spans::guard("shader_pack_load");
     let path = req.key.path.clone();
+    let chosen_path = req
+        .shader_packs_dir
+        .join(sunrise_shaders::chosen_file(&req.key.selected));
     #[cfg(any(test, feature = "test-support"))]
     let mut force_panic = false;
     #[cfg(any(test, feature = "test-support"))]
@@ -393,62 +553,85 @@ fn run_pack_load(
             Some(LoadTestAction::Fail) => {
                 return PackLoadOutcome::Panicked {
                     error: "forced pack load failure".into(),
-                    stamp: fingerprint(&path),
+                    validation: None,
+                    signature: None,
                 };
             }
             Some(LoadTestAction::Panic) => force_panic = true,
             None => return PackLoadOutcome::Cancelled,
         }
     }
+    let panic_chosen_path = chosen_path.clone();
+    let observed_inputs = std::sync::Mutex::new(None::<sunrise_shaders::PackInputs>);
     sunrise_level::crash::contain(|| {
         #[cfg(any(test, feature = "test-support"))]
         assert!(!force_panic, "forced pack load panic");
         run_pack_load_steps(
             req,
+            chosen_path,
             cancel,
+            &observed_inputs,
             #[cfg(any(test, feature = "test-support"))]
             gate,
         )
     })
-    .unwrap_or_else(|why| PackLoadOutcome::Panicked {
-        error: format!("loading it panicked: {why}"),
-        stamp: fingerprint(&path),
+    .unwrap_or_else(|why| {
+        let tracked = observed_inputs.into_inner().ok().flatten();
+        let validation = tracked.map(|inputs| {
+            let chosen_stamp = SidecarStamp::of_disk(&panic_chosen_path);
+            PackValidation::from_inputs(path.clone(), Some(inputs), panic_chosen_path, chosen_stamp)
+        });
+        PackLoadOutcome::Panicked {
+            error: format!("loading it panicked: {why}"),
+            validation,
+            signature: None,
+        }
     })
 }
 
 fn run_pack_load_steps(
     req: PackLoadRequest,
+    chosen_path: PathBuf,
     cancel: Arc<AtomicBool>,
+    observed_inputs: &std::sync::Mutex<Option<sunrise_shaders::PackInputs>>,
     #[cfg(any(test, feature = "test-support"))] validate_gate: Option<WorkerGate>,
 ) -> PackLoadOutcome {
     if cancel.load(Ordering::Relaxed) {
         return PackLoadOutcome::Cancelled;
     }
-    // 1. Folder WGSL check off-frame.
     if req.key.path.join("sunrise-shaders.toml").is_file() {
         return PackLoadOutcome::Unsupported;
     }
     if cancel.load(Ordering::Relaxed) {
         return PackLoadOutcome::Cancelled;
     }
-    // 2. Refusal cache short-circuit off-frame.
-    if req
-        .known_refused
-        .as_ref()
-        .is_some_and(|check| check.matches_disk(&req.key.path))
+    // Read chosen options before refusal cache lookup so option edits invalidate cached refusals.
+    let Some((chosen, chosen_stamp, chosen_hash)) = read_chosen_sidecar(&chosen_path) else {
+        return PackLoadOutcome::StaleFiles;
+    };
+    let mut mod_programs = req.gpu.mod_program_names();
+    mod_programs.sort();
+    let signature = RefusalSignature {
+        iris_compat: req.key.iris_compat,
+        dimension_id: req.key.dimension_id,
+        legacy_dimension: req.key.dimension,
+        served_hdr: req.key.served_hdr,
+        chosen_hash,
+        mod_programs,
+        renderer_layout: req.key.renderer_layout,
+        base_macros: req.gpu.base_macros().clone(),
+    };
+    if req.key.linear_frame_switch
+        && let Some(entry) = req.known_refused.as_ref()
+        && entry.matches(&req.key.path, &chosen_path, chosen_stamp, &signature)
     {
-        return PackLoadOutcome::RefusedCached;
+        return PackLoadOutcome::RefusedCached {
+            validation: Some(entry.to_validation(req.key.path.clone(), chosen_path, chosen_stamp)),
+        };
     }
     if cancel.load(Ordering::Relaxed) {
         return PackLoadOutcome::Cancelled;
     }
-    // 3. Read chosen shader options and open tracked, cancellable Pack.
-    let chosen_path = req
-        .shader_packs_dir
-        .join(sunrise_shaders::chosen_file(&req.key.selected));
-    let chosen = std::fs::read_to_string(&chosen_path)
-        .map(|text| sunrise_shaders::parse_chosen(&text))
-        .unwrap_or_default();
     let mut pack = match Pack::open(&req.key.path) {
         Ok(pack) => pack.track_reads(),
         Err(error) => {
@@ -457,22 +640,29 @@ fn run_pack_load_steps(
             }
             return PackLoadOutcome::OpenFailed {
                 error: error.to_string(),
-                stamp: fingerprint(&req.key.path),
+                validation: PackValidation::for_open_failure(
+                    &req.key.path,
+                    chosen_path,
+                    chosen_stamp,
+                ),
+                signature,
             };
         }
     };
     pack.set_cancel(cancel.clone());
-    let mut pack = pack.with_chosen(chosen);
+    let mut pack = PanicPackGuard {
+        pack: pack.with_chosen(chosen),
+        out: observed_inputs,
+    };
     if pack.cancelled() {
         return PackLoadOutcome::Cancelled;
     }
-    // 4. Identity resolution on the already-open pack.
     let identity_reason: Option<String> = match req.key.iris_compat {
         IrisCompat::Off => None,
         IrisCompat::On => Some("turned on in Sunrise Settings".into()),
         IrisCompat::Auto => {
-            let mod_programs = req.gpu.mod_program_names();
-            let Some(asked) = sunrise_shaders::asks_for_identity_cancellable(&pack, &mod_programs)
+            let Some(asked) =
+                sunrise_shaders::asks_for_identity_cancellable(&pack, &signature.mod_programs)
             else {
                 return PackLoadOutcome::Cancelled;
             };
@@ -567,9 +757,18 @@ fn run_pack_load_steps(
         match wait_gate(&gate, &cancel) {
             Some(LoadTestAction::Complete) => {}
             Some(LoadTestAction::Fail) => {
+                let validation = pack.tracked_inputs().map(|inputs| {
+                    PackValidation::from_inputs(
+                        req.key.path.clone(),
+                        Some(inputs),
+                        chosen_path,
+                        chosen_stamp,
+                    )
+                });
                 return PackLoadOutcome::Panicked {
                     error: "forced pack load failure".into(),
-                    stamp: fingerprint(&req.key.path),
+                    validation,
+                    signature: None,
                 };
             }
             Some(LoadTestAction::Panic) => panic!("forced pack load panic"),
@@ -579,9 +778,13 @@ fn run_pack_load_steps(
     if cancel.load(Ordering::Relaxed) {
         return PackLoadOutcome::Cancelled;
     }
-    // 10. Validate read inputs on disk (unread files such as README.md never invalidate).
-    let tracked = pack.tracked_inputs();
-    if tracked.as_ref().is_some_and(|t| !t.unchanged_on_disk()) {
+    let validation = PackValidation::from_inputs(
+        req.key.path.clone(),
+        pack.tracked_inputs(),
+        chosen_path,
+        chosen_stamp,
+    );
+    if !validation.unchanged_on_disk() {
         return PackLoadOutcome::StaleFiles;
     }
     PackLoadOutcome::Loaded(Box::new(LoadedPack {
@@ -597,7 +800,8 @@ fn run_pack_load_steps(
         terrain_bindings,
         terrain_draws,
         ids: built_ids,
-        tracked,
+        validation,
+        signature,
     }))
 }
 
@@ -757,4 +961,20 @@ fn build_pack_ids(
         separate_ao,
         ids_millis: started.elapsed().as_millis(),
     })
+}
+
+#[cfg(test)]
+pub(in crate::game::client_side) fn test_capture_panic_inputs(
+    dir: &std::path::Path,
+) -> Option<sunrise_shaders::PackInputs> {
+    let observed = std::sync::Mutex::new(None);
+    let _ = sunrise_level::crash::contain(|| {
+        let guard = PanicPackGuard {
+            pack: Pack::open(dir).unwrap().track_reads(),
+            out: &observed,
+        };
+        assert!(guard.read_text("final.fsh").is_some());
+        panic!("simulated translation panic");
+    });
+    observed.into_inner().unwrap()
 }

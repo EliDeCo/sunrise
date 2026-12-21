@@ -279,6 +279,7 @@ impl ClientGame<'_> {
     /// device recovery, any newly opened device), a pack refused before is tried again
     /// (`native_shaders::follow_device`).
     pub fn set_renderer(&mut self, mut renderer: Box<Renderer>) {
+        self.client.native_shaders.has_had_renderer = true;
         self.client
             .native_shaders
             .translation

@@ -54,6 +54,24 @@ pub(super) struct DirQuery {
     pub(super) exts: Option<Vec<String>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirEntryStamp {
+    is_dir: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl DirEntryStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            is_dir: meta.is_dir(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PackInputsKind {
     Folder {
@@ -61,6 +79,10 @@ enum PackInputsKind {
         files: BTreeMap<String, FileStamp>,
         dirs: BTreeMap<DirQuery, Vec<String>>,
         walks: BTreeMap<Option<Vec<String>>, Vec<String>>,
+    },
+    OpenDir {
+        root: PathBuf,
+        shaders: Option<DirEntryStamp>,
     },
     Zip {
         path: Option<PathBuf>,
@@ -92,6 +114,28 @@ impl PackInputs {
         Self {
             kind: PackInputsKind::Zip { path, stamp },
             torn,
+        }
+    }
+
+    /// Minimal disk stamp for an open or panic failure without walking unread folder files.
+    pub fn open_failure(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        if meta.is_dir() {
+            Some(Self {
+                kind: PackInputsKind::OpenDir {
+                    root: path.to_path_buf(),
+                    shaders: DirEntryStamp::read(&path.join("shaders")),
+                },
+                torn: false,
+            })
+        } else if meta.is_file() {
+            Some(Self::zip(
+                Some(path.to_path_buf()),
+                Some(FileStamp::from_meta(&meta, true)),
+                false,
+            ))
+        } else {
+            None
         }
     }
 
@@ -144,6 +188,9 @@ impl PackInputs {
                 .as_ref()
                 .zip(*stamp)
                 .is_some_and(|(p, s)| s.matches_disk(p)),
+            PackInputsKind::OpenDir { root, shaders } => {
+                root.is_dir() && DirEntryStamp::read(&root.join("shaders")) == *shaders
+            }
             PackInputsKind::Folder {
                 root,
                 files,
@@ -188,6 +235,21 @@ impl PackInputs {
                 h.str(&path.to_string_lossy());
                 h.stamp(stamp);
             }
+            PackInputsKind::OpenDir { root, shaders } => {
+                h.u8(3);
+                h.str(&root.to_string_lossy());
+                match shaders {
+                    None => h.u8(0),
+                    Some(entry) => {
+                        h.u8(1);
+                        h.u8(u8::from(entry.is_dir));
+                        h.stamp(FileStamp::Present {
+                            len: entry.len,
+                            modified: entry.modified,
+                        });
+                    }
+                }
+            }
             PackInputsKind::Folder {
                 root,
                 files,
@@ -222,7 +284,7 @@ impl PackInputs {
     pub fn read_files(&self) -> Vec<&str> {
         match &self.kind {
             PackInputsKind::Folder { files, .. } => files.keys().map(String::as_str).collect(),
-            PackInputsKind::Zip { .. } => Vec::new(),
+            PackInputsKind::OpenDir { .. } | PackInputsKind::Zip { .. } => Vec::new(),
         }
     }
 }
@@ -486,5 +548,30 @@ mod tests {
                 .contains(&"final.fsh")
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_failure_ignores_unread_root_files_and_tracks_shaders_or_archive() {
+        let dir = temp_dir("open-failure-dir");
+        write_files(&dir, &[("README.md", "before\n")]);
+        let inputs = super::PackInputs::open_failure(&dir).unwrap();
+        assert!(inputs.unchanged_on_disk());
+        assert!(inputs.fingerprint().is_some());
+        write_files(&dir, &[("README.md", "edited longer readme\n")]);
+        assert!(inputs.unchanged_on_disk());
+        fs::create_dir_all(dir.join("shaders")).unwrap();
+        assert!(!inputs.unchanged_on_disk());
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(!inputs.unchanged_on_disk());
+        assert!(super::PackInputs::open_failure(&dir).is_none());
+
+        let file_dir = temp_dir("open-failure-file");
+        let bad_zip = file_dir.join("broken.zip");
+        fs::write(&bad_zip, b"not a zip").unwrap();
+        let file_inputs = super::PackInputs::open_failure(&bad_zip).unwrap();
+        assert!(file_inputs.unchanged_on_disk());
+        fs::write(&bad_zip, b"different broken zip bytes").unwrap();
+        assert!(!file_inputs.unchanged_on_disk());
+        fs::remove_dir_all(&file_dir).unwrap();
     }
 }

@@ -81,6 +81,8 @@ fn terrain_sources_are_kept_only_while_a_pack_is_loaded() {
                     .wait_shader_pack_build_for_test();
             }
             frame(game, lp);
+            game.test_wait_shader_pack_load();
+            frame(game, lp);
             assert!(keeps(game), "installed");
             game.client.settings.sunrise.shader_pack.clear();
             frame(game, lp);
