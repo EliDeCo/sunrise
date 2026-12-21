@@ -279,6 +279,12 @@ impl ClientGame<'_> {
     /// device recovery, any newly opened device), a pack refused before is tried again
     /// (`native_shaders::follow_device`).
     pub fn set_renderer(&mut self, mut renderer: Box<Renderer>) {
+        self.client.native_shaders.has_had_renderer = true;
+        self.client
+            .native_shaders
+            .translation
+            .renderer_replaced(self.client.renderer.0.as_deref_mut());
+        self.client.native_shaders.running.clear();
         // The old renderer's pack builds still running: the new one waits for them, so the swap
         // doesn't.
         if let Some(old) = &mut self.client.renderer.0 {

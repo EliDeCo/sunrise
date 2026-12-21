@@ -34,6 +34,7 @@ fn a_packs_separate_ao_reaches_the_terrain() {
     }
     with_client_game(|game| {
         game.with_here(|game, lp| {
+            sunrise_client::sprites::set_labpbr_maps(true);
             let _event_loop = frame_scene(game, lp);
             game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();
             settle_shader_pack(game, lp, (0, None));
@@ -79,6 +80,7 @@ fn a_packs_missing_entity_id_follows_its_entity_file() {
     }
     with_client_game(|game| {
         game.with_here(|game, lp| {
+            sunrise_client::sprites::set_labpbr_maps(true);
             let _event_loop = frame_scene(game, lp);
             game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();
             settle_shader_pack(game, lp, (0, None));

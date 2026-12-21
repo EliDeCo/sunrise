@@ -549,6 +549,8 @@ impl crate::game::ClientGame<'_> {
                 Event::ButtonClick => self.play_audio_button_click(lp),
                 Event::DebugEntriesChanged => self.client.debug_entries.0.invalidate(),
                 Event::Changed => {
+                    let applied_before = self.common.mods.applied.clone();
+                    let code_before = code_switches_snapshot();
                     self.client
                         .settings
                         .save(&sunrise_gameplay_common::game::options_path());
@@ -556,6 +558,14 @@ impl crate::game::ClientGame<'_> {
                     self.apply_settings(lp);
                     self.switch_mods(lp);
                     self.sync_native_switches();
+                    if self.common.mods.applied != applied_before
+                        || code_switches_snapshot() != code_before
+                    {
+                        self.client
+                            .native_shaders
+                            .translation
+                            .mods_changed(self.client.renderer.0.as_deref_mut());
+                    }
                     self.sync_pregen_option();
                     self.sync_agent_control();
                     self.client.chat_ui.options.agent_status = self.agent_status_lines();
@@ -659,13 +669,22 @@ impl crate::game::ClientGame<'_> {
                     self.client.settings.shader_packs =
                         sunrise_client::shader_pack_list::scan(&Self::shader_packs_dir());
                     self.client.native_shaders.pick_hdr.get_mut().forget();
+                    self.client
+                        .native_shaders
+                        .translation
+                        .pack_files_changed(self.client.renderer.0.as_deref_mut());
                     self.refresh_identity();
                 }
                 // Saved; the next frame's `shader_pack_inputs` loads the pick.
-                Event::ShaderPack => self
-                    .client
-                    .settings
-                    .save(&sunrise_gameplay_common::game::options_path()),
+                Event::ShaderPack => {
+                    self.client
+                        .native_shaders
+                        .translation
+                        .pick_changed(self.client.renderer.0.as_deref_mut());
+                    self.client
+                        .settings
+                        .save(&sunrise_gameplay_common::game::options_path());
+                }
                 Event::OpenShaderOptions => self.open_shader_options(),
                 Event::ShaderOptions => self.save_shader_options(),
                 Event::OpenShaderPackFolder => {
@@ -960,12 +979,20 @@ impl crate::game::ClientGame<'_> {
             TogglePlan::Off(name) => {
                 self.client.settings.set_shader_pick("");
                 self.client
+                    .native_shaders
+                    .translation
+                    .pick_changed(self.client.renderer.0.as_deref_mut());
+                self.client
                     .settings
                     .save(&sunrise_gameplay_common::game::options_path());
                 self.client_system_message(lp, Text::tr("sunrise.shaders.suspended", &[&name]));
             }
             TogglePlan::On(name) => {
                 self.client.settings.set_shader_pick(&name);
+                self.client
+                    .native_shaders
+                    .translation
+                    .pick_changed(self.client.renderer.0.as_deref_mut());
                 self.client
                     .settings
                     .save(&sunrise_gameplay_common::game::options_path());
@@ -1065,6 +1092,12 @@ impl crate::game::ClientGame<'_> {
             }
         }
     }
+}
+
+fn code_switches_snapshot() -> Vec<bool> {
+    mod_api::__private::installed_code_ids()
+        .map(|id| mod_api::__private::mod_index(id).is_some_and(mod_api::__private::mod_index_on))
+        .collect()
 }
 
 #[cfg(test)]

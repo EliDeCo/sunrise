@@ -129,7 +129,7 @@ pub(super) fn pack_frames<T>(
     for _ in 0..200 {
         drawn_frame(game, lp);
         settle(game, lp);
-        if game.client.renderer.0.as_ref().unwrap().shader_pack_kind() == Some("iris") {
+        if game.test_requested_shader_pack_running(lp) {
             return read(game, lp);
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -251,13 +251,14 @@ fn terrain_layer_rule_frames(name: &str, flat: bool) {
             }
 
             let pack_name = pack.to_str().unwrap();
-            // This pack uses no identity macros. Skip Auto's scan so this frame starts the pipeline
-            // build and sections can settle before a later frame installs the pipelines.
+            // Skip Auto's scan; wait for the load worker so the next frame starts the pipeline build.
             game.client
                 .settings
                 .sunrise
                 .set_iris_compat(pack_name, IrisCompat::Off);
             game.client.settings.sunrise.shader_pack = pack_name.to_owned();
+            drawn_frame(game, lp);
+            game.test_wait_shader_pack_load();
             drawn_frame(game, lp);
             assert!(game.client.pack_ids.is_some(), "the pack loads");
             settle(game, lp);

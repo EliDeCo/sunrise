@@ -83,14 +83,21 @@ impl crate::game::ClientGame<'_> {
     /// it is made again before this frame draws. Without the switch a frame stays until the next
     /// start, as before.
     pub(in crate::game::client_side) fn follow_frame(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.reconcile_shader_pack_frame(lp);
+    }
+
+    pub(in crate::game::client_side) fn reconcile_shader_pack_frame(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) -> bool {
         if !native_shaders::linear_frame_switch() {
-            return;
+            return false;
         }
         let picked = shader_packs::picked_pack(&self.client.settings);
-        let dir = Self::shader_packs_dir();
-        let path = dir.join(picked);
-        let available = path.exists()
-            && !sunrise_client::shader_pack_list::unsupported(&dir, picked)
+        let path = Self::shader_packs_dir().join(picked);
+        let available = !picked.is_empty()
+            && !picked.starts_with("sunrise:")
+            && !picked.ends_with(".sshader")
             && path.file_name().is_none_or(|f| {
                 !shader_packs::active_pack(&f.to_string_lossy(), &self.client.settings.mods)
                     .is_empty()
@@ -117,18 +124,22 @@ impl crate::game::ClientGame<'_> {
             outcome,
             shape.hdr,
         ) {
-            return;
+            return false;
         }
         let Some(renderer) = &mut self.client.renderer.0 else {
-            return;
+            return false;
         };
         let follows = renderer.frame_follows(&self.client.settings.sunrise, request);
         let installed = (&mut renderer.pack_hdr_pick, &mut renderer.pack_hdr);
         if !shader_packs::reconcile_pack_hdr(follows, installed, (&shape.pick, shape.hdr)) {
-            return;
+            return false;
         }
-        if let Err(e) = self.rebuild_renderer(lp) {
-            log::warn!("Sunrise: the renderer for the new frame could not be made: {e}");
+        match self.rebuild_renderer(lp) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("Sunrise: the renderer for the new frame could not be made: {e}");
+                false
+            }
         }
     }
 

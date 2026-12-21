@@ -92,7 +92,9 @@ mod renderer_construction;
 mod section_fade;
 mod section_upload;
 mod shader_pack;
-pub use shader_pack::PackPoll;
+pub use shader_pack::{PackGpuSnapshot, PackPoll, PreparedPackAtlases};
+#[cfg(feature = "test-support")]
+pub use test_hooks::ShaderPackBuildTestMode;
 mod surface_lifecycle;
 use entity_draw::*;
 #[cfg(test)]
@@ -1100,4 +1102,4 @@ pub(crate) use pack_builds::{BuildOrigin, PackDraws, PackLoading, RetiredPackBui
 
 /// A running `shaders/` pack's block ids (`Renderer::pack_block_ids`).
 #[derive(Debug)]
-pub(crate) struct PackBlockIds(pub(crate) Vec<i32>);
+pub(crate) struct PackBlockIds(pub(crate) std::sync::Arc<[i32]>);

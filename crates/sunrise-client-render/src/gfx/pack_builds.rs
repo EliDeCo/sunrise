@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// its block ids, and the mod pipelines' state for its targets.
 pub(crate) type PackBuilt = (
     std::result::Result<super::pack_post::PackPost, super::pack_post::Refused>,
-    Vec<i32>,
+    Arc<[i32]>,
     Option<super::mod_pipelines::BuiltPackState>,
 );
 
@@ -36,6 +36,8 @@ pub(crate) struct PackLoading {
     pub(crate) cancel: Arc<std::sync::atomic::AtomicBool>,
     /// `None` once `poll_shader_pack` joined it.
     pub(crate) thread: Option<PackBuild>,
+    #[cfg(feature = "test-support")]
+    pub(crate) ready: Option<Box<std::thread::Result<std::result::Result<PackBuilt, String>>>>,
     /// Where the thread goes when this drops before it was joined, and where it runs.
     pub(crate) retired: RetiredPackBuilds,
     pub(crate) origin: BuildOrigin,
@@ -49,7 +51,7 @@ pub(crate) struct PackLoading {
     pub(crate) served: Option<sunrise_shaders::Tonemap>,
     /// Block ids given while it builds (`Renderer::set_pack_block_ids`), which it runs with in
     /// place of those it was built with.
-    pub(crate) block_ids: Option<Vec<i32>>,
+    pub(crate) block_ids: Option<Arc<[i32]>>,
 }
 
 impl Drop for PackLoading {
@@ -66,6 +68,24 @@ impl Drop for PackLoading {
 }
 
 impl PackLoading {
+    pub(crate) fn is_finished(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        if self.ready.is_some() {
+            return true;
+        }
+        self.thread.as_ref().is_some_and(|t| t.is_finished())
+    }
+
+    pub(crate) fn join(
+        &mut self,
+    ) -> Option<std::thread::Result<std::result::Result<PackBuilt, String>>> {
+        #[cfg(feature = "test-support")]
+        if let Some(ready) = self.ready.take() {
+            return Some(*ready);
+        }
+        self.thread.take().map(std::thread::JoinHandle::join)
+    }
+
     /// What `post`'s programs draw once built, with terrain geometry (`atlas`, the pack's block
     /// atlas) or without: `PackPost::has_terrain` (a solid or cutout terrain program, built with
     /// that geometry, or terrain the pack leaves undrawn), `has_shadow` (the shadow pass, with a

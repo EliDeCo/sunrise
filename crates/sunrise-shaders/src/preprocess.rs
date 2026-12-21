@@ -244,8 +244,14 @@ pub(crate) fn check_line_count(code: &str, origins: usize) -> Result<(), String>
 /// If the stage cannot be read, its empty source and refusal both point at the stage file
 /// with no line number.
 pub fn preprocess(pack: &Pack, path: &str, macros: &Macros) -> Preprocessed {
+    if pack.cancelled() {
+        return Preprocessed::from_source(path, "");
+    }
     let mut run = Run::new(pack, path, macros, None);
     run.file(path, 0, Origin::default());
+    if pack.cancelled() {
+        return Preprocessed::from_source(path, "");
+    }
     // Empty source still has one line. An unreadable file has no authored line to point to.
     if run.lines.is_empty() {
         run.lines.push(Origin::default());
@@ -283,10 +289,16 @@ pub(crate) fn first_lookup(
     names: &[&str],
     texts: &mut Texts,
 ) -> Option<(String, u32)> {
+    if pack.cancelled() {
+        return None;
+    }
     let mut run = Run::new(pack, path, macros, Some(Scan { names, found: None }));
     run.texts = std::mem::take(texts);
     run.file(path, 0, Origin::default());
     *texts = std::mem::take(&mut run.texts);
+    if pack.cancelled() {
+        return None;
+    }
     let (file, line) = run.scan?.found?;
     Some((run.files[file].clone(), line))
 }
@@ -693,12 +705,15 @@ impl<'p> Run<'p> {
         }
     }
 
-    /// A scan found what it looks for, or the stage is full: the read stops.
+    /// A scan found what it looks for, the stage is full, or the pack was cancelled.
     fn done(&self) -> bool {
-        self.full || self.scan.as_ref().is_some_and(|s| s.found.is_some())
+        self.full || self.pack.cancelled() || self.scan.as_ref().is_some_and(|s| s.found.is_some())
     }
 
     fn file(&mut self, path: &str, depth: usize, from: Origin) {
+        if self.pack.cancelled() {
+            return;
+        }
         // A scan keeps no comment: its files are kept without them.
         let scanning = self.scan.is_some();
         let cached = self.texts.entry(path.to_owned()).or_insert_with(|| {
@@ -709,6 +724,9 @@ impl<'p> Run<'p> {
                 text.into()
             })
         });
+        if self.pack.cancelled() {
+            return;
+        }
         let Some(text) = cached.clone() else {
             return self.diagnose(from, &format!("can't find `{path}`"));
         };

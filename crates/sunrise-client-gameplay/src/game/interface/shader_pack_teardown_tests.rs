@@ -58,15 +58,13 @@ fn a_packs_build_ends_with_its_renderer() {
     }
     with_client_game(|game| {
         game.with_here(|game, lp| {
+            sunrise_client::sprites::set_labpbr_maps(true);
             let _event_loop = frame_scene(game, lp);
             let watch = game.client.renderer.0.as_ref().unwrap().pack_build_watch();
             watch.hold();
             game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();
             let sky = sunrise_level::environment::Sky::default();
             let camera = glam::DVec3::new(0.5, 65.5, 0.5);
-            // The first frame turns the resource packs' material maps on and reloads them; the
-            // next starts the pack's identity scan (Iris compatibility on Auto), and the first frame
-            // that finds it landed starts the pack's build, held before its first program.
             let deadline = std::time::Instant::now() + ENDS_WITHIN;
             while watch.running() == 0 {
                 assert!(
@@ -74,6 +72,7 @@ fn a_packs_build_ends_with_its_renderer() {
                     "the pack's build did not start"
                 );
                 game.shader_pack_inputs(lp, camera, camera, 0.0, &sky);
+                game.test_wait_shader_pack_load();
             }
             assert!(game.client.pack_ids.is_some(), "the pack loads");
             let renderer = game.client.renderer.0.as_ref().unwrap();
