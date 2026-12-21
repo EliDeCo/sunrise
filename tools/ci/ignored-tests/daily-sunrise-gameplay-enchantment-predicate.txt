@@ -1,1 +1,2 @@
 sunrise-gameplay game::server_side::commands::items::enchantment_predicate_tests::if_items_matches_enchantment_sub_predicates lib daily resources
+sunrise-gameplay game::server_side::commands::items::enchantment_predicate_tests::if_items_reads_a_packs_enchantment_tag_and_an_empty_stored_component lib daily resources

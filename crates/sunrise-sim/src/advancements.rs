@@ -1119,32 +1119,15 @@ fn keyed<'a>(map: &'a Value, id: &str) -> Option<&'a Value> {
 }
 /// A registry id, `#tag`, or list matched against one id.
 pub fn id_matches(v: &Value, registry: &str, id: &str, w: &dyn World) -> bool {
-    holder_set_matches(v, id, &|tag| w.in_tag(registry, tag, id))
-}
-fn holder_set_matches(v: &Value, id: &str, in_tag: &dyn Fn(&str) -> bool) -> bool {
     match v {
         Value::Null => true,
         Value::String(s) => match s.strip_prefix('#') {
-            Some(tag) => in_tag(&full(tag)),
+            Some(tag) => w.in_tag(registry, &full(tag), id),
             None => full(s) == id,
         },
-        Value::Array(a) => a.iter().any(|x| holder_set_matches(x, id, in_tag)),
+        Value::Array(a) => a.iter().any(|x| id_matches(x, registry, id, w)),
         _ => false,
     }
-}
-/// `EnchantmentsPredicate.matches`: every entry must be contained in the levels.
-pub fn enchantments_match<S: AsRef<str>>(
-    entries: &[Value],
-    levels: &[(S, u32)],
-    in_tag: &dyn Fn(&str, &str) -> bool,
-) -> bool {
-    entries.iter().all(|e| {
-        levels.iter().any(|(id, level)| {
-            let id = id.as_ref();
-            holder_set_matches(&e["enchantments"], id, &|tag| in_tag(tag, id))
-                && range_i(&e["levels"], i64::from(*level))
-        })
-    })
 }
 /// Why an `EntityTypePredicate` value cannot be decoded as a `HolderSet<EntityType<?>>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1288,12 +1271,16 @@ pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
         return false;
     }
     let preds = &v["predicates"];
-    if let Some(list) = keyed(preds, "minecraft:enchantments").and_then(Value::as_array)
-        && !enchantments_match(list, &it.enchantments, &|tag, id| {
-            w.in_tag("enchantment", tag, id)
-        })
-    {
-        return false;
+    if let Some(list) = keyed(preds, "minecraft:enchantments").and_then(Value::as_array) {
+        for e in list {
+            let ok = it.enchantments.iter().any(|(id, lvl)| {
+                id_matches(&e["enchantments"], "enchantment", id, w)
+                    && range_i(&e["levels"], i64::from(*lvl))
+            });
+            if !ok {
+                return false;
+            }
+        }
     }
     if let Some(d) = keyed(preds, "minecraft:damage").and_then(Value::as_object) {
         let damage = Value::Object(d.clone());

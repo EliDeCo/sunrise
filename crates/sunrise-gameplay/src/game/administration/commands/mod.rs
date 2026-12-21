@@ -2181,9 +2181,9 @@ impl crate::game::ServerGame<'_> {
         entries: &sunrise_core::nbt::Tag,
         levels: &[(std::sync::Arc<str>, u32)],
     ) -> bool {
-        sunrise_core::json_nbt::tag_to_json(entries).is_ok_and(|entries| {
-            entries.as_array().is_some_and(|entries| {
-                sunrise_sim::advancements::enchantments_match(entries, levels, &|tag, id| {
+        sunrise_command::item::enchantment_predicates(entries).is_ok_and(|predicates| {
+            predicates.iter().all(|predicate| {
+                predicate.contained_in(levels, |tag, id| {
                     self.registry_tag_contains("enchantment", tag, id)
                 })
             })
