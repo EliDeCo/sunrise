@@ -825,16 +825,17 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         let selected = lp.common.pl.selected;
         let epoch = self.native_lifecycle.epoch();
         let current = |game: &Self, lp: &crate::game::Turn<Self::TurnSide>| {
+            let wrote = game.side_use_prediction().unwrap_or_default();
             game.side_has_remote()
                 && game.native_lifecycle.epoch() == epoch
                 && lp.common.lv.dim().level() == click.dimension
-                && lp.common.lv.world.block(x, y, z) == state
+                && (wrote.wrote_click || lp.common.lv.world.block(x, y, z) == state)
                 && match click.hand {
                     Hand::Main => {
                         lp.common.pl.selected == selected
-                            && game.stack_in(&lp.common, selected) == held
+                            && (wrote.wrote_main || game.stack_in(&lp.common, selected) == held)
                     }
-                    Hand::Off => lp.common.pl.offhand.as_ref() == held,
+                    Hand::Off => wrote.wrote_off || lp.common.pl.offhand.as_ref() == held,
                 }
         };
         if predicting && !current(self, lp) {

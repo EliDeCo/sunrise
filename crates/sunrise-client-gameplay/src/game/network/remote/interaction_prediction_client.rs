@@ -142,34 +142,34 @@ impl crate::game::ClientGame<'_> {
                 }
                 if block_fell_through && click.item_after_block {
                     let held = match click.hand {
-                        Hand::Main => click.main.as_ref(),
-                        Hand::Off => click.off.as_ref(),
+                        Hand::Main => click.main.clone(),
+                        Hand::Off => click.off.clone(),
                     };
+                    let before = held.as_ref().map(|s| s.count);
                     let swings = lp.common.pl.swings_started;
-                    let answer = game.remote_item_after_block(lp, &click.hit, click.hand, held);
-                    if let Some(remote) = &mut game.client.remote {
-                        remote.use_target = Some(click.hit.pos);
-                    }
-                    let done = if let Some(answer) = answer {
-                        game.finish_remote_item_on(lp, click.hand, answer)
-                    } else {
-                        let stand_fits = game.remote_armor_stand_fits(lp, &click.hit, held);
+                    let done = game.with_use_prediction(click.sequence, click.hit.pos, |game| {
+                        let answer =
+                            game.remote_item_after_block(lp, &click.hit, click.hand, held.as_ref());
+                        if let Some(remote) = &mut game.client.remote {
+                            remote.use_target = Some(click.hit.pos);
+                        }
+                        if let Some(answer) = answer {
+                            return game.finish_remote_item_on(lp, click.hand, answer);
+                        }
+                        let mut held = held;
+                        game.refresh_predicted_held(lp, click.hand, &mut held);
+                        let stand_fits =
+                            game.remote_armor_stand_fits(lp, &click.hit, held.as_ref());
                         game.remote_vanilla_item_on(
                             lp,
                             &click.hit,
                             click.hand,
-                            held,
+                            held.as_ref(),
                             click.sequence,
                             stand_fits,
                         )
-                    };
-                    game.finish_remote_use_block(
-                        lp,
-                        click.hand,
-                        held.map(|s| s.count),
-                        swings,
-                        done,
-                    );
+                    });
+                    game.finish_remote_use_block(lp, click.hand, before, swings, done);
                     if done {
                         return;
                     }
@@ -456,93 +456,243 @@ impl crate::game::ClientGame<'_> {
         hit: Option<Hit>,
     ) -> bool {
         let held = self.with_hand(lp, hand, |g, lp| g.held(&lp.common).cloned());
-        if let Some(hit) = hit.or_else(|| self.pick(lp)) {
-            use mod_api::InteractionResult as Answer;
-            use mod_api::{LogicalSide, TriState};
-            use sunrise_world::level::UseBranch;
-            // MultiPlayerGameMode.useItemOn syncs the original slot before prediction.
-            // A Part can select a different slot, but not for this request.
-            self.remote_send_carried(lp);
-            // startPrediction reserves one sequence for the request, even if
-            // the client does not apply a prediction.
-            let seq = self.next_sequence();
-            let packet = play::UseItemOn {
-                hand: hand_id(hand),
-                pos: hit.pos,
-                face: i32::from(face_direction(hit.face)),
-                cursor: std::array::from_fn(|axis| {
-                    (hit.point[axis] - f64::from(hit.pos[axis])) as f32
-                }),
-                inside: hit.inside,
-                world_border: false,
-                sequence: seq,
-            };
-            let spectator = self.common.spectator(&lp.common);
-            // The client and server can answer RightClickBlock differently (for
-            // example, a server-only listener may override sneaking). Selection
-            // comes from the registration snapshot, not the client's hook answer.
-            let cauldron_click = self
-                .client
-                .remote
-                .as_ref()
-                .filter(|_| {
-                    !spectator && self.has_server_cauldron_handler(lp, hit.pos, held.as_ref())
-                })
-                .map(|remote| {
-                    let selected = lp.common.pl.selected;
-                    let main = self.common.stack_in(&lp.common, selected).cloned();
-                    let off = lp.common.pl.offhand.clone();
-                    let aim = self.remote_item_use_aim(lp);
-                    let swing = remote.interaction_swing;
-                    move |sequence, item_after_block| PendingCauldron {
-                        hand,
-                        hit,
-                        attempt,
-                        selected,
-                        main,
-                        off,
-                        aim,
-                        swing,
-                        sequence,
-                        item_after_block,
-                    }
-                });
-            // RightClickBlock on this client, where performUseItemOn starts,
-            // for a spectator too (whose use only opens menus on the server):
-            // it may force the block's use or the item's useOn, or answer for
-            // both.
-            let (mut canceled, mut use_block, mut use_item) =
-                (None, TriState::Default, TriState::Default);
-            match self.right_click_block(lp, &hit, hand, held.as_ref()) {
-                sunrise_gameplay_common::game::native_hooks::BlockClickAnswer::Go {
-                    use_block: block,
-                    use_item: item,
-                } => (use_block, use_item) = (block, item),
-                sunrise_gameplay_common::game::native_hooks::BlockClickAnswer::Canceled(answer) => {
-                    canceled = Some(answer);
+        let Some(hit) = hit.or_else(|| self.pick(lp)) else {
+            return false;
+        };
+        // MultiPlayerGameMode.useItemOn syncs the original slot before prediction.
+        // A Part can select a different slot, but not for this request.
+        self.remote_send_carried(lp);
+        // startPrediction reserves one sequence for the request, even if
+        // the client does not apply a prediction.
+        let seq = self.next_sequence();
+        let packet = play::UseItemOn {
+            hand: hand_id(hand),
+            pos: hit.pos,
+            face: i32::from(face_direction(hit.face)),
+            cursor: std::array::from_fn(|axis| (hit.point[axis] - f64::from(hit.pos[axis])) as f32),
+            inside: hit.inside,
+            world_border: false,
+            sequence: seq,
+        };
+        self.with_use_prediction(seq, hit.pos, |game| {
+            game.perform_use_item_on(lp, hand, attempt, hit, held, packet)
+        })
+    }
+    /// `MultiPlayerGameMode.performUseItemOn`, inside the request's prediction.
+    fn perform_use_item_on(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        hand: Hand,
+        attempt: mod_api::InteractionAttempt,
+        hit: Hit,
+        mut held: Option<ItemStack>,
+        packet: play::UseItemOn,
+    ) -> bool {
+        use mod_api::InteractionResult as Answer;
+        use mod_api::{LogicalSide, TriState};
+        use sunrise_world::level::UseBranch;
+        let seq = packet.sequence;
+        let spectator = self.common.spectator(&lp.common);
+        // The client and server can answer RightClickBlock differently (for
+        // example, a server-only listener may override sneaking). Selection
+        // comes from the registration snapshot, not the client's hook answer.
+        let cauldron_click = self
+            .client
+            .remote
+            .as_ref()
+            .filter(|_| !spectator && self.has_server_cauldron_handler(lp, hit.pos, held.as_ref()))
+            .map(|remote| {
+                let selected = lp.common.pl.selected;
+                let main = self.common.stack_in(&lp.common, selected).cloned();
+                let off = lp.common.pl.offhand.clone();
+                let aim = self.remote_item_use_aim(lp);
+                let swing = remote.interaction_swing;
+                move |sequence, item_after_block| PendingCauldron {
+                    hand,
+                    hit,
+                    attempt,
+                    selected,
+                    main,
+                    off,
+                    aim,
+                    swing,
+                    sequence,
+                    item_after_block,
                 }
+            });
+        // RightClickBlock on this client, where performUseItemOn starts,
+        // for a spectator too (whose use only opens menus on the server):
+        // it may force the block's use or the item's useOn, or answer for
+        // both.
+        let (mut canceled, mut use_block, mut use_item) =
+            (None, TriState::Default, TriState::Default);
+        match self.right_click_block(lp, &hit, hand, held.as_ref()) {
+            sunrise_gameplay_common::game::native_hooks::BlockClickAnswer::Go {
+                use_block: block,
+                use_item: item,
+            } => (use_block, use_item) = (block, item),
+            sunrise_gameplay_common::game::native_hooks::BlockClickAnswer::Canceled(answer) => {
+                canceled = Some(answer);
             }
-            // Before-block event, then the held item's first refusal. A
-            // canceled PASS skips that Part but still goes on to the block.
-            // A stale prediction sends the ordinary request and predicts nothing.
-            if canceled.is_none()
-                && !spectator
-                && use_item.or(true)
-                && let Some(stack) = held.as_ref()
+        }
+        self.refresh_predicted_held(lp, hand, &mut held);
+        // Before-block event, then the held item's first refusal. A
+        // canceled PASS skips that Part but still goes on to the block.
+        // A stale prediction sends the ordinary request and predicts nothing.
+        if canceled.is_none()
+            && !spectator
+            && use_item.or(true)
+            && let Some(stack) = held.as_ref()
+        {
+            let Ok(answer) = self.item_use_first(lp, &hit, hand, stack) else {
+                self.send(lp, S::UseItemOn(packet));
+                return true;
+            };
+            canceled = answer.filter(|answer| *answer != Answer::Pass);
+        }
+        self.refresh_predicted_held(lp, hand, &mut held);
+        // Player.isSecondaryUseActive with something in either hand
+        // keeps the block from reacting by default; an explicit block
+        // allow overrides that skip, and False always skips the block.
+        let block_used =
+            canceled.is_none() && use_block.or(!self.remote_secondary_use_skips_block(lp));
+        let item_forced = use_item == TriState::True;
+        let [x, y, z] = hit.pos;
+        let state = lp.common.lv.world.block(x, y, z);
+        let block_answer = if !spectator && block_used {
+            if let Some(answer) =
+                self.use_item_on_block(lp, &hit, hand, held.as_ref(), mod_api::UsePhase::Block)
             {
-                let Ok(answer) = self.item_use_first(lp, &hit, hand, stack) else {
+                Some(answer)
+            } else {
+                let Ok(answer) = self.predict_block_part(
+                    lp,
+                    &hit,
+                    state,
+                    hand,
+                    held.as_ref(),
+                    UseBranch::ItemOn,
+                ) else {
                     self.send(lp, S::UseItemOn(packet));
                     return true;
                 };
-                canceled = answer.filter(|answer| *answer != Answer::Pass);
+                answer
             }
-            // Player.isSecondaryUseActive with something in either hand
-            // keeps the block from reacting by default; an explicit block
-            // allow overrides that skip, and False always skips the block.
-            let block_used =
-                canceled.is_none() && use_block.or(!self.remote_secondary_use_skips_block(lp));
-            let item_forced = use_item == TriState::True;
-            let item_used = canceled.is_none()
+        } else {
+            None
+        };
+        self.refresh_predicted_held(lp, hand, &mut held);
+        let vanilla_block = cauldron_click.is_none() && block_used && block_answer.is_none();
+        // ShelfBlock.useItemOn consumes a nonempty main-hand click client-side
+        // without predicting the inventory swap or swinging.
+        let shelf_reacts = hand == Hand::Main
+            && held.is_some()
+            && vanilla_block
+            && self.common.shelf_hit(&lp.common, &hit).is_some();
+        let (result, changes) = if let Some(answer) = block_answer {
+            let result = sunrise_gameplay_common::game::native_hooks::block_use_result(
+                answer,
+                LogicalSide::Client,
+            );
+            (
+                result.or((hand == Hand::Off).then_some(InteractionResult::Pass)),
+                DryUse::default(),
+            )
+        } else if shelf_reacts {
+            (Some(InteractionResult::Consume), DryUse::default())
+        } else if hand == Hand::Main && !spectator && vanilla_block {
+            self.remote_block_shortcut(lp, &hit, held.as_ref())
+                .map(|(result, changes)| (Some(result), changes))
+                .unwrap_or_else(|| {
+                    // With no fallback Part, keep both vanilla methods
+                    // on the same dry level as an ordinary click.
+                    let split =
+                        sunrise_gameplay_common::game::api_values::block_state::block_listens(
+                            mod_api::HookId::UseWithoutItem,
+                            state,
+                        );
+                    self.remote_block_template(
+                        lp,
+                        &hit,
+                        state,
+                        held.as_ref(),
+                        split.then_some(UseBranch::ItemOn),
+                        true,
+                    )
+                })
+        } else {
+            // useItemOn runs for the off hand too (useWithoutItem doesn't):
+            // RespawnAnchorBlock.useItemOn charges an anchor with its
+            // glowstone, SUCCESS; the blocks of `client_block_answer` answer too.
+            let charges =
+                vanilla_block && self.common.anchor_takes(&lp.common, hit.pos, held.as_ref());
+            let result = if charges {
+                InteractionResult::Success
+            } else if let Some(answer) = (vanilla_block && !spectator)
+                .then(|| self.client_block_answer(lp, &hit, held.as_ref()))
+                .flatten()
+            {
+                answer
+            } else {
+                InteractionResult::Pass
+            };
+            (Some(result), DryUse::default())
+        };
+        // Campfire dousing is an item-on-block behaviour, not a use
+        // without the item. If it takes the click there is no fallback.
+        let result = if !spectator
+            && vanilla_block
+            && !result.is_some_and(InteractionResult::consumes_action)
+            && self.with_hand(lp, hand, |g, lp| {
+                g.predict_campfire_douse(lp, &hit, held.as_ref(), seq)
+            }) {
+            Some(InteractionResult::Success)
+        } else {
+            result
+        };
+        // Only the main-hand block branch can select the empty method.
+        // That method still sees the held stack, and has no broadcast phase.
+        let mut empty_answer = None;
+        self.refresh_predicted_held(lp, hand, &mut held);
+        let (result, changes) = if let Some(result) = result {
+            (result, changes)
+        } else {
+            let Ok(answer) = self.predict_block_part(
+                lp,
+                &hit,
+                state,
+                hand,
+                held.as_ref(),
+                UseBranch::WithoutItem,
+            ) else {
+                self.send(lp, S::UseItemOn(packet));
+                return true;
+            };
+            empty_answer = answer;
+            if let Some(answer) = answer {
+                (
+                    sunrise_gameplay_common::game::native_hooks::block_use_result(
+                        answer,
+                        LogicalSide::Client,
+                    )
+                    .unwrap_or(InteractionResult::Pass),
+                    DryUse::default(),
+                )
+            } else {
+                let (result, changes) = self.remote_block_template(
+                    lp,
+                    &hit,
+                    state,
+                    held.as_ref(),
+                    Some(UseBranch::WithoutItem),
+                    true,
+                );
+                (result.unwrap_or(InteractionResult::Pass), changes)
+            }
+        };
+        self.refresh_predicted_held(lp, hand, &mut held);
+        let item_used =
+            canceled.is_none()
                 && use_item.or(true)
                 && (self.may_build(lp)
                     || self.with_hand(lp, hand, |g, lp| g.can_place_on_in_adventure(lp, hit.pos)))
@@ -557,272 +707,146 @@ impl crate::game::ClientGame<'_> {
                             )
                         })
                     }));
-            let [x, y, z] = hit.pos;
-            let state = lp.common.lv.world.block(x, y, z);
-            let block_answer = if !spectator && block_used {
-                if let Some(answer) =
-                    self.use_item_on_block(lp, &hit, hand, held.as_ref(), mod_api::UsePhase::Block)
-                {
-                    Some(answer)
-                } else {
-                    let Ok(answer) = self.predict_block_part(
-                        lp,
-                        &hit,
-                        state,
-                        hand,
-                        held.as_ref(),
-                        UseBranch::ItemOn,
-                    ) else {
-                        self.send(lp, S::UseItemOn(packet));
-                        return true;
-                    };
-                    answer
-                }
-            } else {
-                None
-            };
-            let vanilla_block = cauldron_click.is_none() && block_used && block_answer.is_none();
-            // ShelfBlock.useItemOn consumes a nonempty main-hand click client-side
-            // without predicting the inventory swap or swinging.
-            let shelf_reacts = hand == Hand::Main
-                && held.is_some()
-                && vanilla_block
-                && self.common.shelf_hit(&lp.common, &hit).is_some();
-            let (result, changes) = if let Some(answer) = block_answer {
-                let result = sunrise_gameplay_common::game::native_hooks::block_use_result(
-                    answer,
-                    LogicalSide::Client,
+        if let Some(click) = cauldron_click
+            && canceled.is_none_or(|answer| !answer.consumes_action() && answer != Answer::Fail)
+            && !result.consumes_action()
+        {
+            // A terminal client answer has no continuation and takes the
+            // ordinary path below. Otherwise wait before the after-block
+            // hooks, which can apply item effects of their own.
+            let mut pending = click(seq, item_used);
+            if let Some(open) = self.use_prediction()
+                && (open.wrote_main || open.wrote_off)
+            {
+                pending.main = self.common.stack_in(&lp.common, pending.selected).cloned();
+                pending.off = lp.common.pl.offhand.clone();
+            }
+            if !self.client_packet_send_canceled(lp, &S::UseItemOn(packet.clone()))
+                && let Some(remote) = &mut self.client.remote
+            {
+                use sunrise_protocol::buf::Codec;
+                remote.cauldron_receipt = remote.cauldron_receipt.wrapping_add(1);
+                let receipt = remote.cauldron_receipt;
+                let mut body = sunrise_core::vanilla_bytes::Writer::new();
+                body.i64(receipt);
+                play::UseItemOn::write(&packet, &mut body);
+                // The envelope carries a receipt for the *same* block-use
+                // action. Do not expose it instead of the logical UseItemOn.
+                self.send_or_hold_play(
+                    S::CustomPayload(sunrise_protocol::packets::configuration::CustomPayload {
+                        channel: super::super::cauldron_prediction::USE_CHANNEL.into(),
+                        data: body.data,
+                    }),
+                    Some((receipt, pending)),
                 );
-                (
-                    result.or((hand == Hand::Off).then_some(InteractionResult::Pass)),
-                    DryUse::default(),
-                )
-            } else if shelf_reacts {
-                (Some(InteractionResult::Consume), DryUse::default())
-            } else if hand == Hand::Main && !spectator && vanilla_block {
-                self.remote_block_shortcut(lp, &hit, held.as_ref())
-                    .map(|(result, changes)| (Some(result), changes))
-                    .unwrap_or_else(|| {
-                        // With no fallback Part, keep both vanilla methods
-                        // on the same dry level as an ordinary click.
-                        let split =
-                            sunrise_gameplay_common::game::api_values::block_state::block_listens(
-                                mod_api::HookId::UseWithoutItem,
-                                state,
-                            );
-                        self.remote_block_template(
-                            lp,
-                            &hit,
-                            state,
-                            held.as_ref(),
-                            split.then_some(UseBranch::ItemOn),
-                            true,
-                        )
-                    })
-            } else {
-                // useItemOn runs for the off hand too (useWithoutItem doesn't):
-                // RespawnAnchorBlock.useItemOn charges an anchor with its
-                // glowstone, SUCCESS; the blocks of `client_block_answer` answer too.
-                let charges =
-                    vanilla_block && self.common.anchor_takes(&lp.common, hit.pos, held.as_ref());
-                let result = if charges {
-                    InteractionResult::Success
-                } else if let Some(answer) = (vanilla_block && !spectator)
-                    .then(|| self.client_block_answer(lp, &hit, held.as_ref()))
-                    .flatten()
-                {
-                    answer
-                } else {
-                    InteractionResult::Pass
-                };
-                (Some(result), DryUse::default())
-            };
-            // Campfire dousing is an item-on-block behaviour, not a use
-            // without the item. If it takes the click there is no fallback.
-            let result = if !spectator
-                && vanilla_block
-                && !result.is_some_and(InteractionResult::consumes_action)
-                && self.with_hand(lp, hand, |g, lp| {
-                    g.predict_campfire_douse(lp, &hit, held.as_ref(), seq)
-                }) {
-                Some(InteractionResult::Success)
-            } else {
-                result
-            };
-            // Only the main-hand block branch can select the empty method.
-            // That method still sees the held stack, and has no broadcast phase.
-            let mut empty_answer = None;
-            let (result, changes) = if let Some(result) = result {
-                (result, changes)
-            } else {
-                let Ok(answer) = self.predict_block_part(
-                    lp,
-                    &hit,
-                    state,
-                    hand,
-                    held.as_ref(),
-                    UseBranch::WithoutItem,
-                ) else {
-                    self.send(lp, S::UseItemOn(packet));
-                    return true;
-                };
-                empty_answer = answer;
-                if let Some(answer) = answer {
-                    (
-                        sunrise_gameplay_common::game::native_hooks::block_use_result(
-                            answer,
-                            LogicalSide::Client,
-                        )
-                        .unwrap_or(InteractionResult::Pass),
-                        DryUse::default(),
-                    )
-                } else {
-                    let (result, changes) = self.remote_block_template(
-                        lp,
-                        &hit,
-                        state,
-                        held.as_ref(),
-                        Some(UseBranch::WithoutItem),
-                        true,
-                    );
-                    (result.unwrap_or(InteractionResult::Pass), changes)
-                }
-            };
-            if let Some(click) = cauldron_click
-                && canceled.is_none_or(|answer| !answer.consumes_action() && answer != Answer::Fail)
-                && !result.consumes_action()
-            {
-                // A terminal client answer has no continuation and takes the
-                // ordinary path below. Otherwise wait before the after-block
-                // hooks, which can apply item effects of their own.
-                if !self.client_packet_send_canceled(lp, &S::UseItemOn(packet.clone()))
-                    && let Some(remote) = &mut self.client.remote
-                {
-                    use sunrise_protocol::buf::Codec;
-                    remote.cauldron_receipt = remote.cauldron_receipt.wrapping_add(1);
-                    let receipt = remote.cauldron_receipt;
-                    let mut body = sunrise_core::vanilla_bytes::Writer::new();
-                    body.i64(receipt);
-                    play::UseItemOn::write(&packet, &mut body);
-                    // The envelope carries a receipt for the *same* block-use
-                    // action. Do not expose it instead of the logical UseItemOn.
-                    self.send_or_hold_play(
-                        S::CustomPayload(sunrise_protocol::packets::configuration::CustomPayload {
-                            channel: super::super::cauldron_prediction::USE_CHANNEL.into(),
-                            data: body.data,
-                        }),
-                        Some((receipt, click(seq, item_used))),
-                    );
-                }
-                return true;
             }
-            // AbstractCauldronBlock.useItemOn, either hand: CauldronInteractions
-            // answers on the client as on the server and only the server acts,
-            // so a bucket the cauldron takes is not used again (UseItem).
-            // The main-hand path already asked above; only the off-hand fallback asks here.
-            let result =
-                if result.consumes_action() || spectator || !vanilla_block || hand == Hand::Main {
-                    result
-                } else {
-                    match self.with_hand(lp, hand, |game, lp| {
-                        game.cauldron_outcome(lp, hit.pos, held.as_ref())
-                    }) {
-                        sunrise_sim::cauldron::Outcome::Success => InteractionResult::Success,
-                        sunrise_sim::cauldron::Outcome::Consume => InteractionResult::Consume,
-                        sunrise_sim::cauldron::Outcome::Pass => result,
-                    }
-                };
-            // useItemOn on this client, unless a sneak with something in hand
-            // skips it: RedStoneOreBlock's dust, and the wick smoke of a lit
-            // candle an empty hand snuffs (CandleBlock.useItemOn) or a lit
-            // candle cake (CandleCakeBlock.useItemOn).
-            if hand == Hand::Main && !spectator && vanilla_block {
-                self.redstone_ore_particles(lp, hit.pos);
-                let state = lp.common.lv.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
-                let name = self.block_name(lp, hit.pos);
-                let lit = self
-                    .common
-                    .pack
-                    .assets
-                    .registry
-                    .state(state)
-                    .is_some_and(|s| s.properties.get("lit").map(String::as_str) == Some("true"));
-                let snuffs = if name.ends_with("candle_cake") {
-                    hit.point[1] - f64::from(hit.pos[1]) > 0.5
-                } else {
-                    name.ends_with("candle") && self.may_build(lp)
-                };
-                if held.is_none() && lit && snuffs {
-                    self.candle_smoke(hit.pos, state);
-                }
-            }
-            let item_answer = if !spectator && !result.consumes_action() && item_used {
-                self.remote_item_after_block(lp, &hit, hand, held.as_ref())
-            } else {
-                None
-            };
-            let item_used =
-                item_used && !spectator && !result.consumes_action() && item_answer.is_none();
-            let reacts = result.consumes_action();
-            let debug_stick = item_used
-                && held
-                    .as_ref()
-                    .is_some_and(|stack| &*stack.item == "minecraft:debug_stick");
-            // ArmorStandItem.useOn checks the space in startPrediction before
-            // the packet goes out (the server may spawn the stand at once).
-            let stand_fits = item_used && self.remote_armor_stand_fits(lp, &hit, held.as_ref());
-            self.send(lp, S::UseItemOn(packet));
-            // MultiPlayerGameMode.performUseItemOn: a spectator's use predicts
-            // nothing and ends the click (CONSUME, no swing); the server opens
-            // the block's menu. A cancelled RightClickBlock answers instead,
-            // as for any player (below).
-            if spectator && canceled.is_none() {
-                return true;
-            }
-            // A cancelled RightClickBlock's answer, once the packet went out
-            // (startPrediction sends it whatever the use): SUCCESS swings
-            // here, and PASS goes on to useItem and the other hand.
-            if let Some(answer) = canceled {
-                return self.finish_remote_item_on(lp, hand, answer);
-            }
-            // Only a predicted placement (predict_place) marks a cell whose
-            // resend plays a place sound: an empty hand or a non-block item
-            // places nothing (BlockItem.place is where the sound comes from).
-            if let Some(r) = self.client.remote.as_mut() {
-                r.use_target = Some(hit.pos);
-            }
-            if let Some(answer) = item_answer {
-                return self.finish_remote_item_on(lp, hand, answer);
-            }
-            if shelf_reacts {
-                return true;
-            }
-            if reacts {
-                self.predict_use(lp, &changes, seq);
-            }
-            // LeverBlock.useWithoutItem on the client: the predicted pull puffs.
-            if (reacts || debug_stick)
-                && empty_answer.is_none()
-                && (vanilla_block || block_answer == Some(Answer::TryWithEmptyHand))
-            {
-                if &*self.block_name(lp, hit.pos) == "minecraft:lever" {
-                    self.lever_puff(lp, hit.pos);
-                }
-                self.open_command_block_if_editable(lp, (hit.pos[0], hit.pos[1], hit.pos[2]));
-                self.open_block_editor_if_editable(lp, (hit.pos[0], hit.pos[1], hit.pos[2]));
-            }
-            if reacts {
-                // MultiPlayerGameMode.useItemOn: SUCCESS SwingSource.CLIENT
-                // (a chest, barrel, furnace, …). CONSUME does not swing.
-                if result.should_swing() {
-                    self.with_hand(lp, hand, PresentationSideGameExt::swing_arm);
-                }
-                return true;
-            }
-            return item_used
-                && self.remote_vanilla_item_on(lp, &hit, hand, held.as_ref(), seq, stand_fits);
+            return true;
         }
-        false
+        // AbstractCauldronBlock.useItemOn, either hand: CauldronInteractions
+        // answers on the client as on the server and only the server acts,
+        // so a bucket the cauldron takes is not used again (UseItem).
+        // The main-hand path already asked above; only the off-hand fallback asks here.
+        let result =
+            if result.consumes_action() || spectator || !vanilla_block || hand == Hand::Main {
+                result
+            } else {
+                match self.with_hand(lp, hand, |game, lp| {
+                    game.cauldron_outcome(lp, hit.pos, held.as_ref())
+                }) {
+                    sunrise_sim::cauldron::Outcome::Success => InteractionResult::Success,
+                    sunrise_sim::cauldron::Outcome::Consume => InteractionResult::Consume,
+                    sunrise_sim::cauldron::Outcome::Pass => result,
+                }
+            };
+        // useItemOn on this client, unless a sneak with something in hand
+        // skips it: RedStoneOreBlock's dust, and the wick smoke of a lit
+        // candle an empty hand snuffs (CandleBlock.useItemOn) or a lit
+        // candle cake (CandleCakeBlock.useItemOn).
+        if hand == Hand::Main && !spectator && vanilla_block {
+            self.redstone_ore_particles(lp, hit.pos);
+            let state = lp.common.lv.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
+            let name = self.block_name(lp, hit.pos);
+            let lit = self
+                .common
+                .pack
+                .assets
+                .registry
+                .state(state)
+                .is_some_and(|s| s.properties.get("lit").map(String::as_str) == Some("true"));
+            let snuffs = if name.ends_with("candle_cake") {
+                hit.point[1] - f64::from(hit.pos[1]) > 0.5
+            } else {
+                name.ends_with("candle") && self.may_build(lp)
+            };
+            if held.is_none() && lit && snuffs {
+                self.candle_smoke(hit.pos, state);
+            }
+        }
+        let item_answer = if !spectator && !result.consumes_action() && item_used {
+            self.remote_item_after_block(lp, &hit, hand, held.as_ref())
+        } else {
+            None
+        };
+        self.refresh_predicted_held(lp, hand, &mut held);
+        let item_used =
+            item_used && !spectator && !result.consumes_action() && item_answer.is_none();
+        let reacts = result.consumes_action();
+        let debug_stick = item_used
+            && held
+                .as_ref()
+                .is_some_and(|stack| &*stack.item == "minecraft:debug_stick");
+        // ArmorStandItem.useOn checks the space in startPrediction before
+        // the packet goes out (the server may spawn the stand at once).
+        let stand_fits = item_used && self.remote_armor_stand_fits(lp, &hit, held.as_ref());
+        self.send(lp, S::UseItemOn(packet));
+        // MultiPlayerGameMode.performUseItemOn: a spectator's use predicts
+        // nothing and ends the click (CONSUME, no swing); the server opens
+        // the block's menu. A cancelled RightClickBlock answers instead,
+        // as for any player (below).
+        if spectator && canceled.is_none() {
+            return true;
+        }
+        // A cancelled RightClickBlock's answer, once the packet went out
+        // (startPrediction sends it whatever the use): SUCCESS swings
+        // here, and PASS goes on to useItem and the other hand.
+        if let Some(answer) = canceled {
+            return self.finish_remote_item_on(lp, hand, answer);
+        }
+        // Only a predicted placement (predict_place) marks a cell whose
+        // resend plays a place sound: an empty hand or a non-block item
+        // places nothing (BlockItem.place is where the sound comes from).
+        if let Some(r) = self.client.remote.as_mut() {
+            r.use_target = Some(hit.pos);
+        }
+        if let Some(answer) = item_answer {
+            return self.finish_remote_item_on(lp, hand, answer);
+        }
+        if shelf_reacts {
+            return true;
+        }
+        if reacts {
+            self.predict_use(lp, &changes, seq);
+        }
+        // LeverBlock.useWithoutItem on the client: the predicted pull puffs.
+        if (reacts || debug_stick)
+            && empty_answer.is_none()
+            && (vanilla_block || block_answer == Some(Answer::TryWithEmptyHand))
+        {
+            if &*self.block_name(lp, hit.pos) == "minecraft:lever" {
+                self.lever_puff(lp, hit.pos);
+            }
+            self.open_command_block_if_editable(lp, (hit.pos[0], hit.pos[1], hit.pos[2]));
+            self.open_block_editor_if_editable(lp, (hit.pos[0], hit.pos[1], hit.pos[2]));
+        }
+        if reacts {
+            // MultiPlayerGameMode.useItemOn: SUCCESS SwingSource.CLIENT
+            // (a chest, barrel, furnace, …). CONSUME does not swing.
+            if result.should_swing() {
+                self.with_hand(lp, hand, PresentationSideGameExt::swing_arm);
+            }
+            return true;
+        }
+        item_used && self.remote_vanilla_item_on(lp, &hit, hand, held.as_ref(), seq, stand_fits)
     }
     /// `MultiPlayerGameMode.performUseItemOn`'s local `ItemStack.useOn`, after
     /// the block and the item's hook passed. Publishing the block packet is

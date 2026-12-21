@@ -1253,6 +1253,7 @@ impl crate::game::ClientGame<'_> {
             sent_info: init.sent_info,
             group_count: init.group_count,
             predictions: HashMap::new(),
+            use_prediction: None,
             menu: ClientMenu::default(),
             ticked_before_player: std::collections::HashSet::new(),
             craft_result: None,

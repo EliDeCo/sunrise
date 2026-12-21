@@ -385,3 +385,154 @@ fn a_slot_changing_client_part_keeps_the_original_slot_for_the_block_request() {
         });
     });
 }
+
+/// Predicts a block write from each block-use site, and a held stack change the next Part must see.
+#[derive(Clone, Default)]
+struct Predicting(Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for Predicting {
+    fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+        let lever = r.block_key("minecraft:lever");
+        r.block_part(lever, self.clone());
+    }
+    fn right_click_block(
+        &self,
+        host: mod_api::HostSide<'_>,
+        _: &mut mod_api::RightClickBlockEvent<'_>,
+    ) -> mod_api::Flow {
+        if let mod_api::HostSide::Client(host) = host {
+            assert!(predict_stone(host, [2, 64, 0]));
+            self.0.lock().unwrap().push("right_click_block");
+        }
+        mod_api::Flow::Continue
+    }
+}
+
+fn predict_stone(host: &mut dyn mod_api::ClientHost, pos: [i32; 3]) -> bool {
+    let stone = host.block_state_id("minecraft:stone").unwrap();
+    host.predict_set_block(
+        pos,
+        stone,
+        mod_api::BlockUpdateFlags::NEIGHBORS | mod_api::BlockUpdateFlags::CLIENTS,
+    )
+}
+
+#[mod_api::sunrise_part]
+impl mod_api::BlockPart for Predicting {
+    fn use_item_on(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::UseItemOnEvent<'_>,
+    ) -> Option<Answer> {
+        let mod_api::HostSide::Client(host) = host else {
+            return None;
+        };
+        assert!(predict_stone(host, event.click.pos));
+        let mut held = event.click.stack.unwrap().clone();
+        held.set_count(5).unwrap();
+        assert!(host.predict_set_inventory_slot(0, Some(held.clone())));
+        assert!(host.predict_set_inventory_slot(7, Some(held)));
+        assert!(!host.predict_set_inventory_slot(43, None));
+        self.0.lock().unwrap().push("use_item_on");
+        Some(Answer::TryWithEmptyHand)
+    }
+    fn use_without_item(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::UseWithoutItemEvent<'_>,
+    ) -> Option<Answer> {
+        let mod_api::HostSide::Client(host) = host else {
+            return None;
+        };
+        assert_eq!(event.click.stack.unwrap().count(), 5);
+        assert!(predict_stone(host, [1, 64, 0]));
+        self.0.lock().unwrap().push("use_without_item");
+        Some(Answer::Success)
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn client_block_use_writes_are_predicted_and_settled_by_the_ack() {
+    let mods_log = Predicting::default();
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "predicting",
+        Box::new(mods_log.clone()),
+    )]
+    .into();
+    sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
+    mod_platform::testing::with_mods(mods, || {
+        let root = crate::prepared_test_root::prepared_root(&[]);
+        with_interaction_client_game_at(root, |game, lp| {
+            let registry = game.pack.assets.registry;
+            let [stone, lever, planks, air] = [
+                "minecraft:stone",
+                "minecraft:lever",
+                "minecraft:oak_planks",
+                "minecraft:air",
+            ]
+            .map(|name| registry.default_state(name).unwrap());
+            lp.common.lv.world.set(0, 64, 0, lever).unwrap();
+            game.set_test_forced_hit(Some(hit()));
+            assert_eq!(lp.common.pl.selected, 0);
+            let at = |lp: &sunrise_client_gameplay::game::ClientTurn, x| {
+                lp.common.lv.world.block(x, 64, 0)
+            };
+            let count = |lp: &sunrise_client_gameplay::game::ClientTurn, slot: usize| {
+                lp.common.pl.inventory[slot].as_ref().map(|s| s.count)
+            };
+            let swings = lp.common.pl.swings_started;
+
+            assert!(game.remote_use_item_on(
+                lp,
+                Hand::Main,
+                mod_api::InteractionAttempt::Press,
+                None
+            ));
+            assert_eq!(
+                *mods_log.0.lock().unwrap(),
+                ["right_click_block", "use_item_on", "use_without_item"]
+            );
+            assert_eq!([at(lp, 0), at(lp, 1), at(lp, 2)], [stone; 3]);
+            assert_eq!([count(lp, 0), count(lp, 7)], [Some(5); 2]);
+            assert_eq!(lp.common.pl.swings_started - swings, 1);
+
+            // Outside a use prediction the writes are refused.
+            let flags = mod_api::BlockUpdateFlags::NEIGHBORS;
+            assert!(!game.predict_set_block(lp, [3, 64, 0], stone, flags));
+            assert!(!game.predict_set_inventory_slot(lp, 0, None));
+            assert_eq!(at(lp, 3), air);
+
+            // The server agrees on one write, disagrees on another and says nothing of the third.
+            let sequence = game.client.remote.as_ref().unwrap().sequence;
+            for (pos, state) in [([0, 64, 0], stone), ([2, 64, 0], planks)] {
+                game.handle_packet(
+                    lp,
+                    sunrise_protocol::packets::play::Clientbound::BlockUpdate(
+                        sunrise_protocol::packets::play::BlockUpdate {
+                            pos,
+                            state: state.0 as i32,
+                        },
+                    ),
+                )
+                .unwrap();
+            }
+            for (ack, expected) in [
+                (sequence - 1, [stone, stone, stone]),
+                (sequence, [stone, air, planks]),
+            ] {
+                game.handle_packet(
+                    lp,
+                    sunrise_protocol::packets::play::Clientbound::BlockChangedAck(
+                        sunrise_protocol::packets::play::BlockChangedAck { sequence: ack },
+                    ),
+                )
+                .unwrap();
+                assert_eq!([at(lp, 0), at(lp, 1), at(lp, 2)], expected, "ack {ack}");
+            }
+            // Items are not part of the block prediction: only a slot sync corrects them.
+            assert_eq!(count(lp, 0), Some(5));
+        });
+    });
+}

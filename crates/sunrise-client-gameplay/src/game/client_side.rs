@@ -494,6 +494,7 @@ mod world_text_frame_tests;
 pub use crate::game::native_hooks as native_hooks_client;
 #[path = "modding/native_hotbar_slot.rs"]
 pub mod native_hotbar_slot;
+
 #[cfg(feature = "client")]
 #[path = "modding/native_instance_groups.rs"]
 pub(in crate::game) mod native_instance_groups;
@@ -582,6 +583,9 @@ pub(in crate::game) mod native_terrain_model;
 #[cfg(feature = "client")]
 #[path = "modding/native_text_meshes.rs"]
 pub(in crate::game) mod native_text_meshes;
+#[cfg(feature = "client")]
+#[path = "modding/native_use_prediction.rs"]
+pub(in crate::game) mod native_use_prediction;
 #[cfg(feature = "client")]
 #[path = "modding/native_viewed_levels.rs"]
 pub(in crate::game) mod native_viewed_levels;
