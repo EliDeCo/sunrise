@@ -494,6 +494,11 @@ impl LevelWriteHost for JournalLevelWrite<'_, '_> {
     }
 
     #[inline]
+    fn destroy_block(&mut self, pos: [i32; 3], drop: bool) -> bool {
+        JournalLevelWrite::destroy_block(self, pos, drop, None, None, false).is_some()
+    }
+
+    #[inline]
     fn set_block(&mut self, pos: [i32; 3], state: BlockState, flags: BlockUpdateFlags) -> bool {
         state
             .try_into_engine(&())

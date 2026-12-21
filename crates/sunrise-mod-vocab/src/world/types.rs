@@ -2365,6 +2365,12 @@ pub trait LevelWriteHost: LevelTicksHost + LevelRandomHost {
     fn remove_block(&mut self, _pos: [i32; 3], _moved: bool) -> bool {
         unimplemented!("LevelWriteHost::remove_block")
     }
+    /// Break a block through `Level.destroyBlock`, preserving its fluid and emitting its
+    /// break effects. Roll block loot when `drop` is true, with no breaking entity or tool.
+    /// Returns false if the block cannot be broken or the host is not authoritative.
+    fn destroy_block(&mut self, _pos: [i32; 3], _drop: bool) -> bool {
+        unimplemented!("LevelWriteHost::destroy_block")
+    }
     /// Change a block property through `Level.setBlock` with [`BlockUpdateFlags`], preserving its block entity.
     fn set_block_property(
         &mut self,

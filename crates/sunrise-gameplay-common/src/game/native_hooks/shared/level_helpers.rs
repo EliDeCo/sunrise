@@ -197,6 +197,35 @@ impl GameLevel<'_> {
         let b = self.behaviours;
         b.perform_bonemeal(self, ticks, BlockPos::new(pos[0], pos[1], pos[2]))
     }
+    /// `Level.destroyBlock(pos, drop)` from a hook that gets the level's `ticks`: the break
+    /// effects, optional loot with no tool or breaker, and the `block_destroy` game event stay
+    /// queued for the caller. False off an authoritative server, for a position that is not
+    /// loaded, or when nothing broke.
+    pub(in crate::game) fn destroy_block_write(
+        &mut self,
+        ticks: &mut Ticks,
+        pos: [i32; 3],
+        drop: bool,
+    ) -> bool {
+        if !self.native_authoritative || !self.world.is_loaded_at(pos[0], pos[1], pos[2]) {
+            return false;
+        }
+        let kept = (
+            self.drop_tool.take(),
+            self.drop_entity.take(),
+            self.drop_breaker_at.take(),
+            self.drop_into.take(),
+        );
+        let at = BlockPos::new(pos[0], pos[1], pos[2]);
+        let changed = self.behaviours.destroy_block(self, ticks, at, drop);
+        (
+            self.drop_tool,
+            self.drop_entity,
+            self.drop_breaker_at,
+            self.drop_into,
+        ) = kept;
+        changed
+    }
     /// Schedules a tick of `block` (a block name) at `pos` in `delay` game
     /// ticks, as a falling block's shape update schedules its fall
     /// (`ScheduledTickAccess.scheduleTick(pos, block, delay)`, normal
