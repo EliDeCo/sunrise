@@ -336,6 +336,26 @@ fn after_tick<S: BlockEntityTickSlot>(
 }
 
 impl ServerGame<'_> {
+    /// Builds the block entity state, container, fluid, and energy tables together so an early caller never leaves only the state table populated.
+    pub(in crate::game) fn ensure_block_entity_tables(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) {
+        if lp.common.lv.world.block_entities.has_states() {
+            return;
+        }
+        self.bind_server_ticking_states(lp);
+        let containers = self.native_containers();
+        lp.common
+            .lv
+            .world
+            .block_entities
+            .set_mod_containers(containers);
+        let fluids = self.native_fluid_tables();
+        lp.common.lv.world.block_entities.set_mod_fluids(fluids);
+        let energy = self.native_energy_tables();
+        lp.common.lv.world.block_entities.set_mod_energy(energy);
+    }
     /// The published loop `block_entities.tick` (`published_loops.rs`): with no
     /// `[[native.loop]]` mod its slot is `()`, and a mod build installs its own copy of this
     /// function, with the mods' slots, through its replacement cell. A sleeping hopper is
@@ -378,19 +398,7 @@ impl ServerGame<'_> {
         this.tick_craft_table(lp);
         this.tick_container_reach(lp);
         this.ensure_stateful_entity_table(lp);
-        if !lp.common.lv.world.block_entities.has_states() {
-            this.bind_server_ticking_states(lp);
-            let containers = this.native_containers();
-            lp.common
-                .lv
-                .world
-                .block_entities
-                .set_mod_containers(containers);
-            let fluids = this.native_fluid_tables();
-            lp.common.lv.world.block_entities.set_mod_fluids(fluids);
-            let energy = this.native_energy_tables();
-            lp.common.lv.world.block_entities.set_mod_energy(energy);
-        }
+        this.ensure_block_entity_tables(lp);
         // Only lingering cooldowns are dropped; a hopper that ticks checks
         // its own block. Once a second is soon enough for the rest.
         if this.common.level_data.game_time % 20 == 0 {

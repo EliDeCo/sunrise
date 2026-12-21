@@ -1054,6 +1054,8 @@ pub fn place_in_world<W: FeatureWorld + PlacementContext>(
                 transform.transform(info.pos, &mut nbt, settings.rotation, settings.mirror);
             }
             world.set_block_entity(info.pos, *nbt)?;
+        } else {
+            world.ensure_template_block_entity(info.pos)?;
         }
         if let Some(previous) = previous {
             if resources.source_fluid(state) {

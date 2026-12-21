@@ -1599,34 +1599,51 @@ impl crate::game::ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
     ) {
+        if lp.common.lv.world.watched_writes.is_empty() {
+            return;
+        }
         let writes = std::mem::take(&mut lp.common.lv.world.watched_writes);
-        for (key, old, new) in writes {
-            let (old_kind, new_kind) = (self.kind_of_state(old), self.kind_of_state(new));
+        let mut touched: Vec<(i32, i32, i32)> = Vec::new();
+        let mut seen: FxHashSet<(i32, i32, i32)> = FxHashSet::default(); // LOOKUP
+        for write in writes {
+            let (old_kind, new_kind) =
+                (self.kind_of_state(write.old), self.kind_of_state(write.new));
             if old_kind == new_kind {
                 continue;
             }
-            // SculkShriekerBlockEntity.preRemoveSideEffects.
-            if old_kind == KIND_SHRIEKER
-                && let Some(BlockEntity::Sculk(e)) = lp.common.lv.world.block_entities.get(&key)
-                && self.shrieker_shrieking(BlockStateId(old))
+            if seen.insert(write.pos) {
+                touched.push(write.pos);
+            }
+            if let Some(retired_gen) = write.retired_generation
+                && lp.common.lv.world.block_entities.generation(&write.pos) == Some(retired_gen)
+                && matches!(
+                    lp.common.lv.world.block_entities.get(&write.pos),
+                    Some(BlockEntity::Sculk(_))
+                )
             {
-                let warning = e.warning_level;
-                self.shrieker_respond(lp, key, BlockStateId(old), warning);
+                lp.common.lv.world.block_entities.remove(&write.pos);
             }
-            if matches!(
-                lp.common.lv.world.block_entities.get(&key),
-                Some(BlockEntity::Sculk(_))
-            ) {
-                lp.common.lv.world.block_entities.remove(&key);
-            }
-            lp.lv.sculk.index.remove(&key);
-            if let Some(e) = Self::entity_for_kind(new_kind) {
-                lp.common
-                    .lv
-                    .world
-                    .block_entities
-                    .insert(key, BlockEntity::Sculk(Box::new(e)));
+            lp.lv.sculk.index.remove(&write.pos);
+        }
+        for key in touched {
+            let final_kind = self.kind_of_state(lp.common.lv.world.block(key.0, key.1, key.2).0);
+            if final_kind != 0
+                && let Some(e) = Self::entity_for_kind(final_kind)
+            {
+                let already_placed = matches!(
+                    lp.common.lv.world.block_entities.get(&key),
+                    Some(BlockEntity::Sculk(existing)) if existing.kind == e.kind
+                );
+                if !already_placed {
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .insert(key, BlockEntity::Sculk(Box::new(e)));
+                }
                 lp.lv.sculk.index.insert(key);
+            } else {
+                lp.lv.sculk.index.remove(&key);
             }
         }
     }
@@ -4040,6 +4057,399 @@ pub(in crate::game) mod tests {
                     assert!(game.server.sculk.active.is_none());
                     assert!(game.server.sculk.mob_snapshot_scratch.is_empty());
                 });
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn overwritten_shrieking_shrieker_still_responds_and_preserves_chest() {
+        use crate::game::native_entity_refs::tests::with_game_at;
+        use std::sync::Arc;
+        use sunrise_core::position::ChunkPos;
+        use sunrise_level::chunk::Chunk;
+        use sunrise_world::food::Difficulty;
+        use sunrise_world::level::flags;
+
+        with_game_at(crate::prepared_test_root::prepared_root(&[]), |game| {
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                game.sculk_prepare(lp);
+                game.common.level_data.health_rules.difficulty = Difficulty::Normal;
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let _ = lp
+                    .common
+                    .lv
+                    .block_ticks
+                    .add_empty_chunk(ChunkPos::new(0, 0));
+                let default_shrieker = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:sculk_shrieker")
+                    .unwrap();
+                let mut shrieking_state = game
+                    .pack
+                    .assets
+                    .registry
+                    .state(default_shrieker)
+                    .unwrap()
+                    .clone();
+                shrieking_state
+                    .properties
+                    .insert("shrieking".to_string(), "true".to_string());
+                shrieking_state
+                    .properties
+                    .insert("can_summon".to_string(), "true".to_string());
+                let shrieking = game.pack.assets.registry.id(&shrieking_state).unwrap();
+                let chest = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:chest")
+                    .unwrap();
+                let pos = (1, 64, 1);
+
+                lp.common
+                    .lv
+                    .world
+                    .set(pos.0, pos.1, pos.2, shrieking)
+                    .unwrap();
+                game.sculk_sync_index(lp);
+                game.sculk_entity(lp, pos).unwrap().warning_level = 1;
+                game.server.audio_capture_active = true;
+                game.server.pending_sounds.clear();
+
+                // Overwrite the shrieking shrieker with a chest through set_block before sculk_sync_writes drains.
+                assert!(game.native_set_block(
+                    lp,
+                    "minecraft:overworld",
+                    [pos.0, pos.1, pos.2],
+                    chest,
+                    flags::UPDATE_ALL,
+                ));
+                assert!(matches!(
+                    lp.common.lv.world.block_entities.get(&pos),
+                    Some(BlockEntity::Chest(_))
+                ));
+                let chest_gen = lp.common.lv.world.block_entities.generation(&pos);
+                assert!(chest_gen.is_some());
+
+                game.sculk_sync_writes(lp);
+
+                assert!(
+                    game.server
+                        .pending_sounds
+                        .iter()
+                        .any(|s| s.event == "minecraft:entity.warden.nearby_close"),
+                    "overwritten shrieking shrieker must still trigger its warning response"
+                );
+                assert!(matches!(
+                    lp.common.lv.world.block_entities.get(&pos),
+                    Some(BlockEntity::Chest(_))
+                ));
+                assert_eq!(
+                    lp.common.lv.world.block_entities.generation(&pos),
+                    chest_gen
+                );
+                assert!(!lp.lv.sculk.index.contains(&pos));
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn suppressed_write_over_shrieking_shrieker_skips_response_and_retires_row() {
+        use crate::game::native_entity_refs::tests::with_game_at;
+        use std::sync::Arc;
+        use sunrise_core::position::ChunkPos;
+        use sunrise_level::chunk::Chunk;
+        use sunrise_world::food::Difficulty;
+
+        with_game_at(crate::prepared_test_root::prepared_root(&[]), |game| {
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                game.sculk_prepare(lp);
+                game.common.level_data.health_rules.difficulty = Difficulty::Normal;
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let _ = lp
+                    .common
+                    .lv
+                    .block_ticks
+                    .add_empty_chunk(ChunkPos::new(0, 0));
+                let default_shrieker = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:sculk_shrieker")
+                    .unwrap();
+                let mut shrieking_state = game
+                    .pack
+                    .assets
+                    .registry
+                    .state(default_shrieker)
+                    .unwrap()
+                    .clone();
+                shrieking_state
+                    .properties
+                    .insert("shrieking".to_string(), "true".to_string());
+                shrieking_state
+                    .properties
+                    .insert("can_summon".to_string(), "true".to_string());
+                let shrieking = game.pack.assets.registry.id(&shrieking_state).unwrap();
+                let barrier = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:barrier")
+                    .unwrap();
+                let pos = (1, 64, 1);
+
+                lp.common
+                    .lv
+                    .world
+                    .set(pos.0, pos.1, pos.2, shrieking)
+                    .unwrap();
+                game.sculk_sync_index(lp);
+                game.sculk_entity(lp, pos).unwrap().warning_level = 1;
+                game.server.audio_capture_active = true;
+                game.server.pending_sounds.clear();
+
+                // Template barrier write (820 includes UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS).
+                assert!(game.native_set_block(
+                    lp,
+                    "minecraft:overworld",
+                    [pos.0, pos.1, pos.2],
+                    barrier,
+                    820,
+                ));
+                assert!(!lp.common.lv.world.watched_writes.is_empty());
+
+                game.sculk_sync_writes(lp);
+
+                assert!(
+                    !game
+                        .server
+                        .pending_sounds
+                        .iter()
+                        .any(|s| s.event.starts_with("minecraft:entity.warden.")),
+                    "suppressed write must not trigger a shrieker warning response"
+                );
+                assert!(
+                    lp.common.lv.world.block_entities.get(&pos).is_none(),
+                    "suppressed write must still retire the old shrieker row"
+                );
+                assert!(!lp.lv.sculk.index.contains(&pos));
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn property_write_before_explicit_remove_does_not_recreate_sculk_sensor() {
+        use crate::game::native_entity_refs::tests::with_game_at;
+        use std::sync::Arc;
+        use sunrise_core::position::ChunkPos;
+        use sunrise_gameplay_common::game::native_block_entity_read::NativeBlockEntityReadGameExt1 as _;
+        use sunrise_level::chunk::Chunk;
+        use sunrise_world::level::flags;
+
+        with_game_at(crate::prepared_test_root::prepared_root(&[]), |game| {
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                game.sculk_prepare(lp);
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let _ = lp
+                    .common
+                    .lv
+                    .block_ticks
+                    .add_empty_chunk(ChunkPos::new(0, 0));
+                let default_sensor = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:sculk_sensor")
+                    .unwrap();
+                let mut dry_state = game
+                    .pack
+                    .assets
+                    .registry
+                    .state(default_sensor)
+                    .unwrap()
+                    .clone();
+                dry_state
+                    .properties
+                    .insert("waterlogged".to_string(), "false".to_string());
+                let dry = game.pack.assets.registry.id(&dry_state).unwrap();
+                let mut wet_state = dry_state;
+                wet_state
+                    .properties
+                    .insert("waterlogged".to_string(), "true".to_string());
+                let wet = game.pack.assets.registry.id(&wet_state).unwrap();
+                let pos = (4, 64, 1);
+
+                lp.common.lv.world.set(pos.0, pos.1, pos.2, dry).unwrap();
+                game.sculk_sync_index(lp);
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+
+                assert!(game.native_set_block(
+                    lp,
+                    "minecraft:overworld",
+                    [pos.0, pos.1, pos.2],
+                    wet,
+                    flags::UPDATE_CLIENTS,
+                ));
+                assert!(!lp.common.lv.world.watched_writes.is_empty());
+
+                let sensor_ref = game
+                    .block_entity(lp, level, [pos.0, pos.1, pos.2])
+                    .expect("sensor block entity");
+                assert_eq!(game.block_entity_remove(lp, sensor_ref), Ok(()));
+                assert!(lp.common.lv.world.block_entities.get(&pos).is_none());
+                assert!(!lp.lv.sculk.index.contains(&pos));
+
+                game.sculk_sync_writes(lp);
+
+                assert!(
+                    lp.common.lv.world.block_entities.get(&pos).is_none(),
+                    "property write before explicit remove must not recreate the removed sensor"
+                );
+                assert!(!lp.lv.sculk.index.contains(&pos));
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn strict_bulk_air_to_sensor_preserves_generation_and_indexes_listener() {
+        use crate::game::native_entity_refs::tests::with_game_at;
+        use mod_api::{BlockEdit, BlockRun};
+        use std::sync::Arc;
+        use sunrise_gameplay_common::game::api_values::TryIntoApi as _;
+        use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
+        use sunrise_level::chunk::Chunk;
+
+        with_game_at(crate::prepared_test_root::prepared_root(&[]), |game| {
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                game.sculk_prepare(lp);
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let sensor = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:sculk_sensor")
+                    .unwrap();
+                let pos = (2, 64, 1);
+                let edit = BlockEdit {
+                    palette: vec![sensor.try_into_api().unwrap()],
+                    filters: vec![],
+                    runs: vec![BlockRun {
+                        x: pos.0,
+                        y: pos.1,
+                        z: pos.2,
+                        block: 0,
+                        height: 1,
+                        surface: None,
+                        only: None,
+                    }],
+                };
+
+                let installed_gen = game.storage_scope(lp, |game, lp, _| {
+                    assert_eq!(game.apply_block_edit(lp, &edit), Ok(1));
+                    let generation = lp.common.lv.world.block_entities.generation(&pos);
+                    assert!(generation.is_some());
+                    game.sculk_entity(lp, pos).unwrap().last_frequency = 7;
+                    (generation, true)
+                });
+
+                game.sculk_sync_writes(lp);
+
+                assert_eq!(
+                    lp.common.lv.world.block_entities.generation(&pos),
+                    installed_gen
+                );
+                assert_eq!(game.sculk_entity(lp, pos).unwrap().last_frequency, 7);
+                assert!(lp.lv.sculk.index.contains(&pos));
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn air_to_dry_sensor_to_waterlogged_sensor_registers_listener() {
+        use crate::game::native_entity_refs::tests::with_game_at;
+        use std::sync::Arc;
+        use sunrise_level::chunk::Chunk;
+
+        with_game_at(crate::prepared_test_root::prepared_root(&[]), |game| {
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                game.sculk_prepare(lp);
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let default_sensor = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:sculk_sensor")
+                    .unwrap();
+                let mut dry_state = game
+                    .pack
+                    .assets
+                    .registry
+                    .state(default_sensor)
+                    .unwrap()
+                    .clone();
+                dry_state
+                    .properties
+                    .insert("waterlogged".to_string(), "false".to_string());
+                let dry = game.pack.assets.registry.id(&dry_state).unwrap();
+                let mut wet_state = dry_state;
+                wet_state
+                    .properties
+                    .insert("waterlogged".to_string(), "true".to_string());
+                let wet = game.pack.assets.registry.id(&wet_state).unwrap();
+                let pos = (3, 64, 1);
+
+                let watched = game.common.level_data.sculk_watched.clone();
+                lp.common
+                    .lv
+                    .world
+                    .set_watching(pos.0, pos.1, pos.2, dry, false, &watched)
+                    .unwrap();
+                lp.common
+                    .lv
+                    .world
+                    .set_watching(pos.0, pos.1, pos.2, wet, false, &watched)
+                    .unwrap();
+
+                game.sculk_sync_writes(lp);
+
+                assert!(matches!(
+                    lp.common.lv.world.block_entities.get(&pos),
+                    Some(BlockEntity::Sculk(e)) if e.kind == SculkKind::Sensor
+                ));
+                assert!(lp.lv.sculk.index.contains(&pos));
             });
         });
     }

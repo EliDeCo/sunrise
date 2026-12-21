@@ -389,6 +389,17 @@ pub enum LevelEvent {
         pos: BlockPos,
         tag: sunrise_core::nbt::Tag,
     },
+    /// A retiring creaking heart whose protector must be torn down.
+    CreakingHeartRemoved {
+        pos: BlockPos,
+        creaking: (Option<u32>, [i32; 4]),
+    },
+    /// A shrieking sculk shrieker was removed with side effects.
+    SculkShriekerRemoved {
+        pos: BlockPos,
+        old: BlockStateId,
+        warning_level: i32,
+    },
     /// `Block.dropResources(state, level, pos)`: the caller evaluates the
     /// block's loot table (no tool, no breaker) and pops the items.
     DropResources { pos: BlockPos, state: BlockStateId },
@@ -1544,6 +1555,8 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// placed at `pos` (`BlockEntity.loadWithComponents`): a bee nest a grown
     /// tree placed gets its bees. Levels without block entities drop it.
     fn load_block_entity(&mut self, _pos: BlockPos, _nbt: sunrise_core::nbt::Compound) {}
+    /// Ensure a template-placed block with no NBT gets its default block entity.
+    fn ensure_default_block_entity(&mut self, _pos: BlockPos) {}
     fn create_feature_spawner(&mut self, _pos: BlockPos, _nbt: sunrise_core::nbt::Compound) {}
     /// Biome identifier at `pos` (`minecraft:plains`), for features placed by
     /// block behaviour (bone meal flowers). None when unknown.

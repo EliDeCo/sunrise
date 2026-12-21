@@ -196,6 +196,53 @@ pub trait BlockEntitiesBackendMut {
         entity: BlockEntityRef,
     ) -> Result<bool, BlockEntityError>;
     /// Side: server.
+    /// Starts or stops this block entity's ticker at runtime:
+    /// the shared ticker list gets or loses its slot and nothing else about the entity
+    /// changes.
+    ///
+    /// Only a ticker on the shared block entity ticker list can be stopped or started: for a
+    /// block entity whose current state has none there (an idle state, or a shulker box,
+    /// whose lid Sunrise ticks separately) both calls return `Ok(false)` and change nothing.
+    ///
+    /// Runtime only. Nothing is saved, the chunk is not marked unsaved, no packet is sent,
+    /// and a storage transaction neither journals nor rolls the call back. The stop belongs
+    /// to this block entity instance: when a transaction settles by putting the same instance
+    /// back (an abort, a nested commit, the commit of one placed inside it), it stays stopped,
+    /// and a new block entity at the position ticks as usual. A stopped entity ticks again
+    /// when its chunk reloads.
+    ///
+    /// # A state change between ticking states keeps an explicit stop
+    ///
+    /// Vanilla's chunk block-state replacement calls `updateBlockEntityTicker`, which installs a
+    /// ticker whenever the new state supplies one and the position has none; in vanilla, a
+    /// machine that wants to stay asleep says so through the state (`getTicker` returns `null`
+    /// for it). Sunrise instead lets a mod stop one instance at runtime with this call, for a
+    /// machine that sleeps while its block state still satisfies its declared ticker
+    /// (`ticker_when`). A block state change therefore keeps an explicit stop:
+    ///
+    /// - `Yes -> Yes`, a change between states that both supply a ticker (a facing, a `lit`
+    ///   property, a cover): the entity stays stopped, where vanilla would install a ticker.
+    /// - `No -> Yes` or `Idle -> Yes`, a change from a state without a ticker: a ticker is
+    ///   added, as vanilla's `updateBlockEntityTicker` does.
+    /// - `Yes -> No` or `Yes -> Idle`: the ticker goes, as vanilla's does.
+    ///
+    /// While the block state keeps a ticker, `set_ticking(host, true)` is the one call that
+    /// starts a stopped ticker again; a restarted position joins the end of the queue of new
+    /// tickers, so restarts tick in the order they were made from the next ticker snapshot on
+    /// (a restart made during a pass's initial pending-load callbacks enters that pass's
+    /// snapshot).
+    ///
+    /// `Ok(true)` when the ticker state actually changed. `Ok(false)` when it was already in
+    /// the requested state, or, for `ticking = true`, when the block state or the block
+    /// entity's type has no server ticker callback. `BlockEntityError::Stale` for an
+    /// invalidated, parked or unwritable handle.
+    #[decline_unavailable]
+    fn block_entity_set_ticking(
+        &mut self,
+        entity: BlockEntityRef,
+        ticking: bool,
+    ) -> Result<bool, BlockEntityError>;
+    /// Side: server.
     /// Watch one source position in this observer's level. The observer's BlockParts
     /// receive the same contents_changed notice with observer = Some(self). Repeated
     /// registration is idempotent; a self-watch never duplicates its own notice.

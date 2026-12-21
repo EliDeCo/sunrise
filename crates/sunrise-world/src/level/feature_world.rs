@@ -99,6 +99,13 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
         self.sim.level.load_block_entity(pos(position), nbt);
         Ok(())
     }
+    fn ensure_template_block_entity(
+        &mut self,
+        position: [i32; 3],
+    ) -> Result<(), PlacementQueryError> {
+        self.sim.level.ensure_default_block_entity(pos(position));
+        Ok(())
+    }
     fn add_entity(&mut self, nbt: sunrise_core::nbt::Compound) -> Result<(), PlacementQueryError> {
         self.entities.push(nbt);
         Ok(())

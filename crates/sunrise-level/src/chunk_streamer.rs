@@ -1333,12 +1333,13 @@ impl ChunkState {
         self.touch_protos();
         for ([bx, by, bz], state) in writes.blocks {
             let previous = world.block(bx, by, bz).0;
+            let watched = world.capture_watched_write((bx, by, bz), previous, state, true);
             if world
                 .set(bx, by, bz, sunrise_world::registry::BlockStateId(state))
                 .is_ok()
                 && previous != state
             {
-                world.watched_writes.push(((bx, by, bz), previous, state));
+                world.watched_writes.push(watched);
             }
         }
         for (i, proto) in region.into_iter().enumerate() {

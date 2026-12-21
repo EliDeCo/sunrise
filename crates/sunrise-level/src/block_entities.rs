@@ -119,6 +119,12 @@ struct LiveTicker {
 }
 
 #[derive(Default)]
+struct DeferredRetirement {
+    attachment_maps: Vec<(Pos, u64, Attachments)>,
+    stopped_generations: Vec<(Pos, u64)>,
+}
+
+#[derive(Default)]
 pub struct BlockEntities {
     map: FxHashMap<Pos, BlockEntity>, // LOOKUP
     /// Runtime contents subscriptions, retired with their observer identity.
@@ -130,11 +136,10 @@ pub struct BlockEntities {
     on_load_enabled: bool,
     attachments: FxHashMap<Pos, Attachments>, // LOOKUP
     attachment_observer: Option<Arc<dyn AttachmentObserver<BlockEntityIdentity>>>,
-    /// While a transaction is open (`defer_retirement`): the maps of block entities it
-    /// removed or replaced, still bound to their index entries, by position and generation.
-    /// The root commit retires them (`publish_retirement`); an abort puts back the ones it
-    /// restores (`put_back_attachments`) first.
-    retiring: Option<Vec<(Pos, u64, Attachments)>>,
+    /// While a transaction is open (`defer_retirement`): attachments and stopped-ticker
+    /// generations of block entities it removed or replaced. The root close retires what was
+    /// not restored (`publish_retirement`); an abort or replay puts restored entries back first.
+    retiring: Option<DeferredRetirement>,
     /// `Level.blockEntityTickers`: positions and the slot each was given.
     tickers: Arc<Vec<(Pos, u32)>>,
     /// `LevelChunk.tickersInLevel`: the live slot of each ticking position.
@@ -146,6 +151,11 @@ pub struct BlockEntities {
     /// The token of each position's pending entry: an entry whose token is
     /// not here any more was cancelled.
     pending: FxHashMap<Pos, u32>, // LOOKUP
+    /// Generations whose ticker a mod stopped (`set_ticking(false)`). Keyed by generation so
+    /// independent stops at one position never collide across a transaction, and retired as
+    /// soon as that generation permanently leaves the store (immediately outside a transaction,
+    /// or at `publish_retirement` when a transaction closes without restoring it).
+    stopped: FxHashSet<u64>, // LOOKUP
     next_slot: u32,
     /// Whether a slot was freed since the list was last swept: otherwise
     /// every slot in it is still live, unless its block entity is `out`.
@@ -427,6 +437,7 @@ impl BlockEntities {
         assert!(self.map.contains_key(&pos));
         if self.generation(&pos) != Some(generation) {
             self.contents_watches.remove(pos);
+            self.retire_stopped(pos);
             retire_attachments(
                 &mut self.attachments,
                 self.attachment_observer.as_ref(),
@@ -434,6 +445,10 @@ impl BlockEntities {
                 &pos,
             );
             self.generations.insert(pos, generation);
+        }
+        // The insertion that brought this instance back queued a ticker under a new generation.
+        if self.stopped_here(&pos) {
+            self.cancel(&pos);
         }
     }
     fn new_generation(&mut self, pos: Pos) {
@@ -506,6 +521,11 @@ impl BlockEntities {
         }
         self.ticking(state)
     }
+    /// Whether the block entity at `pos` has a ticker in block state `state`, as a slot
+    /// promotion would decide.
+    pub fn ticks_at(&self, pos: Pos, state: u32) -> bool {
+        self.ticker_at(&pos, state) == Ticking::Yes
+    }
     pub fn set_mod_containers(&mut self, containers: FxHashMap<u32, Arc<ModContainer>>) {
         self.mod_containers = containers;
     }
@@ -556,9 +576,37 @@ impl BlockEntities {
     }
     /// A ticker may be made for `pos` now (`updateBlockEntityTicker`).
     fn add(&mut self, pos: Pos) {
+        if self.stopped_here(&pos) {
+            return;
+        }
         let token = self.next();
         self.pending.insert(pos, token);
         self.added.push((pos, token));
+    }
+    /// Whether a mod stopped the generation now at `pos`.
+    fn stopped_here(&self, pos: &Pos) -> bool {
+        !self.stopped.is_empty()
+            && self
+                .generations
+                .get(pos)
+                .is_some_and(|generation| self.stopped.contains(generation))
+    }
+    /// Retires any stopped-ticker mark for the generation leaving `pos`: immediately outside a
+    /// transaction, or deferred until `publish_retirement` while one is open.
+    fn retire_stopped(&mut self, pos: Pos) {
+        if self.stopped.is_empty() {
+            return;
+        }
+        let Some(&generation) = self.generations.get(&pos) else {
+            return;
+        };
+        if let Some(retiring) = &mut self.retiring {
+            if self.stopped.contains(&generation) {
+                retiring.stopped_generations.push((pos, generation));
+            }
+        } else {
+            self.stopped.remove(&generation);
+        }
     }
     /// `removeBlockEntityTicker`: no slot, made or pending.
     fn cancel(&mut self, pos: &Pos) {
@@ -608,15 +656,16 @@ impl BlockEntities {
             }
         }
     }
-    /// Retires the map of the block entity leaving `pos`: at once, or, while a transaction
-    /// defers retirement, kept bound until it closes.
+    /// Retires the attachments and stopped-ticker mark of the block entity leaving `pos`: at
+    /// once, or, while a transaction defers retirement, kept until it closes.
     fn retire(&mut self, pos: Pos) {
         self.contents_watches.remove(pos);
+        self.retire_stopped(pos);
         if let Some(retiring) = &mut self.retiring {
             if let (Some(map), Some(&generation)) =
                 (self.attachments.remove(&pos), self.generations.get(&pos))
             {
-                retiring.push((pos, generation, map));
+                retiring.attachment_maps.push((pos, generation, map));
             }
             return;
         }
@@ -628,20 +677,24 @@ impl BlockEntities {
         );
     }
     /// From now until `publish_retirement`, a block entity that goes keeps its map bound to
-    /// its index entries: the root transaction opened, and only its commit publishes what it
-    /// removed.
+    /// its index entries and keeps any stopped-ticker mark recoverable: the root transaction
+    /// opened, and only its close publishes what it permanently retired.
     pub fn defer_retirement(&mut self) {
-        self.retiring.get_or_insert_with(Vec::new);
+        self.retiring
+            .get_or_insert_with(DeferredRetirement::default);
     }
     /// Whether a transaction is open: between `defer_retirement` and `publish_retirement`.
     pub fn defers_retirement(&self) -> bool {
         self.retiring.is_some()
     }
-    /// Retires every map kept since `defer_retirement`, and stops deferring: the root
-    /// transaction closed. What an abort did not put back goes: those of block entities a
-    /// committed transaction removed, and those of block entities an aborted one made.
+    /// Retires every map and stopped-ticker mark kept since `defer_retirement`, and stops
+    /// deferring: the root transaction closed. What an abort or replay did not restore goes:
+    /// those of block entities a committed transaction removed, and those an aborted one made.
     pub fn publish_retirement(&mut self) {
-        for (pos, generation, map) in self.retiring.take().into_iter().flatten() {
+        let Some(retiring) = self.retiring.take() else {
+            return;
+        };
+        for (pos, generation, map) in retiring.attachment_maps {
             if let Some(observer) = &self.attachment_observer {
                 observer.unload(BlockEntityIdentity {
                     position: [pos.0, pos.1, pos.2],
@@ -649,6 +702,11 @@ impl BlockEntities {
                 });
             }
             drop(map);
+        }
+        for (pos, generation) in retiring.stopped_generations {
+            if self.generations.get(&pos) != Some(&generation) {
+                self.stopped.remove(&generation);
+            }
         }
     }
     /// Gives the block entity of `generation` that stands at `pos` again the map it went with
@@ -662,10 +720,11 @@ impl BlockEntities {
             return;
         };
         if let Some(at) = retiring
+            .attachment_maps
             .iter()
             .position(|(p, g, _)| *p == pos && *g == generation)
         {
-            let (_, _, map) = retiring.swap_remove(at);
+            let (_, _, map) = retiring.attachment_maps.swap_remove(at);
             self.attachments.insert(pos, map);
         }
     }
@@ -680,9 +739,10 @@ impl BlockEntities {
     ) {
         let kept = self.retiring.as_mut().and_then(|retiring| {
             let at = retiring
+                .attachment_maps
                 .iter()
                 .position(|(p, g, _)| *p == pos && Some(*g) == generation)?;
-            Some(retiring.swap_remove(at).2)
+            Some(retiring.attachment_maps.swap_remove(at).2)
         });
         match (kept, data) {
             (Some(mut map), Some(data)) if self.generation(&pos) == generation => {
@@ -1004,6 +1064,7 @@ impl BlockEntities {
         let new_is_mod = matches!(entity, BlockEntity::Mod(_));
         let same_type = |old: &BlockEntity| match (old, &entity) {
             (BlockEntity::Mod(old), BlockEntity::Mod(new)) => old.id() == new.id(),
+            (BlockEntity::Sculk(old), BlockEntity::Sculk(new)) => old.kind == new.kind,
             (old, new) => std::mem::discriminant(old) == std::mem::discriminant(new),
         };
         let new_identity = replace_identity || !self.map.get(&pos).is_some_and(same_type);
@@ -1330,7 +1391,9 @@ impl BlockEntities {
             &self.generations,
             &pos,
         );
-        self.generations.remove(&pos);
+        if let Some(generation) = self.generations.remove(&pos) {
+            self.stopped.remove(&generation);
+        }
         self.capability_listeners.invalidate_pos(pos);
         self.freed |= self.live.remove(&pos).is_some();
         self.pending.remove(&pos);
@@ -1360,6 +1423,10 @@ impl BlockEntities {
         self.live.clear();
         self.added.clear();
         self.pending.clear();
+        self.stopped.clear();
+        if let Some(retiring) = &mut self.retiring {
+            retiring.stopped_generations.clear();
+        }
         self.out.clear();
         self.replaced.clear();
         self.carried.clear();
@@ -1395,6 +1462,9 @@ impl BlockEntities {
                 &self.generations,
                 &p,
             );
+            if let Some(&old) = self.generations.get(&p) {
+                self.stopped.remove(&old);
+            }
             self.new_generation(p);
             self.wake_at(&p);
             let new_is_mod = matches!(e, BlockEntity::Mod(_));
@@ -1432,7 +1502,11 @@ impl BlockEntities {
         }
     }
     /// `LevelChunk.setBlockState` on a block entity's position, from state
-    /// `old` to `new`: a ticker made, kept or dropped.
+    /// `old` to `new`: a ticker made, kept or dropped. Unlike vanilla's
+    /// `updateBlockEntityTicker`, a new state that keeps a ticker (`Yes -> Yes`) does not
+    /// give a stopped position a slot again: only [`Self::set_ticking`] starts one that a
+    /// mod stopped, and a change from a state without a ticker back to `Yes` starts it as
+    /// vanilla does.
     pub fn state_changed(&mut self, pos: Pos, old: u32, new: u32) {
         self.wake_at(&pos);
         self.wake_below(&pos);
@@ -1443,6 +1517,9 @@ impl BlockEntities {
             // A new ticker, unless one was made or is pending (rebound).
             Ticking::Yes => {
                 if self.ticker_at(&pos, old) != Ticking::Yes && !self.live.contains_key(&pos) {
+                    if let Some(generation) = self.generations.get(&pos) {
+                        self.stopped.remove(generation);
+                    }
                     self.add(pos);
                 }
             }
@@ -1450,6 +1527,43 @@ impl BlockEntities {
             // Another block: the game removes or replaces the block entity.
             Ticking::No => {}
         }
+    }
+    /// Starts or stops the ticker at `pos` without changing the block entity or its block
+    /// state (`LevelChunk.removeBlockEntityTicker`). Returns whether the ticker state changed.
+    /// A pending slot that is cancelled leaves a stale entry in `added`, which `tickers`
+    /// skips, so stopping and restarting before the next sweep promotes one slot, not two.
+    pub fn set_ticking(&mut self, pos: Pos, ticking: bool) -> bool {
+        if ticking {
+            if self.live.contains_key(&pos)
+                || self.pending.contains_key(&pos)
+                || !self.map.contains_key(&pos)
+            {
+                return false;
+            }
+            if let Some(generation) = self.generations.get(&pos) {
+                self.stopped.remove(generation);
+            }
+            self.add(pos);
+            true
+        } else {
+            if !self.live.contains_key(&pos) && !self.pending.contains_key(&pos) {
+                return false;
+            }
+            self.cancel(&pos);
+            if let Some(&generation) = self.generations.get(&pos) {
+                self.stopped.insert(generation);
+            }
+            true
+        }
+    }
+    /// The token that lets `pos` tick next: its live slot or its queued entry's token, `None`
+    /// when it is stopped. A stop, and a stop followed by a start, each hand out a different
+    /// one, so a caller can tell whether a callback changed the position's ticker.
+    pub fn ticker_token(&self, pos: &Pos) -> Option<u32> {
+        self.live
+            .get(pos)
+            .map(|ticker| ticker.slot)
+            .or_else(|| self.pending.get(pos).copied())
     }
     /// The start of `Level.tickBlockEntities`: pending slots join the list
     /// and freed ones leave it. `state` reads the block state at a position.
@@ -1977,6 +2091,219 @@ mod tests {
         b.take(&(0, 0, 0));
         assert_eq!(order(&mut b, &s), [(2, 0, 0)]);
         assert_eq!(order(&mut b, &s), [(2, 0, 0)]);
+    }
+
+    /// `set_ticking` stops and restarts one slot without touching the block entity: while
+    /// pending and while live, idempotently, and through a stop and restart before the sweep.
+    #[test]
+    fn set_ticking_stops_and_restarts_one_slot() {
+        let mut b = level();
+        let mut s = HashMap::new();
+        let p = (0, 0, 0);
+        s.insert(p, 1);
+        b.insert(p, hopper());
+        assert!(b.ticks_at(p, 1));
+        assert!(!b.ticks_at(p, 2));
+        // Stop while pending: nothing is promoted and a repeat is a no-op.
+        assert!(b.set_ticking(p, false));
+        assert!(!b.set_ticking(p, false));
+        assert!(order(&mut b, &s).is_empty());
+        // Restart: the slot is made once; restarting an entity that already ticks is a no-op.
+        assert!(b.set_ticking(p, true));
+        assert!(!b.set_ticking(p, true));
+        assert_eq!(order(&mut b, &s), [p]);
+        // Stop while live: the slot is freed.
+        assert!(b.set_ticking(p, false));
+        assert!(!b.set_ticking(p, false));
+        assert!(order(&mut b, &s).is_empty());
+        // Stop and restart before sweep: stale entries in `added` leave one live slot.
+        assert!(b.set_ticking(p, true));
+        assert!(b.set_ticking(p, false));
+        assert!(b.set_ticking(p, true));
+        assert_eq!(order(&mut b, &s), [p]);
+        assert_eq!(b.tickers(|p| s.get(&p).copied().unwrap_or(0)).len(), 1);
+    }
+
+    /// Sunrise keeps an explicit `set_ticking(false)` stop through a state change that keeps a
+    /// ticker (`Yes -> Yes`), while a change from a state without one to `Yes` starts a ticker,
+    /// and a change from `Yes` to an idle state stops it.
+    #[test]
+    fn state_change_keeps_a_stopped_ticker_stopped_and_starts_one_from_a_state_without() {
+        let mut b = level();
+        let mut s = HashMap::new();
+        let p = (0, 0, 0);
+        s.insert(p, 1);
+        b.insert(p, hopper());
+        b.set_ticking(p, false);
+        assert!(order(&mut b, &s).is_empty(), "the ticker was stopped");
+        // Yes -> Yes: the state still supplies a ticker, and the entity stays stopped.
+        b.state_changed(p, 1, 1);
+        assert!(
+            order(&mut b, &s).is_empty(),
+            "a ticking state kept the stop"
+        );
+        // A live ticker is kept too, without gaining a second slot.
+        b.set_ticking(p, true);
+        assert_eq!(order(&mut b, &s), [p]);
+        b.state_changed(p, 1, 1);
+        assert_eq!(order(&mut b, &s), [p]);
+        // No -> Yes: the state now supplies one, so a stopped entity gets a slot again.
+        b.set_ticking(p, false);
+        assert!(order(&mut b, &s).is_empty());
+        b.state_changed(p, 0, 1);
+        assert_eq!(order(&mut b, &s), [p]);
+        // Yes -> Idle stops it, Idle -> Yes starts it again.
+        s.insert(p, 2);
+        b.state_changed(p, 1, 2);
+        assert!(order(&mut b, &s).is_empty());
+        s.insert(p, 1);
+        b.state_changed(p, 2, 1);
+        assert_eq!(order(&mut b, &s), [p]);
+    }
+
+    /// A stop belongs to the generation a mod stopped: the same generation put back during a
+    /// transaction (an abort, a commit's replay) stays stopped even if a replacement at that
+    /// position was also stopped, a new generation ticks, and an explicit start clears the stop.
+    #[test]
+    fn a_stop_follows_the_generation_back() {
+        let mut b = level();
+        let mut s = HashMap::new();
+        let p = (0, 0, 0);
+        s.insert(p, 1);
+        b.insert(p, hopper());
+        assert_eq!(order(&mut b, &s), [p]);
+        let original = b.generation(&p).unwrap();
+        assert!(b.set_ticking(p, false));
+        // Removed and put back with its generation inside a transaction, as an abort does.
+        b.defer_retirement();
+        b.remove(&p);
+        b.insert(p, hopper());
+        b.restore_generation(p, original);
+        b.publish_retirement();
+        assert!(
+            b.ticker_token(&p).is_none(),
+            "the same generation came back stopped"
+        );
+        assert!(order(&mut b, &s).is_empty());
+        assert_eq!(b.stopped.len(), 1);
+        assert!(b.stopped.contains(&original));
+        // Stopping a replacement inside a transaction must not overwrite the original's stop.
+        b.defer_retirement();
+        b.remove(&p);
+        b.insert(p, hopper());
+        let replacement = b.generation(&p).unwrap();
+        assert_ne!(replacement, original);
+        assert!(b.ticker_token(&p).is_some(), "the replacement ticks");
+        assert!(b.set_ticking(p, false));
+        assert!(b.stopped.contains(&original) && b.stopped.contains(&replacement));
+        b.remove(&p);
+        b.insert(p, hopper());
+        b.restore_generation(p, original);
+        b.publish_retirement();
+        assert!(
+            b.ticker_token(&p).is_none(),
+            "the restored original generation stays stopped after stopping its replacement"
+        );
+        assert!(order(&mut b, &s).is_empty());
+        assert_eq!(b.stopped.len(), 1);
+        assert!(b.stopped.contains(&original));
+        // Committing a stopped replacement retires the original stop and keeps the replacement's.
+        b.defer_retirement();
+        b.remove(&p);
+        b.insert(p, hopper());
+        let committed = b.generation(&p).unwrap();
+        assert!(b.set_ticking(p, false));
+        b.remove(&p);
+        b.insert(p, hopper());
+        b.restore_generation(p, committed);
+        b.publish_retirement();
+        assert!(b.ticker_token(&p).is_none());
+        assert!(order(&mut b, &s).is_empty());
+        assert_eq!(b.stopped.len(), 1);
+        assert!(b.stopped.contains(&committed));
+        // A new block entity at the position is not the one that was stopped.
+        b.remove(&p);
+        assert!(b.stopped.is_empty());
+        b.insert(p, hopper());
+        assert_eq!(order(&mut b, &s), [p], "a new generation ticks");
+        // An explicit start clears the stop for good.
+        let current = b.generation(&p).unwrap();
+        assert!(b.set_ticking(p, false));
+        assert!(b.set_ticking(p, true));
+        b.defer_retirement();
+        b.remove(&p);
+        b.insert(p, hopper());
+        b.restore_generation(p, current);
+        b.publish_retirement();
+        assert_eq!(
+            order(&mut b, &s),
+            [p],
+            "a restarted generation keeps ticking"
+        );
+        assert!(b.stopped.is_empty());
+    }
+
+    /// Permanently retiring a stopped block entity (removal, replacement, abandoned lease,
+    /// chunk unload, or closing a transaction that discarded it) clears its stopped entry so
+    /// stale entries never accumulate across chunks and the empty-table fast path stays active.
+    #[test]
+    fn permanent_retirement_and_unload_clear_stopped_entries() {
+        let mut b = level();
+        let mut s = HashMap::new();
+        let p = (1, 64, 1);
+        let q = (17, 64, 1);
+        s.insert(p, 1);
+        s.insert(q, 1);
+        let stop_fresh = |b: &mut BlockEntities, pos: Pos| {
+            b.insert(pos, hopper());
+            assert!(b.set_ticking(pos, false));
+            assert!(!b.stopped.is_empty());
+        };
+
+        // Direct removal outside a transaction retires immediately, leaving unload clean too.
+        stop_fresh(&mut b, p);
+        b.remove(&p);
+        assert!(b.stopped.is_empty());
+        b.unload_column(chunk_of(p));
+        assert!(b.stopped.is_empty());
+
+        // Replacement, different-kind insert, and chunk reload each retire the old stop.
+        stop_fresh(&mut b, p);
+        b.replace(p, hopper());
+        assert!(b.stopped.is_empty());
+        assert!(b.set_ticking(p, false));
+        b.insert(p, BlockEntity::Campfire(Box::default()));
+        assert!(b.stopped.is_empty());
+        assert!(b.set_ticking(p, false));
+        b.load_chunk(vec![(p, hopper())]);
+        assert!(b.stopped.is_empty());
+
+        // Column unload and partial column unload retire resident and taken stopped entities.
+        stop_fresh(&mut b, p);
+        stop_fresh(&mut b, q);
+        let (_lease, _taken) = b.take(&q).unwrap();
+        b.unload_column_where(chunk_of(p), |pos| *pos == p);
+        b.unload_column(chunk_of(q));
+        assert!(b.stopped.is_empty());
+
+        // An abandoned take lease swept by `tickers` retires its stopped mark too.
+        stop_fresh(&mut b, p);
+        let (_lease, _taken) = b.take(&p).unwrap();
+        assert!(order(&mut b, &s).is_empty());
+        assert!(b.stopped.is_empty());
+
+        // Committed removal and aborted placement transactions retire discarded stopped marks.
+        stop_fresh(&mut b, p);
+        b.defer_retirement();
+        b.remove(&p);
+        b.publish_retirement();
+        assert!(b.stopped.is_empty());
+
+        b.defer_retirement();
+        stop_fresh(&mut b, p);
+        b.remove(&p);
+        b.publish_retirement();
+        assert!(b.stopped.is_empty());
     }
 
     #[test]

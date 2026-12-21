@@ -131,6 +131,7 @@ pub mod player_hurt;
 pub mod player_travel;
 pub mod poi;
 pub mod powder_snow_collision;
+pub mod profile_codec;
 #[cfg(any(test, feature = "test-support"))]
 pub mod proof;
 pub mod region;

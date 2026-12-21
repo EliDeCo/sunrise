@@ -33,6 +33,23 @@ fn fake_level_declines_to_lend_a_random_stream() {
 }
 
 #[test]
+fn fake_host_refuses_block_entity_set_ticking_as_stale() {
+    let mut host = FakeHost::new();
+    let level = host.level.level();
+    let pos = [0, 64, 0];
+    host.level.block_entity(pos);
+    let entity = host.block_entity(level, pos).unwrap();
+    assert_eq!(
+        entity.set_ticking(&mut host, false),
+        Err(crate::BlockEntityError::Stale)
+    );
+    assert_eq!(
+        entity.set_ticking(&mut host, true),
+        Err(crate::BlockEntityError::Stale)
+    );
+}
+
+#[test]
 fn player_level_and_dimension_reads() {
     use crate::host::entities::EntitiesHost;
     use crate::host::players::PlayersHost;

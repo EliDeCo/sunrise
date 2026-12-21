@@ -1272,6 +1272,16 @@ impl crate::game::ServerGame<'_> {
                         lp.common.lv.world.modified.insert((pos.x >> 4, pos.z >> 4));
                     }
                 }
+                LevelEvent::CreakingHeartRemoved { pos, creaking } => {
+                    self.creaking_heart_remove_protector(lp, (pos.x, pos.y, pos.z), creaking);
+                }
+                LevelEvent::SculkShriekerRemoved {
+                    pos,
+                    old,
+                    warning_level,
+                } => {
+                    self.shrieker_respond(lp, (pos.x, pos.y, pos.z), old, warning_level);
+                }
                 // A prime the mods refused is silent: no fuse sound, no game event.
                 LevelEvent::Sound { pos, ref sound, .. }
                     if self.server.tnt_refused == Some(pos)

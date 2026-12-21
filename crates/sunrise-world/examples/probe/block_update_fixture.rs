@@ -456,6 +456,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // Block updates place no templates.
                 LevelEvent::ContainerLootTable { .. } => {}
+                LevelEvent::CreakingHeartRemoved { .. } => {}
+                LevelEvent::SculkShriekerRemoved { .. } => {}
                 LevelEvent::FallingBlock { .. } => {
                     let _ = writeln!(result, "E minecraft:falling_block");
                 }

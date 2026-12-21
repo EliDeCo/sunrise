@@ -1234,11 +1234,18 @@ impl GameLevel<'_> {
             }
             return RemovingBlockEntity::Saved;
         }
-        // Sculk blocks and creaking hearts notice their removal on their own tick.
-        if matches!(
-            from.row(&self.world.block_entities, key),
-            Some(BlockEntity::Sculk(_) | BlockEntity::CreakingHeart(_))
-        ) {
+        // Sculk blocks notice their removal on their own tick.
+        if let Some(BlockEntity::Sculk(e)) = from.row(&self.world.block_entities, key) {
+            if side_effects
+                && e.kind == sunrise_level::sculk::SculkKind::Shrieker
+                && self.is_shrieking_shrieker(old)
+            {
+                self.events.push(LevelEvent::SculkShriekerRemoved {
+                    pos,
+                    old,
+                    warning_level: e.warning_level,
+                });
+            }
             return RemovingBlockEntity::OwnTick;
         }
         let generation = from.generation(&self.world.block_entities, key);
@@ -1389,9 +1396,17 @@ impl GameLevel<'_> {
                         );
                     }
                 }
+                PreRemove::CreakingHeart => {
+                    if let Some(BlockEntity::CreakingHeart(h)) =
+                        from.row_mut(&mut self.world.block_entities, key)
+                        && let Some(creaking) = h.creaking.take()
+                    {
+                        self.events
+                            .push(LevelEvent::CreakingHeartRemoved { pos, creaking });
+                    }
+                }
                 PreRemove::ShulkerBox
                 | PreRemove::SculkShrieker
-                | PreRemove::CreakingHeart
                 | PreRemove::Beacon
                 | PreRemove::Nothing => {}
             }
@@ -1568,11 +1583,41 @@ impl GameLevel<'_> {
                 sunrise_sim::save::decode_items(tag.get("Items"), slots)
             }
             PreRemove::Campfire => sunrise_sim::save::decode_items(tag.get("Items"), 4),
+            PreRemove::CreakingHeart => {
+                if let Some((_, BlockEntity::CreakingHeart(h))) =
+                    sunrise_sim::save::decode_block_entity(&tag)
+                    && let Some(creaking) = h.creaking
+                {
+                    self.events
+                        .push(LevelEvent::CreakingHeartRemoved { pos, creaking });
+                }
+                return;
+            }
+            PreRemove::SculkShrieker => {
+                if self.is_shrieking_shrieker(old)
+                    && let Some((_, BlockEntity::Sculk(e))) =
+                        sunrise_sim::save::decode_block_entity(&tag)
+                    && e.kind == sunrise_level::sculk::SculkKind::Shrieker
+                {
+                    self.events.push(LevelEvent::SculkShriekerRemoved {
+                        pos,
+                        old,
+                        warning_level: e.warning_level,
+                    });
+                }
+                return;
+            }
             _ => return,
         };
         for stack in items {
             self.drop_item_stack(pos, stack);
         }
+    }
+    fn is_shrieking_shrieker(&self, state: BlockStateId) -> bool {
+        self.registry
+            .state(state)
+            .and_then(|s| s.properties.get("shrieking"))
+            .is_some_and(|v| v == "true")
     }
     /// `Containers.dropItemStack` of one slot (an empty one still draws its spot).
     pub fn drop_item_stack(&mut self, pos: BlockPos, stack: Option<ItemStack>) {

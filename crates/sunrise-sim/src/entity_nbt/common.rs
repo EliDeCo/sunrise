@@ -30,27 +30,15 @@ pub fn entity_uuid(tag: &Tag) -> Option<[i32; 4]> {
 }
 /// [`entity_uuid`] for the `UUID` value itself.
 pub fn uuid_value(value: &Tag) -> Option<[i32; 4]> {
-    match value {
-        Tag::IntArray(v) if v.len() == 4 => Some([v[0], v[1], v[2], v[3]]),
-        Tag::ByteArray(v) if v.len() == 4 => Some([
-            i32::from(v[0] as i8),
-            i32::from(v[1] as i8),
-            i32::from(v[2] as i8),
-            i32::from(v[3] as i8),
-        ]),
-        Tag::LongArray(v) if v.len() == 4 => {
-            Some([v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32])
-        }
-        Tag::List(v) if v.len() == 4 => {
-            let int = |t: &Tag| match t {
-                Tag::Float(v) => Some(f32::from_bits(*v) as i32),
-                Tag::Double(v) => Some(f64::from_bits(*v) as i32),
-                other => number(Some(other)).map(|v| v as i32),
-            };
-            Some([int(&v[0])?, int(&v[1])?, int(&v[2])?, int(&v[3])?])
-        }
-        _ => None,
-    }
+    let (id, true) = sunrise_world::profile_codec::uuid_codec_nbt(value)? else {
+        return None;
+    };
+    Some([
+        (id >> 96) as i32,
+        (id >> 64) as i32,
+        (id >> 32) as i32,
+        id as i32,
+    ])
 }
 pub fn motion(tag: &Tag) -> Vec3 {
     read_doubles::<3>(tag.get("Motion")).map_or(Vec3::ZERO, |m| Vec3::new(m[0], m[1], m[2]))

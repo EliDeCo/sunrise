@@ -1482,8 +1482,9 @@ impl ChunkGenerator for VanillaTerrain {
                 // Placed data can lack its type (a brushable block's loot table
                 // alone); vanilla saves every pending block entity with its id,
                 // and skips one without when the chunk finishes.
-                if let Some(id) =
-                    crate::lan::chunks::block_entity_type(chunk.block_name(pos[0], pos[1], pos[2]))
+                let block = chunk.block_name(pos[0], pos[1], pos[2]);
+                if let Some(id) = crate::block_entity_types::type_for(block)
+                    .or_else(|| crate::lan::chunks::block_entity_type(block))
                 {
                     nbt.insert("id".into(), Tag::String(id.into()));
                 }
@@ -1652,6 +1653,62 @@ mod default_block_entity_tests {
             (2, 0),
             "a placed block entity is kept, not doubled"
         );
+    }
+
+    #[test]
+    fn chunk_finish_promotes_foreign_and_idless_suspicious_sand_as_brushable() {
+        let mut out = Chunk::empty(0, 0);
+        out.set(1, 64, 1, 1);
+        out.set(2, 64, 1, 1);
+        out.set(3, 64, 1, 1);
+        let mut kinds = vec![None; 2];
+        kinds[1] = Some("minecraft:brushable_block");
+        let Tag::Compound(foreign) = Tag::compound([
+            ("id", Tag::String("minecraft:chest".into())),
+            (
+                "LootTable",
+                Tag::String("minecraft:archaeology/desert_well".into()),
+            ),
+        ]) else {
+            unreachable!()
+        };
+        let Tag::Compound(idless) = Tag::compound([(
+            "LootTable",
+            Tag::String("minecraft:archaeology/desert_pyramid".into()),
+        )]) else {
+            unreachable!()
+        };
+        let pending = vec![([1, 64, 1], foreign), ([2, 64, 1], idless)];
+        let crate::structure_blocks::Promoted {
+            modelled,
+            pending_loot,
+            mut unmodelled,
+        } = crate::structure_blocks::promote(&pending, |_| "minecraft:suspicious_sand");
+        assert!(pending_loot.is_empty());
+        out.block_entities = modelled;
+        add_default_block_entities(&kinds, &mut out, &mut unmodelled);
+        assert!(unmodelled.is_empty());
+        assert_eq!(out.block_entities.len(), 3);
+        let brushable_at = |x: i32| {
+            let (_, entity) = out
+                .block_entities
+                .iter()
+                .find(|(pos, _)| *pos == (x, 64, 1))
+                .unwrap_or_else(|| panic!("missing block entity at x={x}"));
+            let crate::containers::BlockEntity::Brushable(brushable) = entity else {
+                panic!("expected Brushable at x={x}, got {entity:?}");
+            };
+            brushable
+        };
+        assert_eq!(
+            brushable_at(1).loot_table,
+            Some(Tag::String("minecraft:archaeology/desert_well".into()))
+        );
+        assert_eq!(
+            brushable_at(2).loot_table,
+            Some(Tag::String("minecraft:archaeology/desert_pyramid".into()))
+        );
+        assert_eq!(brushable_at(3).loot_table, None);
     }
 }
 

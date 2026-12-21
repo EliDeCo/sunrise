@@ -24,6 +24,18 @@ pub(in crate::game) fn sensor_signal(
     }
 }
 
+/// Derive block-entity `"id"` from the placed block state.
+fn with_block_entity_type(block: &str, nbt: &mut sunrise_core::nbt::Compound) {
+    use sunrise_core::nbt::Tag;
+    if let Some(declared) = sunrise_game_data::block_entity_types::type_for(block) {
+        nbt.insert("id".into(), Tag::String(declared.into()));
+        return;
+    }
+    if let Some(id) = sunrise_sim::lan::chunks::block_entity_type(block) {
+        nbt.insert("id".into(), Tag::String(id.into()));
+    }
+}
+
 impl LevelAccess for GameLevel<'_> {
     #[inline]
     fn infiniburn(&self) -> Option<&sunrise_world::level::data::BlockSet> {
@@ -1603,16 +1615,48 @@ impl LevelAccess for GameLevel<'_> {
             return;
         };
         let name = &block.name;
+        with_block_entity_type(name, &mut nbt);
         let tag = Tag::Compound(nbt);
-        let previous = self.world.block_entities.get(&(pos.x, pos.y, pos.z));
+        let key = (pos.x, pos.y, pos.z);
+        let previous = self.world.block_entities.get(&key);
+        let previous_present = previous.is_some();
+        let previous_fits = previous.is_some_and(|existing| existing.fits(name));
         if let Some((key, entity)) =
             sunrise_sim::save::decode_block_entity_replacing(&tag, name, previous)
         {
-            self.world.block_entities.insert(key, entity);
+            let needs_loot = sunrise_sim::save::randomizable_container(&entity, name)
+                && tag.get("LootTable").is_some();
+            if previous_present && !previous_fits {
+                self.world.forget_block_entity_source(key);
+            }
+            if matches!(entity, BlockEntity::Sculk(_)) || !previous_fits {
+                self.world.block_entities.replace(key, entity);
+            } else {
+                self.world.block_entities.insert(key, entity);
+            }
             self.notify_block_entity_load_additional(key);
-            if tag.get("LootTable").is_some() {
+            if needs_loot {
                 self.emit(LevelEvent::ContainerLootTable { pos, tag });
             }
+        }
+    }
+    #[inline]
+    fn ensure_default_block_entity(&mut self, pos: BlockPos) {
+        let key = (pos.x, pos.y, pos.z);
+        let state = self.world.block(pos.x, pos.y, pos.z);
+        let Some(block) = self.registry.state(state) else {
+            return;
+        };
+        let incompatible = match self.world.block_entities.get(&key) {
+            Some(existing) if existing.fits(&block.name) => return,
+            Some(_) => true,
+            None => false,
+        };
+        if let Some(entity) = self.new_block_entity_for_state(state) {
+            if incompatible {
+                self.world.forget_block_entity_source(key);
+            }
+            self.world.block_entities.replace(key, entity);
         }
     }
     #[inline]
@@ -1649,5 +1693,131 @@ impl LevelAccess for GameLevel<'_> {
         {
             sulfur.waiting_countdown = -1;
         }
+    }
+}
+
+#[cfg(test)]
+mod placed_block_entity_type_tests {
+    use super::*;
+    use sunrise_core::nbt::{Compound, Tag};
+    use sunrise_level::containers::BlockEntity;
+
+    /// Build loot-only processor NBT with coordinates and no `id`.
+    fn loot_only() -> Compound {
+        Compound::from([
+            (
+                "LootTable".into(),
+                Tag::String("minecraft:archaeology/desert_well".into()),
+            ),
+            ("x".into(), Tag::Int(1)),
+            ("y".into(), Tag::Int(64)),
+            ("z".into(), Tag::Int(2)),
+        ])
+    }
+
+    /// ID-less placed block entity NBT takes the placed block's own type and keeps its loot table.
+    #[test]
+    fn a_loot_only_placed_block_entity_takes_the_blocks_type_and_keeps_its_table() {
+        let mut nbt = loot_only();
+        with_block_entity_type("minecraft:suspicious_sand", &mut nbt);
+        assert_eq!(
+            nbt.get(&"id".into()),
+            Some(&Tag::String("minecraft:brushable_block".into()))
+        );
+        let (pos, entity) = sunrise_sim::save::decode_block_entity_for_block(
+            &Tag::Compound(nbt),
+            "minecraft:suspicious_sand",
+        )
+        .expect("the brushable block entity decodes");
+        assert_eq!(pos, (1, 64, 2));
+        let BlockEntity::Brushable(brushable) = entity else {
+            panic!("not a brushable block entity")
+        };
+        assert_eq!(
+            brushable.loot_table,
+            Some(Tag::String("minecraft:archaeology/desert_well".into()))
+        );
+    }
+
+    /// A foreign processor `id` is overwritten with the newly placed block's own entity type.
+    #[test]
+    fn a_mismatched_processor_id_is_overwritten_with_the_placed_blocks_type() {
+        let mut nbt = loot_only();
+        nbt.insert("id".into(), Tag::String("minecraft:chest".into()));
+        with_block_entity_type("minecraft:suspicious_sand", &mut nbt);
+        assert_eq!(
+            nbt.get(&"id".into()),
+            Some(&Tag::String("minecraft:brushable_block".into()))
+        );
+        let (pos, entity) = sunrise_sim::save::decode_block_entity_for_block(
+            &Tag::Compound(nbt),
+            "minecraft:suspicious_sand",
+        )
+        .expect("the brushable block entity decodes despite the foreign processor id");
+        assert_eq!(pos, (1, 64, 2));
+        let BlockEntity::Brushable(brushable) = entity else {
+            panic!("not a brushable block entity")
+        };
+        assert_eq!(
+            brushable.loot_table,
+            Some(Tag::String("minecraft:archaeology/desert_well".into()))
+        );
+    }
+
+    /// A block with no block entity gets no id and still refuses a foreign id.
+    #[test]
+    fn a_block_without_a_block_entity_gets_none() {
+        let mut nbt = loot_only();
+        with_block_entity_type("minecraft:stone", &mut nbt);
+        assert_eq!(nbt.get(&"id".into()), None);
+
+        let mut foreign = loot_only();
+        foreign.insert("id".into(), Tag::String("minecraft:chest".into()));
+        with_block_entity_type("minecraft:stone", &mut foreign);
+        assert!(
+            sunrise_sim::save::decode_block_entity_for_block(
+                &Tag::Compound(foreign),
+                "minecraft:stone",
+            )
+            .is_none()
+        );
+    }
+
+    /// Empty `clear`-modifier NBT decodes as the block's default brushable block entity.
+    #[test]
+    fn an_empty_placed_block_entity_decodes_as_default_brushable() {
+        let mut nbt = Compound::from([
+            ("x".into(), Tag::Int(1)),
+            ("y".into(), Tag::Int(64)),
+            ("z".into(), Tag::Int(2)),
+        ]);
+        with_block_entity_type("minecraft:suspicious_gravel", &mut nbt);
+        let (_, entity) = sunrise_sim::save::decode_block_entity_for_block(
+            &Tag::Compound(nbt),
+            "minecraft:suspicious_gravel",
+        )
+        .expect("the brushable block entity decodes");
+        let BlockEntity::Brushable(brushable) = entity else {
+            panic!("not a brushable block entity")
+        };
+        assert_eq!(brushable.loot_table, None);
+    }
+
+    /// Copper chests derive `minecraft:chest` even when processor NBT carries a foreign `id`.
+    #[test]
+    fn a_copper_chest_derives_chest_entity_type() {
+        let mut nbt = loot_only();
+        nbt.insert("id".into(), Tag::String("minecraft:brushable_block".into()));
+        with_block_entity_type("minecraft:waxed_oxidized_copper_chest", &mut nbt);
+        assert_eq!(
+            nbt.get(&"id".into()),
+            Some(&Tag::String("minecraft:chest".into()))
+        );
+        let (_, entity) = sunrise_sim::save::decode_block_entity_for_block(
+            &Tag::Compound(nbt),
+            "minecraft:waxed_oxidized_copper_chest",
+        )
+        .expect("copper chest decodes");
+        assert!(matches!(entity, BlockEntity::Chest(slots) if slots.len() == 27));
     }
 }

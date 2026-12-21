@@ -29,7 +29,10 @@ use sunrise_gameplay_common::game::transactions::{
 };
 use sunrise_items::items::ItemStack;
 use sunrise_level::{
-    block_entities::BlockEntityIdentity, chunk::ConnectionCell, fast_hash::FxHashSet, world::World,
+    block_entities::BlockEntityIdentity,
+    chunk::ConnectionCell,
+    fast_hash::FxHashSet,
+    world::{WatchedWrite, World},
 };
 use sunrise_mod_runtime::attachments::Holder;
 use sunrise_sim::{
@@ -402,6 +405,13 @@ fn reinstate(world: &mut World, pos: Pos, row: BlockEntity, generation: u64) {
     entities.insert(pos, row);
     entities.restore_generation(pos, generation);
     entities.reattach_retired(pos, generation);
+}
+
+fn block_entity_replaced(journal: &LevelJournal, world: &World, pos: Pos) -> bool {
+    journal
+        .block_entities
+        .get(&pos)
+        .is_some_and(|kept| kept.generation != world.block_entities.generation(&pos))
 }
 
 impl crate::game::ServerGame<'_> {
@@ -1893,7 +1903,7 @@ impl crate::game::ServerGame<'_> {
         for journal in journals.iter_mut() {
             runs.push(self.finalize_level(lp, journal));
         }
-        self.finalize_bulk_edits(lp, &mut frame.after);
+        self.finalize_bulk_edits(lp, journals, &mut frame.after);
         for (id, data) in std::mem::take(&mut frame.new_maps) {
             self.publish_map(id, data);
         }
@@ -2101,6 +2111,8 @@ impl crate::game::ServerGame<'_> {
             }
             let same = b.block(now) == b.block(was);
             let keeps = b.keeps_block_entity(was, now);
+            let mut retired_watch: Option<WatchedWrite> = None;
+            let watches = |id: u32| watched.get(id as usize).copied().unwrap_or(false);
             if same || (replay.replay_removal && keeps) {
                 if let Some(RemovedRow {
                     row, generation, ..
@@ -2108,13 +2120,58 @@ impl crate::game::ServerGame<'_> {
                 {
                     reinstate(world, pos, *row, generation);
                 }
-            } else if replay.replay_removal
-                && let Some(removed) = removed
-            {
-                run.detached.insert(pos, removed);
+            } else {
+                if now != was && (watches(was.0) || watches(now.0)) {
+                    if let Some(removed) = removed.as_ref() {
+                        retired_watch = Some(WatchedWrite::from_retiring(
+                            pos,
+                            was.0,
+                            now.0,
+                            watches(was.0),
+                            Some(&removed.row),
+                            Some(removed.generation),
+                        ));
+                    } else if let Some(kept_be) = journal.block_entities.get(&pos) {
+                        retired_watch = Some(WatchedWrite::from_retiring(
+                            pos,
+                            was.0,
+                            now.0,
+                            watches(was.0),
+                            kept_be.entity.as_ref(),
+                            kept_be.generation,
+                        ));
+                    }
+                }
+                if replay.replay_removal
+                    && let Some(removed) = removed
+                {
+                    run.detached.insert(pos, removed);
+                }
             }
             if now != was {
-                world.record_stored_write(pos, was, now, false, &watched);
+                let entity_old = if block_entity_replaced(journal, world, pos) {
+                    now
+                } else {
+                    was
+                };
+                if let Some(write) = retired_watch {
+                    let loaded = world.chunks.contains_key(&(pos.0 >> 4, pos.2 >> 4));
+                    world.record_stored_write_with_entity_old(
+                        pos,
+                        was,
+                        now,
+                        entity_old,
+                        false,
+                        &[],
+                    );
+                    if loaded {
+                        world.watched_writes.push(write);
+                    }
+                } else {
+                    world.record_stored_write_with_entity_old(
+                        pos, was, now, entity_old, false, &watched,
+                    );
+                }
             }
         }
         for at in journal.light_pending.drain(..) {
@@ -2135,10 +2192,11 @@ impl crate::game::ServerGame<'_> {
     fn finalize_bulk_edits(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
+        journals: &[Box<LevelJournal>],
         after: &mut [Tagged],
     ) {
         for tagged in after {
-            let (AfterAt::Level(key), After::BulkBlocks(publication, tracked, ..)) =
+            let (AfterAt::Level(key), After::BulkBlocks(publication, tracked, watched, _, steps)) =
                 (tagged.at, &mut tagged.after)
             else {
                 continue;
@@ -2148,11 +2206,16 @@ impl crate::game::ServerGame<'_> {
                 log::error!("Sunrise: a level left a transaction before its bulk edit committed");
                 continue;
             };
+            let journal = journals.iter().find(|journal| journal.key == key);
             crate::game::server_side::block_edits::record_bulk_edit(
                 &mut level.world,
-                &self.common.level_data,
                 std::mem::take(publication),
                 std::mem::take(tracked),
+                std::mem::take(watched),
+                steps,
+                |world, pos| {
+                    journal.is_some_and(|journal| block_entity_replaced(journal, world, pos))
+                },
             );
         }
     }
@@ -2209,7 +2272,7 @@ impl crate::game::ServerGame<'_> {
             After::Biome(column) if !run.biome_columns.insert(column) => {}
             After::ConnectionCell(pos, _) => self.publish_cell_once(lp, run, pos),
             After::Block(step) => self.publish_block_step(lp, run, step),
-            After::BulkBlocks(_, _, removed, steps) => {
+            After::BulkBlocks(_, _, _, removed, steps) => {
                 for (pos, step) in steps {
                     if step.clear_connection_group {
                         self.publish_cell_once(lp, run, pos);

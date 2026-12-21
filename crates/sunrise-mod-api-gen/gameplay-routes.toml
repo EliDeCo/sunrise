@@ -3664,6 +3664,7 @@ server = [
     "BlockEntitiesBackendMut::block_entity_set_loot_table",
     "BlockEntitiesBackendMut::block_entity_set_name",
     "BlockEntitiesBackendMut::block_entity_set_shapes",
+    "BlockEntitiesBackendMut::block_entity_set_ticking",
     "BlockEntitiesBackendMut::block_entity_sync",
     "BlockEntitiesBackendMut::block_entity_unpack_loot_table",
     "BlockEntitiesBackendMut::block_entity_watch_contents",
