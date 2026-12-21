@@ -351,17 +351,43 @@ class DynaRoutingTests(unittest.TestCase):
         self.assertEqual(route["env"]["EVENT"], "${{ github.event_name }}")
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", route["env"]["SAME_REPO"])
         self.assertIn("dyna_ci_route.sh", route["run"])
-        # verify is on dyna-xlarge only until sunrise#5839 brings sunrise-client's lib-test compile back under 12 GiB.
-        for name, label in (("verify", "dyna-xlarge"), ("verify-static", "dyna-medium")):
+        for name, label in (("lint", "dyna-large"), ("verify", "dyna-xlarge"), ("verify-static", "dyna-medium")):
             block = blocks[name]
             self.assertEqual(block["needs"], "changes")
-            self.assertIn(f"needs.changes.outputs.self_hosted == 'true' && '{label}'", block["runs-on"])
+            guard = " && needs.changes.outputs.trusted == 'true'" if name != "verify-static" else ""
+            self.assertIn(f"needs.changes.outputs.self_hosted == 'true'{guard} && '{label}'", block["runs-on"])
+            self.assertIn("needs.changes.outputs.hosted_label == 'boat-large' && 'boat-large' || 'ubuntu-latest'", block["runs-on"])
+            self.assertNotIn("startsWith(needs.changes.outputs.hosted_label, 'boat')", block["env"]["RUNNER_KIND"])
+            self.assertIn("needs.changes.outputs.hosted_label == 'boat-large' && 'boat' || 'github'", block["env"]["RUNNER_KIND"])
             self.assertNotIn("secrets.", json.dumps(block))
+        self.assertIn(
+            "needs.changes.outputs.self_hosted == 'true' && needs.changes.outputs.trusted == 'true' && 'dyna'",
+            blocks["verify"]["env"]["RUNNER_KIND"],
+        )
+        self.assertIn(
+            "needs.changes.outputs.self_hosted == 'true' && needs.changes.outputs.trusted == 'true' && 60 || 75",
+            blocks["verify"]["timeout-minutes"],
+        )
         self.assertNotIn("permissions", blocks["verify"])
+        verify_checkout = next(step for step in blocks["verify"]["steps"] if step.get("uses") == "actions/checkout@v4")
+        self.assertEqual(verify_checkout["with"]["persist-credentials"], "false")
         # verify-static only reads the pull request body: strictly read-only, no write privileges.
         self.assertEqual(blocks["verify-static"]["permissions"], {"contents": "read", "pull-requests": "read"})
         self.assertNotIn("pool-watch", blocks)
         self.assertEqual(gate["permissions"], {"contents": "read"})
+        self.assertEqual(gate["on"]["pull_request"]["types"], ["opened", "synchronize", "reopened", "ready_for_review"])
+        self.assertNotIn("edited", gate["on"]["pull_request"]["types"])
+        self.assertEqual(
+            blocks["changes"]["if"],
+            "github.event_name != 'schedule' && !inputs.prepare-output-check && "
+            "(github.event_name != 'pull_request' || !github.event.pull_request.draft)",
+        )
+        trusted_expr = blocks["changes"]["outputs"]["trusted"]
+        self.assertTrue(
+            trusted_expr.startswith("${{ (github.event_name == 'pull_request' && "),
+            trusted_expr,
+        )
+        self.assertLess(trusted_expr.index("github.event_name == 'pull_request'"), trusted_expr.index("steps.gate.outputs.trusted"))
 
     def test_split_jobs_are_independent_fail_closed_and_share_routing(self):
         blocks = workflow("dyna-ci.yml")["jobs"]
@@ -387,12 +413,16 @@ class DynaRoutingTests(unittest.TestCase):
         shared_runs_on = runtime["runs-on"]
         shared_runs_on = shared_runs_on.replace(
             "'ubuntu-latest') || ", "'ubuntu-latest') || needs.changes.outputs.trusted != 'true' && 'ubuntu-latest' || ", 1)
-        shared_runs_on = shared_runs_on.replace("needs.changes.outputs.self_hosted == 'true' && 'dyna-xlarge'",
-                                                "needs.changes.outputs.self_hosted == 'true' && 'dyna-medium'", 1)
+        shared_runs_on = shared_runs_on.replace(
+            "needs.changes.outputs.self_hosted == 'true' && needs.changes.outputs.trusted == 'true' && 'dyna-xlarge'",
+            "needs.changes.outputs.self_hosted == 'true' && 'dyna-medium'", 1)
         shared_runs_on = shared_runs_on.replace(
             "${{ ", "${{ needs.changes.outputs.heavy == 'false' && 'ubuntu-latest' || ", 1)
         self.assertEqual(static["runs-on"], shared_runs_on)
         shared_kind = runtime["env"]["RUNNER_KIND"].replace(
+            "needs.changes.outputs.self_hosted == 'true' && needs.changes.outputs.trusted == 'true' && 'dyna'",
+            "needs.changes.outputs.self_hosted == 'true' && 'dyna'", 1)
+        shared_kind = shared_kind.replace(
             "${{ ", "${{ needs.changes.outputs.trusted != 'true' && 'github' || ", 1)
         shared_kind = shared_kind.replace("${{ ", "${{ needs.changes.outputs.heavy == 'false' && 'github' || ", 1)
         self.assertEqual(static["env"]["RUNNER_KIND"], shared_kind)
@@ -589,7 +619,14 @@ class DynaRoutingTests(unittest.TestCase):
         self.assertNotIn("run: python3 tools/ci/test_stage_catalog.py", commands(workflow("dyna-ci.yml")["jobs"]["verify"]))
 
     def test_the_surface_report_runs_after_the_stage_build_on_pull_requests_and_dispatches(self):
-        verify = workflow("dyna-ci.yml")["jobs"]["verify"]
+        doc = workflow("dyna-ci.yml")
+        self.assertNotIn("branches", doc["on"]["pull_request"])
+        self.assertNotIn("branches-ignore", doc["on"]["pull_request"])
+        changes = doc["jobs"]["changes"]
+        gate = next(step for step in changes["steps"] if step.get("id") == "gate")
+        self.assertEqual(gate["env"]["BASE_REF"], "${{ github.base_ref }}")
+        self.assertEqual(changes["outputs"]["pr_base_ref"], "${{ steps.gate.outputs.pr_base_ref }}")
+        verify = doc["jobs"]["verify"]
         name = "Report the mod API surface change"
         names = [step.get("name") for step in verify["steps"]]
         self.assertEqual(names.count(name), 1)
@@ -597,10 +634,12 @@ class DynaRoutingTests(unittest.TestCase):
         self.assertEqual(step["run"], "python3 tools/ci/surface_report.py")
         self.assertIn("steps.stage.outcome == 'success'", step["if"])
         self.assertIn("github.event_name == 'pull_request' || inputs.pr != ''", step["if"])
-        self.assertEqual(step["env"]["EVENT"], "${{ github.event_name }}")
-        self.assertEqual(step["env"]["PR"], "${{ inputs.pr }}")
-        # The base is the checkout's own merge parent: the step reads no API.
+        self.assertEqual(step["env"], {
+            "EVENT": "${{ github.event_name }}",
+            "PR": "${{ inputs.pr }}",
+        })
         self.assertNotIn("GH_TOKEN", step["env"])
+        self.assertNotIn("BASE_REF", step["env"])
         self.assertNotIn("continue-on-error", step)
         # It needs the tool the stage build puts in SUNRISE_STAGE_TOOL.
         self.assertLess(names.index("Build the source stage generator (test profile)"), names.index(name))

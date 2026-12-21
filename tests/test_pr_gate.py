@@ -73,10 +73,22 @@ class GateTests(unittest.TestCase):
             for same, labels, branch, expected in cases:
                 with self.subTest(same=same, labels=labels, branch=branch):
                     result = pr_gate.outputs("pull_request", same, "", repository=REPO, labels=labels, head_ref=branch)
-                    self.assertEqual(result, {"heavy": expected, "pr_sha": "", "pr_merge": "", "trusted": ""})
+                    self.assertEqual(result, {"heavy": expected, "pr_sha": "", "pr_merge": "", "trusted": "",
+                                              "pr_base_ref": ""})
+            for base_ref in ("dev/26.3", "nightly/26.3", "release/26.3"):
+                for same in (True, False):
+                    with self.subTest(same=same, base_ref=base_ref):
+                        result = pr_gate.outputs("pull_request", same, "", repository=REPO, labels=[],
+                                                 head_ref="work", base_ref=base_ref)
+                        self.assertEqual(result, {"heavy": "true", "pr_sha": "", "pr_merge": "", "trusted": "",
+                                                  "pr_base_ref": ""})
+            main_pr = pr_gate.outputs("pull_request", True, "", repository=REPO, labels=[], head_ref="work",
+                                      base_ref="main")
+            self.assertEqual(main_pr, {"heavy": "false", "pr_sha": "", "pr_merge": "", "trusted": "",
+                                       "pr_base_ref": ""})
             for event in ("push", "schedule", "workflow_dispatch"):
                 self.assertEqual(pr_gate.outputs(event, False, "", repository=REPO),
-                                 {"heavy": "true", "pr_sha": "", "pr_merge": "", "trusted": ""})
+                                 {"heavy": "true", "pr_sha": "", "pr_merge": "", "trusted": "", "pr_base_ref": ""})
 
 
 class DispatchTests(unittest.TestCase):
@@ -126,9 +138,9 @@ class DispatchTests(unittest.TestCase):
                 return now
             return stdout.getvalue(), summary.read_text(encoding="utf-8"), now
 
-    def assert_selected(self, result, *, base=BASE, trusted="true", elapsed=0):
+    def assert_selected(self, result, *, base=BASE, trusted="true", base_ref="main", elapsed=0):
         output, summary, now = result
-        self.assertEqual(output, f"heavy=true\npr_sha={SHA}\npr_merge={MERGE}\ntrusted={trusted}\n")
+        self.assertEqual(output, f"heavy=true\npr_sha={SHA}\npr_merge={MERGE}\ntrusted={trusted}\npr_base_ref={base_ref}\n")
         self.assertEqual(summary, f"### Selected PR #{PR} test merge\n\n"
                                   f"- Tested base: `{base}`\n- Tested merge: `{MERGE}`\n- PR head: `{SHA}`\n")
         self.assertEqual(now, elapsed)
@@ -137,11 +149,11 @@ class DispatchTests(unittest.TestCase):
         self.assert_selected(self.replay([
             (PULL, pull(branch="release/26.3")), commit(MERGE, BASE, SHA),
             tip(BASE, branch="release/26.3", path="git/ref/heads/release%2F26.3"),
-        ]))
+        ]), base_ref="release/26.3")
         self.assert_selected(self.replay([
             (PULL, pull(head_repo="contributor/fork", head_ref="sync-upstream-7", labels=["rollup"])),
             commit(MERGE, BASE, SHA), tip(BASE),
-        ]), trusted="false")
+        ]), trusted="false", base_ref="main")
 
     def test_recorded_stale_mergeable_pr_is_refreshed_against_the_live_tip(self):
         # Run 45882409498: GitHub said mergeable=true even though the PR's .base.sha and the merge were behind.
@@ -242,7 +254,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(gate["run"], 'python3 tools/ci/pr_gate.py >> "$GITHUB_OUTPUT"')
         self.assertNotIn("continue-on-error", gate)
         self.assertEqual({name: value for name, value in changes["outputs"].items() if name.startswith("pr_")},
-                         {"pr_sha": "${{ steps.gate.outputs.pr_sha }}", "pr_merge": "${{ steps.gate.outputs.pr_merge }}"})
+                         {"pr_sha": "${{ steps.gate.outputs.pr_sha }}", "pr_merge": "${{ steps.gate.outputs.pr_merge }}",
+                          "pr_base_ref": "${{ steps.gate.outputs.pr_base_ref }}"})
         for name in ("lint", "verify", "verify-static"):
             with self.subTest(job=name):
                 steps = jobs[name]["steps"]
@@ -250,7 +263,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertGreater(steps.index(checkout), 0)
                 self.assertEqual(checkout["with"]["ref"], "${{ needs.changes.outputs.pr_merge }}")
                 self.assertNotIn("outputs.pr_sha", self.job(name))
-                # verify-static reads the live pull request body for the launcher mirror check: read scopes only.
+                # verify-static reads the PR body: strictly read-only; lint and verify inherit contents: read.
                 if name == "verify-static":
                     self.assertEqual(jobs[name]["permissions"], {"contents": "read", "pull-requests": "read"})
                 else:
@@ -281,37 +294,69 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIs(expression_value(save[1], {"event_name": event, "ref": ref}, inputs), expected)
 
     def test_no_fork_code_reaches_our_runners(self):
-        # The one trust decision: the gate's answer for a dispatched pull request, else the event's own repository.
-        self.assertIn(f"trusted: ${{{{ steps.gate.outputs.trusted || (({SAME_REPO}) && 'true' || 'false') }}}}",
-                      self.job("changes"))
+        # Native pull_request repo check runs first so fork steps.gate.outputs.trusted can never spoof trust.
+        expected = ("trusted: ${{ (github.event_name == 'pull_request' && "
+                    "(github.event.pull_request.head.repo.full_name == github.repository && 'true' || 'false')) "
+                    "|| steps.gate.outputs.trusted || 'true' }}")
+        self.assertIn(expected, self.job("changes"))
+        expr = expected.split("${{ ", 1)[1].removesuffix(" }}")
+        for event, head_repo, gate_trusted, want in (
+            ("pull_request", "contributor/fork", "true", "false"),
+            ("pull_request", REPO, "false", "true"),
+            ("workflow_dispatch", "", "false", "false"),
+            ("workflow_dispatch", "", "true", "true"),
+            ("push", "", "", "true"),
+        ):
+            with self.subTest(event=event, head_repo=head_repo, gate_trusted=gate_trusted):
+                names = {
+                    "github.event_name": event,
+                    "github.event.pull_request.head.repo.full_name": head_repo,
+                    "github.repository": REPO,
+                    "steps.gate.outputs.trusted": gate_trusted,
+                }
+                python = re.sub(r"[a-z]+(?:\.[A-Za-z_-]+)+", lambda m: repr(names[m[0]]), expr)
+                python = python.replace("&&", " and ").replace("||", " or ")
+                self.assertEqual(eval(python, {}), want)
         self.assertNotIn("github.event.pull_request.head.repo.full_name == github.repository) &&", self.job("lint"))
         for name in ("lint", "verify", "verify-static", "boat-watch"):
             body = self.job(name)
             if "head.repo.full_name" in body:
                 self.fail(f"{name} decides trust itself instead of needs.changes.outputs.trusted")
 
-    def runs_on(self, name, outputs, self_hosted_ci):
-        """Evaluates a job's runs-on expression with these changes outputs, the way Actions would."""
-        expression = re.search(r"^    runs-on: \$\{\{ (.*) \}\}$", self.job(name), re.M)[1]
+    def eval_job_expr(self, name, pattern, outputs, self_hosted_ci):
+        expression = re.search(pattern, self.job(name), re.M)[1]
         names = {"needs.changes.outputs." + key: value for key, value in outputs.items()}
         names |= {"vars.SELF_HOSTED_CI": self_hosted_ci, "inputs.github-fallback": False}
         python = re.sub(r"fromJSON\('([^']*)'\)", lambda m: repr(json.loads(m[1])), expression)
         python = re.sub(r"[a-z]+(?:\.[A-Za-z_-]+)+", lambda m: repr(names[m[0]]), python)
+        python = re.sub(r"startsWith\(([^,]+),\s*'([^']*)'\)", lambda m: f"({m[1]}.startswith({m[2]!r}))", python)
         python = python.replace("&&", " and ").replace("||", " or ").replace("!=", " != ")
         python = re.sub(r"!(?!=)", " not ", python)
         return eval(python, {})
 
+    def runs_on(self, name, outputs, self_hosted_ci):
+        """Evaluates a job's runs-on expression with these changes outputs, the way Actions would."""
+        return self.eval_job_expr(name, r"^    runs-on: \$\{\{ (.*) \}\}$", outputs, self_hosted_ci)
+
     def test_an_untrusted_head_never_gets_our_runners(self):
-        # A fork's dispatched pr: trusted is false and the runner script answers self_hosted=false.
+        # Test normal untrusted outputs, attacker hosted_label values, and inconsistent routing (self_hosted=true, trusted=false).
+        labels = ("dyna-xlarge", "dyna-large", "playsunrise-ci", "self-hosted", "boat", "boat-large", "")
         for name in ("lint", "verify", "verify-static"):
-            for rust, forced, label, pool in itertools.product(("true", "false"), ("true", "false"),
-                                                               ("", "boat"), ("all", "")):
+            for self_hosted, rust, forced, label, pool in itertools.product(
+                ("false", "true"), ("true", "false"), ("true", "false"), labels, ("all", ""),
+            ):
                 outputs = {"rust_required": rust, "forced_github": forced, "hosted_label": label,
-                           "self_hosted": "false", "trusted": "false", "heavy": "true"}
+                           "self_hosted": self_hosted, "trusted": "false", "heavy": "true"}
                 with self.subTest(job=name, outputs=outputs, pool=pool):
                     runner = self.runs_on(name, outputs, pool)
-                    # verify-static, one of a contributor's two checks, never waits on a paid pool either.
-                    self.assertIn(runner, ("ubuntu-latest",) if name == "verify-static" else ("ubuntu-latest", "boat"))
+                    want = "boat-large" if name != "verify-static" and rust == "true" and label == "boat-large" else "ubuntu-latest"
+                    self.assertIn(runner, ("ubuntu-latest",) if name == "verify-static" else ("ubuntu-latest", "boat-large"))
+                    self.assertEqual(runner, want)
+                    self.assertFalse(str(runner).startswith("dyna-"), runner)
+                    self.assertNotIn("playsunrise-ci", str(runner))
+                    kind = self.eval_job_expr(name, r"^      RUNNER_KIND: \$\{\{ (.*) \}\}$", outputs, pool)
+                    self.assertNotIn(kind, ("dyna", "other"), kind)
+                    self.assertEqual(kind, "boat" if name != "verify-static" and label == "boat-large" else "github")
         # The control: the same expressions do reach our runners for a trusted head.
         trusted = {"rust_required": "true", "forced_github": "false", "hosted_label": "",
                    "self_hosted": "true", "trusted": "true", "heavy": "true"}
