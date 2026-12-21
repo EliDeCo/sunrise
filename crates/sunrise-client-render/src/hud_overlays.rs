@@ -281,7 +281,10 @@ impl Titles {
     /// `setTitle`.
     pub fn set_title(&mut self, title: Text) {
         self.title = Some(title);
-        self.time = self.fade_in + self.stay + self.fade_out;
+        self.time = self
+            .fade_in
+            .wrapping_add(self.stay)
+            .wrapping_add(self.fade_out);
     }
     /// `setSubtitle`.
     pub fn set_subtitle(&mut self, subtitle: Text) {
@@ -299,7 +302,10 @@ impl Titles {
             self.fade_out = fade_out;
         }
         if self.time > 0 {
-            self.time = self.fade_in + self.stay + self.fade_out;
+            self.time = self
+                .fade_in
+                .wrapping_add(self.stay)
+                .wrapping_add(self.fade_out);
         }
     }
     /// `clearTitles`.
@@ -387,8 +393,12 @@ impl Titles {
         }
         let t = self.time as f32 - partial;
         let mut alpha = 255;
-        if self.time > self.fade_out + self.stay {
-            let time = (self.fade_in + self.stay + self.fade_out) as f32 - t;
+        if self.time > self.fade_out.wrapping_add(self.stay) {
+            let time = self
+                .fade_in
+                .wrapping_add(self.stay)
+                .wrapping_add(self.fade_out) as f32
+                - t;
             alpha = (time * 255.0 / self.fade_in as f32) as i32;
         }
         if self.time <= self.fade_out {
@@ -1714,6 +1724,22 @@ mod text_position_tests {
             _ => None,
         });
         assert_eq!(relative, Some(-4));
+    }
+
+    #[test]
+    fn title_times_wrap_without_panicking() {
+        let mut titles = Titles::default();
+        titles.set_times(i32::MAX, 10, 20);
+        titles.set_title(Text::literal("Hi"));
+        assert_eq!(titles.time, i32::MAX.wrapping_add(10).wrapping_add(20));
+
+        titles.set_times(10, 20, 30);
+        titles.set_title(Text::literal("Hi"));
+        titles.set_times(i32::MAX, i32::MAX, 5);
+        assert_eq!(titles.time, i32::MAX.wrapping_add(i32::MAX).wrapping_add(5));
+
+        titles.time = 10;
+        let _ = titles.title(320, 240, 0.0, &font(), 0);
     }
 }
 

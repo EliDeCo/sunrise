@@ -4,7 +4,11 @@
 use super::*;
 use crate::game::ServerGame;
 use std::sync::Arc;
-use sunrise_core::{nbt::Tag, position::ChunkPos};
+use sunrise_core::{
+    nbt::Tag,
+    position::ChunkPos,
+    prepared_test_support::{SERVER_INPUTS, WORLDGEN_INPUTS},
+};
 use sunrise_gameplay_common::game::{
     chat_common::ChatCommonGameExt1 as _,
     native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _,
@@ -570,4 +574,183 @@ mod mod_loot_types {
             );
         });
     }
+}
+
+/// Loot functions name a mod's component types, and a destroyed block's item carries its block entity's values.
+#[test]
+#[ignore = "daily"]
+fn a_destroyed_blocks_item_carries_a_mods_components() {
+    use crate::game::native_entity_refs::tests::run_fresh_cases;
+    use sunrise_core::nbt::Compound;
+    use sunrise_gameplay_common::game::mods::register_components;
+    use sunrise_level::containers::{BlockEntity, ModBlockEntity, ModBlockEntityFields};
+
+    // Component types are registered once per process.
+    if run_fresh_cases(
+        "game::server_side::spill::loot_context_tests::a_destroyed_blocks_item_carries_a_mods_components",
+        "SUNRISE_MOD_COMPONENT_LOOT_CHILD",
+        &["components"],
+    ) {
+        return;
+    }
+
+    struct Pots;
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Pots {
+        fn component_types(
+            &self,
+            _: &mod_api::RegistrationContext,
+            event: &mut mod_api::ComponentTypesEvent<'_>,
+        ) {
+            event.register("example:meal".into());
+            event.register("example:lid".into());
+        }
+    }
+    let prepared = crate::prepared_test_root::prepared_root(&[SERVER_INPUTS, WORLDGEN_INPUTS]);
+    mod_platform::testing::with_mods(
+        vec![mod_api::ModEntry::new("example", Box::new(Pots))].into(),
+        || register_components(&prepared),
+    )
+    .unwrap();
+
+    const SET: &str = r#"{"type":"minecraft:set_components",
+        "components":{"example:meal":{"from":"table"},"!example:lid":{}}}"#;
+    const HIDE: &str = r#"{"type":"minecraft:toggle_tooltips","toggles":{"example:meal":false}}"#;
+    let copy = |lists: &str| {
+        format!(r#"{{"type":"minecraft:copy_components","source":"block_entity"{lists}}}"#)
+    };
+    let with_meal = copy(r#","include":["minecraft:custom_name","example:meal"]"#);
+    let (held, set) = (Some("block"), Some("table"));
+    // The block, its table's functions, and where the drop's meal and lid come from.
+    let cases = [
+        ("barrel", with_meal.clone(), held, None),
+        (
+            "dropper",
+            copy(r#","exclude":["example:meal"]"#),
+            None,
+            held,
+        ),
+        ("dispenser", copy(""), held, held),
+        (
+            "hopper",
+            copy(r#","include":["example:meal","example:lid"],"exclude":["example:lid"]"#),
+            held,
+            None,
+        ),
+        // The copy puts both on the item first.
+        ("furnace", format!("{},{SET},{HIDE}", copy("")), set, None),
+        ("smoker", format!("{SET},{with_meal}"), held, None),
+    ];
+    let tables: Vec<_> = cases
+        .iter()
+        .map(|(block, functions, ..)| {
+            let table = format!(
+                r#"{{"type":"minecraft:block","pools":[{{"rolls":1,"entries":[
+                    {{"type":"minecraft:item","name":"minecraft:{block}","modifier":[{functions}]}}]}}]}}"#
+            );
+            (format!("minecraft/blocks/{block}"), table)
+        })
+        .collect();
+    let tables: Vec<_> = tables.iter().map(|(id, table)| (&**id, &**table)).collect();
+
+    with_tables_at(prepared, "mod-components", &tables, |game, lp| {
+        const AT: (i32, i32, i32) = (4, 100, 4);
+        let from = |source: Option<&str>| {
+            source.map(|source| Tag::compound([("from", Tag::String(source.into()))]))
+        };
+        let components =
+            Tag::compound(["example:meal", "example:lid"].map(|id| (id, from(held).unwrap())));
+        let carried = |stack: &ItemStack| {
+            let data = stack.data();
+            ["example:meal", "example:lid"].map(|id| data.and_then(|data| data.other(id)).cloned())
+        };
+        let destroy = |game: &mut ServerGame<'_>, lp: &mut crate::game::server_side::ServerTurn| {
+            let before = lp.common.lv.bodies.items.iter().len();
+            assert!(game.run_command(lp, "setblock 4 100 4 air destroy"));
+            game.flush_spill(lp);
+            let drops: Vec<_> = lp.common.lv.bodies.items.iter().skip(before).collect();
+            assert_eq!(drops.len(), 1);
+            drops[0].1.stack.clone()
+        };
+        // A mod's own block entity keeps its components in its saved compound.
+        let place_pot = |game: &mut ServerGame<'_>,
+                         lp: &mut crate::game::server_side::ServerTurn,
+                         block: &str| {
+            assert!(game.run_command(lp, &format!("setblock 4 100 4 {block}")));
+            let fields = ModBlockEntityFields {
+                nbt: Compound::from([("components".into(), components.clone())]),
+                ..Default::default()
+            };
+            let pot = ModBlockEntity::new("example:pot".into(), fields);
+            lp.common
+                .lv
+                .world
+                .block_entities
+                .insert(AT, BlockEntity::Mod(Box::new(pot)));
+        };
+        for (block, _, meal, lid) in &cases {
+            place_pot(game, lp, block);
+            let drop = destroy(game, lp);
+            assert_eq!(carried(&drop), [from(*meal), from(*lid)], "{block}");
+            let hidden = drop
+                .data()
+                .and_then(|data| data.other("minecraft:tooltip_display"))
+                .and_then(|display| display.get("hidden_components"));
+            let expected = Tag::List(vec![Tag::String("example:meal".into())]);
+            assert_eq!(
+                hidden,
+                (*block == "furnace").then_some(&expected),
+                "{block}"
+            );
+        }
+        // A player's break takes its own path to the same table.
+        place_pot(game, lp, "barrel");
+        let mut kept = Vec::new();
+        assert!(
+            game.player_break_block(lp, [AT.0, AT.1, AT.2], Some(&mut kept))
+                .unwrap()
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(carried(&kept[0]), [from(held), None]);
+
+        // A vanilla block entity loaded from a save that kept them.
+        assert!(game.run_command(lp, "setblock 4 100 4 barrel"));
+        let stored = Tag::compound([
+            ("id", Tag::String("minecraft:barrel".into())),
+            ("x", Tag::Int(AT.0)),
+            ("y", Tag::Int(AT.1)),
+            ("z", Tag::Int(AT.2)),
+            ("components", components.clone()),
+        ]);
+        lp.common
+            .lv
+            .world
+            .with_chunk_extras(AT, |extras| extras.block_entity_sources.push((AT, stored)));
+        assert_eq!(carried(&destroy(game, lp)), [from(held), None]);
+        // One without them drops a plain item.
+        assert!(game.run_command(lp, "setblock 4 100 4 barrel"));
+        assert_eq!(carried(&destroy(game, lp)), [None, None]);
+
+        // A name nobody registered still refuses the table, and so does a value NBT cannot hold.
+        let unknown = "no DataComponentType entry `example:nope`";
+        let too_long = format!(r#""{}""#, "x".repeat(65536));
+        for (function, reason) in [
+            (copy(r#","include":["example:nope"]"#), unknown),
+            (copy(r#","exclude":["example:nope"]"#), unknown),
+            (SET.replace("example:lid", "example:nope"), unknown),
+            (HIDE.replace("example:meal", "example:nope"), unknown),
+            (
+                SET.replace(r#"{"from":"table"}"#, &too_long),
+                "components.example:meal: invalid component value: ",
+            ),
+        ] {
+            let table = format!(
+                r#"{{"pools":[{{"rolls":1,"entries":[
+                    {{"type":"minecraft:item","name":"minecraft:barrel","modifier":{function}}}]}}]}}"#
+            );
+            let files = [("loot_table/test:nope".to_owned(), vec![table.into_bytes()])];
+            let error = game.install_test_loot_overlay(&files).err().expect(reason);
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    });
 }

@@ -144,6 +144,11 @@ impl ClientGame<'_> {
         )
     }
 
+    /// Open server dialog content, or `None` (including on the waiting screen); no phase gate.
+    pub(in crate::game) fn open_dialog_content(&self) -> Option<&Dialog> {
+        self.client.dialogs.0.open.as_ref().map(|open| &open.dialog)
+    }
+
     /// Whether a dialog screen takes the input.
     pub fn dialog_open(&self) -> bool {
         let d = &self.client.dialogs.0;

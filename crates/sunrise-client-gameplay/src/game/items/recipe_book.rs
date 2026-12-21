@@ -112,6 +112,8 @@ pub struct RecipeUi {
     /// The client's copy of the known recipes (`ClientRecipeBook`), its order deciding the buttons'.
     pub(in crate::game) client: ClientBook,
     pub(in crate::game) client_version: u64,
+    /// Pending `recipe_book_changed` awaiting the local player so `known_recipes` sees the new numbering.
+    pub(in crate::game) book_changed_pending: bool,
     /// The entries a server's packets carried, by display id: the book is
     /// made with them over its own (`Book::use_server_entries`).
     pub(in crate::game) server_entries:
@@ -576,8 +578,21 @@ impl crate::game::ClientGame<'_> {
         let ui = &mut self.client.recipe_ui.0;
         ui.client.clear();
         ui.client_version += 1;
+        ui.book_changed_pending = false;
         ui.server_entries.clear();
         ui.last_clicked = None;
+    }
+    /// Fires `native_recipe_book_changed` once the player exists, coalescing pre-spawn updates.
+    pub(in crate::game::client_side) fn recipe_book_changed_now(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+    ) {
+        if lp.common.pl.player.is_some()
+            && std::mem::take(&mut self.client.recipe_ui.0.book_changed_pending)
+            && mod_api::__private::enabled_listened(mod_api::HookId::RecipeBookChanged)
+        {
+            self.native_recipe_book_changed(lp);
+        }
     }
     /// Resolves server recipe-display names from the connection's registries; a
     /// tag's items are the ones the client knows for it (the server's tags are
@@ -2160,10 +2175,15 @@ impl crate::game::ClientGame<'_> {
             self.client.recipe_ui.0.book = Some(book);
         }
         self.recipe_toast(lp, &toast);
+        if mod_api::__private::enabled_listened(mod_api::HookId::RecipeBookChanged) {
+            self.client.recipe_ui.0.book_changed_pending = true;
+            self.recipe_book_changed_now(lp);
+        }
     }
     /// ClientboundRecipeBookRemovePacket.
     pub(in crate::game::client_side) fn remote_recipe_book_remove(
         &mut self,
+        lp: &mut crate::game::ClientTurn,
         p: sunrise_protocol::packets::recipes::RecipeBookRemove,
     ) {
         for id in p.ids {
@@ -2174,6 +2194,10 @@ impl crate::game::ClientGame<'_> {
             }
         }
         self.client.recipe_ui.0.client_version += 1;
+        if mod_api::__private::enabled_listened(mod_api::HookId::RecipeBookChanged) {
+            self.client.recipe_ui.0.book_changed_pending = true;
+            self.recipe_book_changed_now(lp);
+        }
     }
     /// ClientboundRecipeBookSettingsPacket: each book's open and filter flags.
     pub(in crate::game::client_side) fn remote_recipe_book_settings(

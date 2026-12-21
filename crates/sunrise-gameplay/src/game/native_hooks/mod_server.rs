@@ -859,7 +859,7 @@ impl crate::game::ServerGame<'_> {
         }
         out
     }
-    /// The acting player's hit landed on the mob `key` names, holding `stack`.
+    /// The acting player's hit landed on the mob or Ender Dragon `key` names, holding `stack`.
     pub(in crate::game) fn native_hurt_enemy_event(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -870,15 +870,21 @@ impl crate::game::ServerGame<'_> {
             return;
         }
         let lv = &lp.common.lv;
-        let (Some(mob), Some(base)) = (lv.bodies.mobs.get(key), lv.store.base(key)) else {
+        let Some(base) = lv.store.base(key) else {
             return;
         };
         let entity = base.id.get();
         // MobTypes retains the canonical registry id for vanilla and content types alike.
-        let kind = mob.kind.clone();
+        let kind = if let Some(mob) = lv.bodies.mobs.get(key) {
+            mob.kind.id.clone()
+        } else if lv.bodies.dragons.contains(key) {
+            "minecraft:ender_dragon".into()
+        } else {
+            return;
+        };
         sunrise_gameplay_common::game::api_values::with_stack_view(Some(stack), |view| {
             if let Some(view) = view {
-                self.native_hurt_enemy(lp, view, entity, &kind.id);
+                self.native_hurt_enemy(lp, view, entity, &kind);
             }
         });
     }

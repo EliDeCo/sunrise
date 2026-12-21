@@ -887,6 +887,10 @@ impl crate::game::ClientGame<'_> {
     ) {
         self.fire_recipes_received(lp, recipe_types);
     }
+    /// Fires after an applied recipe book update once the player exists; re-query `known_recipes` and `recipe_book_ids`.
+    pub(in crate::game) fn native_recipe_book_changed(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.fire_recipe_book_changed(lp);
+    }
     /// The client's own commands (`RegisterClientCommandsEvent`), which
     /// `native_command` runs: push a `mod_api::Command` per usage. Asked when a
     /// connection starts and again when the server sends its own tree, so the

@@ -9,7 +9,10 @@ use crate::rows::BlockRow;
 use serde_json::Value;
 use std::fmt;
 use std::sync::Arc;
-use sunrise_core::{identifier::Identifier, nbt::Compound};
+use sunrise_core::{
+    identifier::Identifier,
+    nbt::{Compound, Tag},
+};
 
 macro_rules! arena_ids {
     ($($(#[$doc:meta])* $name:ident),+ $(,)?) => {$(
@@ -324,6 +327,16 @@ pub enum ListOp {
 pub struct StandAlone<T> {
     pub values: Box<[T]>,
     pub operation: ListOp,
+}
+
+/// One entry of a `DataComponentPatch`.
+#[derive(Debug)]
+pub enum ComponentEdit {
+    Remove,
+    /// A vanilla type's value, read when the function runs.
+    Vanilla(Value),
+    /// A mod's type takes any NBT, so its value is read and checked when the table binds.
+    Mod(Tag),
 }
 
 /// `IntRangePredicate`: a bare provider is a point, an object is a line with optional bounds.

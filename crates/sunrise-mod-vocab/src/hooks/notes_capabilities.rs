@@ -307,7 +307,7 @@ pub trait Notes {
   (`DiodeBlock.updateNeighborsInFront`). Both act on the level in place and are refused elsewhere.
 
 - Item behaviour, on the server for every player: `hurt_enemy` hears a player's hit land on a mob with the
-  held stack, `inventory_tick` runs each tick, on the `ItemPart`s of every stack a player carries (armour and off hand included), and
+  held stack (a hit on an Ender Dragon part as a hit on the dragon), `inventory_tick` runs each tick, on the `ItemPart`s of every stack a player carries (armour and off hand included), and
   the stack is the place `ItemPlace::PlayerSlot { player, slot }`, read and written as any item place, and
   `living_equipment_change` hears an equipment slot take a different stack.
 

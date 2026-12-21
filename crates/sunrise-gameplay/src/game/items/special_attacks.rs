@@ -68,6 +68,19 @@ impl crate::game::ServerGame<'_> {
                 None,
             );
             self.remember_player_target(lp, None);
+            // Player.itemAttackInteraction hands hurtEnemy the part's parentMob before post-attack enchantments.
+            let dragon_hit = if id >= sunrise_gameplay_common::game::dragon_common::SPECIAL
+                && let Some(stack) = self.common.held(&lp.common)
+                && mod_api::__private::item_listens(mod_api::HookId::HurtEnemy, &stack.item)
+                && let Some((key, _)) = lp.common.lv.bodies.dragons.iter().next()
+            {
+                Some((stack.clone(), key))
+            } else {
+                None
+            };
+            if let Some((stack, key)) = dragon_hit {
+                self.native_hurt_enemy_event(lp, &stack, key);
+            }
             self.post_attack_dragon_burst(lp);
             self.special_attack_slowdown(lp, knockback);
             self.special_attack_exhaustion(lp);

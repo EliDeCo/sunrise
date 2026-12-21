@@ -226,6 +226,13 @@ impl crate::game::ClientGame<'_> {
         Ok(Some(bars))
     }
 
+    /// The open server dialog in sent order (including during configuration), or `None` when none is open; unconvertible text errors rather than falling back to plain words.
+    pub(in crate::game) fn native_client_dialog_view(
+        &self,
+    ) -> Result<Option<mod_api::ClientDialogView>, ClientSessionReadError> {
+        self.open_dialog_content().map(dialog_view).transpose()
+    }
+
     pub(in crate::game) fn native_local_status(&self, player: PlayerRef) -> Option<()> {
         self.native_session()?;
         (PlayerIdentityGameExt1::local_player(self)? == player).then_some(())
@@ -393,6 +400,68 @@ fn player_skins(skins: &[(u128, String, bool)]) -> mod_api::ClientPlayerSkins {
     mod_api::ClientPlayerSkins::new(entries)
 }
 
+/// Projects the open dialog into a `ClientDialogView` (title, body, inputs, and button labels in sent order, excluding current input values).
+fn dialog_view(
+    dialog: &sunrise_sim::dialog::Dialog,
+) -> Result<mod_api::ClientDialogView, ClientSessionReadError> {
+    use sunrise_sim::dialog::{Body, Control};
+    let text = |text: &sunrise_game_data::text::Text| text.try_into_api();
+    let body = dialog
+        .body
+        .iter()
+        .map(|entry| match entry {
+            Body::Message { contents, .. } => {
+                Ok(mod_api::ClientDialogBody::Message(text(contents)?))
+            }
+            Body::Item { description, .. } => Ok(mod_api::ClientDialogBody::Item {
+                description: description
+                    .as_ref()
+                    .map(|(contents, _)| text(contents))
+                    .transpose()?,
+            }),
+        })
+        .collect::<Result<Vec<_>, ClientSessionReadError>>()?;
+    let inputs = dialog
+        .inputs
+        .iter()
+        .map(|input| {
+            let (label, kind) = match &input.control {
+                Control::Text {
+                    label, multiline, ..
+                } => (
+                    label,
+                    mod_api::ClientDialogInputKind::Text {
+                        multiline: multiline.is_some(),
+                    },
+                ),
+                Control::Boolean { label, .. } => (label, mod_api::ClientDialogInputKind::Boolean),
+                Control::SingleOption { label, .. } => {
+                    (label, mod_api::ClientDialogInputKind::SingleOption)
+                }
+                Control::NumberRange { label, .. } => {
+                    (label, mod_api::ClientDialogInputKind::NumberRange)
+                }
+            };
+            Ok(mod_api::ClientDialogInput::new(
+                input.key.clone(),
+                text(label)?,
+                kind,
+            ))
+        })
+        .collect::<Result<Vec<_>, ClientSessionReadError>>()?;
+    let buttons = dialog
+        .buttons()
+        .into_iter()
+        .map(|button| text(&button.label).map_err(ClientSessionReadError::from))
+        .collect::<Result<Vec<_>, ClientSessionReadError>>()?;
+    Ok(mod_api::ClientDialogView::new(
+        text(&dialog.title)?,
+        body,
+        inputs,
+        buttons,
+    ))
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests {
     #[cfg(test)]
@@ -419,6 +488,108 @@ pub mod tests {
             .iter()
             .map(plain)
             .fold(own.to_owned(), |all, c| all + &c)
+    }
+
+    /// Verifies `dialog_view` preserves title, body, input kinds, and button order without exposing current values.
+    #[cfg(test)]
+    #[test]
+    fn the_dialog_view_reads_content_in_sent_order() {
+        use sunrise_sim::dialog::{AfterAction, Body, Button, Control, Dialog, Input, Kind};
+        let lit = |s: &str| sunrise_game_data::text::Text::literal(s.to_owned());
+        let button = |label: &str| Button {
+            label: lit(label),
+            tooltip: None,
+            width: 150,
+            action: None,
+        };
+        let dialog = Dialog {
+            kind: Kind::MultiAction {
+                actions: vec![button("Register")],
+                exit: Some(button("Leave")),
+                columns: std::num::NonZeroUsize::new(1).unwrap(),
+            },
+            title: lit("Register"),
+            external_title: None,
+            can_close_with_escape: false,
+            pause: true,
+            after_action: AfterAction::WaitForResponse,
+            body: vec![
+                Body::Message {
+                    contents: lit("Create your account"),
+                    width: 200,
+                },
+                Body::Item {
+                    item: Tag::Compound(Default::default()),
+                    description: Some((lit("A key"), 100)),
+                    show_decorations: true,
+                    show_tooltip: true,
+                    width: 16,
+                    height: 16,
+                },
+            ],
+            inputs: vec![
+                Input {
+                    key: "password".into(),
+                    control: Control::Text {
+                        width: 200,
+                        label: lit("Password"),
+                        label_visible: true,
+                        initial: "secret".into(),
+                        max_length: 64,
+                        multiline: None,
+                    },
+                },
+                Input {
+                    key: "notes".into(),
+                    control: Control::Text {
+                        width: 200,
+                        label: lit("Notes"),
+                        label_visible: true,
+                        initial: String::new(),
+                        max_length: 64,
+                        multiline: Some((None, None)),
+                    },
+                },
+                Input {
+                    key: "agree".into(),
+                    control: Control::Boolean {
+                        label: lit("Agree"),
+                        initial: false,
+                        on_true: "true".into(),
+                        on_false: "false".into(),
+                    },
+                },
+            ],
+        };
+        let view = dialog_view(&dialog).unwrap();
+        assert_eq!(plain(&view.title), "Register");
+        assert_eq!(view.body.len(), 2);
+        match &view.body[0] {
+            mod_api::ClientDialogBody::Message(text) => {
+                assert_eq!(plain(text), "Create your account");
+            }
+            other => panic!("message body expected, got {other:?}"),
+        }
+        match &view.body[1] {
+            mod_api::ClientDialogBody::Item { description } => {
+                assert_eq!(plain(description.as_ref().unwrap()), "A key");
+            }
+            other => panic!("item body expected, got {other:?}"),
+        }
+        let keys: Vec<&str> = view.inputs.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["password", "notes", "agree"]);
+        assert_eq!(plain(&view.inputs[0].label), "Password");
+        assert_eq!(
+            view.inputs[0].kind,
+            mod_api::ClientDialogInputKind::Text { multiline: false }
+        );
+        assert_eq!(
+            view.inputs[1].kind,
+            mod_api::ClientDialogInputKind::Text { multiline: true }
+        );
+        assert_eq!(view.inputs[2].kind, mod_api::ClientDialogInputKind::Boolean);
+        let buttons: Vec<String> = view.buttons.iter().map(plain).collect();
+        assert_eq!(buttons, ["Register", "Leave"]);
     }
 
     /// The Tab overlay's borrowed rows, order, cap and rich names.

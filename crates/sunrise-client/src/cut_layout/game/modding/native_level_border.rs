@@ -278,6 +278,42 @@ mod tests {
                     assert_eq!((parked.damage_per_block, parked.safe_zone), (-0.5, -3.0));
                     assert_eq!((parked.warning_distance, parked.warning_time), (-1, -2));
                     assert_eq!(
+                        overworld.world_border_damage(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }
+                        ),
+                        Some((2.0, 3.0))
+                    );
+                    assert_eq!(
+                        overworld.world_border_warning(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }
+                        ),
+                        Some((8, 40))
+                    );
+                    assert_eq!(
+                        nether.world_border_damage(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }
+                        ),
+                        Some((-0.5, -3.0))
+                    );
+                    assert_eq!(
+                        nether.world_border_warning(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }
+                        ),
+                        Some((-1, -2))
+                    );
+                    assert_eq!(
+                        stale.world_border_damage(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }
+                        ),
+                        None
+                    );
+                    assert_eq!(
+                        unopened.world_border_warning(
+                            &sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp: &*lp }
+                        ),
+                        None
+                    );
+                    assert_eq!(
                         *heard.lock().unwrap(),
                         [
                             Notice::Start(overworld, None),

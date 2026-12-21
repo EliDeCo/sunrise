@@ -608,9 +608,18 @@ fn client_merchant_offers_follow_the_open_menu() {
                     ),
                     Ok(Some(vec![]))
                 );
+                assert_eq!(
+                    menu.selected_trade(&sunrise_client_gameplay::game::client_side::ClientAtRef {
+                        g: game,
+                        lp: &*lp
+                    }),
+                    None,
+                    "no offers yet, nothing selected"
+                );
                 let player = menu.fields().player;
+                let foreign_record = mod_api::PlayerRecord::new(player.record().get() + 1).unwrap();
                 let foreign = mod_api::__private::game::menu_ref(
-                    mod_api::__private::game::player_ref(player.epoch(), player.record(), 99),
+                    mod_api::__private::game::player_ref(player.epoch(), foreign_record, 99),
                     window,
                     menu.fields().generation,
                 );
@@ -700,6 +709,41 @@ fn client_merchant_offers_follow_the_open_menu() {
                 assert_eq!(exhausted.result.item(), item("minecraft:book"));
                 assert!(exhausted.cost_b.is_none());
                 assert!(exhausted.out_of_stock());
+
+                // Starts on offer 0; selecting moves the hint, while out-of-range indices and foreign handles are no-ops.
+                macro_rules! at_ref {
+                    () => {
+                        sunrise_client_gameplay::game::client_side::ClientAtRef {
+                            g: game,
+                            lp: &*lp,
+                        }
+                    };
+                }
+                assert_eq!(menu.selected_trade(&at_ref!()), Some(0));
+                assert_eq!(foreign.selected_trade(&at_ref!()), None);
+                assert!(menu.select_trade(
+                    &mut sunrise_client_gameplay::game::client_side::ClientAt {
+                        g: game,
+                        lp: &mut *lp,
+                    },
+                    1,
+                ));
+                assert_eq!(menu.selected_trade(&at_ref!()), Some(1));
+                assert!(!menu.select_trade(
+                    &mut sunrise_client_gameplay::game::client_side::ClientAt {
+                        g: game,
+                        lp: &mut *lp,
+                    },
+                    2,
+                ));
+                assert!(!foreign.select_trade(
+                    &mut sunrise_client_gameplay::game::client_side::ClientAt {
+                        g: game,
+                        lp: &mut *lp,
+                    },
+                    0,
+                ));
+                assert_eq!(menu.selected_trade(&at_ref!()), Some(1));
 
                 // The server may reuse the window id, but not the handle's generation.
                 game.remote_open_merchant(lp, window, String::new(), Text::literal("Merchant"));

@@ -406,7 +406,9 @@ same setters as `/worldborder`, without the command's range and no-change checks
   change from the current size.
 - `level.set_world_border_damage(host, per_block, safe_zone)` accepts signed,
   finite damage settings. `level.set_world_border_warning(host, blocks, ticks)`
-  accepts signed warning settings.
+  accepts signed warning settings. `level.world_border_damage(host)` reads
+  `(per_block, safe_zone)` and `level.world_border_warning(host)` reads
+  `(blocks, ticks)`, each `None` for a stale or closed level.
 
 For example, request a border of 256 blocks over 200 ticks in the level a
 `LevelRef` names:

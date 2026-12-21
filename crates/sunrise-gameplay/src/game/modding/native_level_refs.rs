@@ -304,25 +304,50 @@ impl<'g> ServerGame<'g> {
     }
 
     /// The border of a resident server level, through the handle's lifetime check.
+    fn level_border<'a>(
+        &'a self,
+        lp: &'a crate::game::server_side::ServerTurn,
+        level: LevelRef,
+    ) -> Option<&'a sunrise_level::worldborder::WorldBorder> {
+        self.native_level_world(lp, level)?;
+        if level.dimension() == lp.common.lv.dim().key() {
+            Some(&lp.common.lv.border)
+        } else {
+            Some(
+                &self
+                    .server
+                    .levels
+                    .0
+                    .home_of(level.dimension_id())?
+                    .common
+                    .border,
+            )
+        }
+    }
     pub(in crate::game) fn level_world_border(
         &self,
         lp: &crate::game::server_side::ServerTurn,
         level: LevelRef,
     ) -> Option<[f64; 4]> {
-        self.native_level_world(lp, level)?;
-        if level.dimension() == lp.common.lv.dim().key() {
-            Some(lp.common.lv.border.bounds())
-        } else {
-            Some(
-                self.server
-                    .levels
-                    .0
-                    .home_of(level.dimension_id())?
-                    .common
-                    .border
-                    .bounds(),
-            )
-        }
+        Some(self.level_border(lp, level)?.bounds())
+    }
+    /// `WorldBorder.getDamagePerBlock` and `getSafeZone` of a resident server level.
+    pub(in crate::game) fn level_world_border_damage(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        level: LevelRef,
+    ) -> Option<(f64, f64)> {
+        let border = self.level_border(lp, level)?;
+        Some((border.damage_per_block, border.safe_zone))
+    }
+    /// `WorldBorder.getWarningBlocks` and `getWarningTime` of a resident server level.
+    pub(in crate::game) fn level_world_border_warning(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        level: LevelRef,
+    ) -> Option<(i32, i32)> {
+        let border = self.level_border(lp, level)?;
+        Some((border.warning_distance, border.warning_time))
     }
     /// Whether this chunk is loaded; false on a client or for a stale handle.
     pub fn chunk_loaded(&self, lp: &crate::game::server_side::ServerTurn, chunk: ChunkRef) -> bool {

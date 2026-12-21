@@ -128,6 +128,10 @@ pub trait ClientSession {
     fn client_boss_bars(&self) -> Result<Option<Vec<ClientBossBarEntry>>, ClientSessionReadError> {
         Err(ClientSessionReadError::Unavailable)
     }
+    /// The open server dialog's title, body, input metadata (never current values), and button labels in sent order, including during configuration; `Ok(None)` when none is open, read-only. Side: client.
+    fn client_dialog_view(&self) -> Result<Option<ClientDialogView>, ClientSessionReadError> {
+        Err(ClientSessionReadError::Unavailable)
+    }
 }
 /// The commands service, reached through its host.
 pub trait Commands {

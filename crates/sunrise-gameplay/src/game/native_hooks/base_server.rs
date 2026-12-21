@@ -681,11 +681,7 @@ impl crate::game::ServerGame<'_> {
     ) {
         self.fire_hopper_inventory_search(lp, hopper, container, entity);
     }
-    /// A player's hit landed on the mob `entity` of type `kind`
-    /// (`minecraft:zombie`), holding `stack`: where `Item.hurtEnemy` is called,
-    /// before the post-attack enchantments and the weapon's wear. It only
-    /// hears. Another player as the target isn't told yet. Server-side, for
-    /// every player of the world (the helpers read the acting one).
+    /// Server-side listener for every player fired after a hit lands on mob `entity` (`kind`) holding `stack` (before post-attack enchantments/wear); Ender Dragon part hits report the dragon (`minecraft:ender_dragon`, `parentMob`), and player targets are omitted.
     pub(in crate::game) fn native_hurt_enemy(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
