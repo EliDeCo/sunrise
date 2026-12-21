@@ -174,7 +174,7 @@ impl crate::game::ServerGame<'_> {
             &overlay,
             self.common.res.item_defaults(),
             &self.common.health_resources.damage,
-            &self.items().ordered_tags(),
+            &loot_bound_tags(self.items(), None),
         )
         .and_then(|candidate| {
             candidate.prepare(
@@ -873,12 +873,18 @@ impl crate::game::ServerGame<'_> {
         let providers = Providers::load_with(root, &overlay);
         // Visit independently readable registries before consuming any result.
         // One rejected winner must not hide the other entries' diagnostics.
+        // `install_items` below has not run yet, so this candidate's own enchantment tags
+        // are still unbound: bind them here against the admitted entries (mods' included),
+        // as `bind_world_registry_tags` does for `items` afterwards.
+        let enchantment_tags =
+            bind_loot_enchantment_tags(root, &tag_files, packed_registry_definitions.entries());
+        let loot_tags = loot_bound_tags(&items, enchantment_tags.as_ref().ok());
         let loot = sunrise_world::loot::LootData::load_candidate_with_damage(
             root,
             &overlay,
             self.common.res.core.item_data.defaults(),
             &health.damage,
-            &items.ordered_tags(),
+            &loot_tags,
         );
         let install_items_result = packed_registry_definitions.install_items(
             &mut items,
@@ -923,6 +929,7 @@ impl crate::game::ServerGame<'_> {
             packed_admission.err(),
             providers.as_ref().err().cloned(),
             install_items_result.err().map(|error| error.to_string()),
+            enchantment_tags.as_ref().err().map(ToString::to_string),
             transformers.as_ref().err().cloned(),
             conditions.check_errors().err(),
             loot.as_ref().err().map(ToString::to_string),
@@ -1280,6 +1287,37 @@ pub(in crate::game) fn bind_tag_generation(
     Ok(generation)
 }
 
+/// The tag tables a loot load binds against: the items' own, plus the enchantment tags once
+/// they are bound (a mod's enchantments sit in them; the loader's file scan cannot see them).
+pub(super) fn loot_bound_tags<'a>(
+    items: &'a Items,
+    enchantment_override: Option<&'a sunrise_world::loot::RegistryTags>,
+) -> Vec<(&'static str, &'a sunrise_world::loot::RegistryTags)> {
+    let mut tags = items.ordered_tags().to_vec();
+    if let Some(enchantments) = enchantment_override {
+        tags.push(("enchantment", enchantments));
+    } else if items.tags_loaded(sunrise_items::items::TagRegistry::Enchantment) {
+        tags.push(("enchantment", &items.enchantment_tag_order));
+    }
+    tags
+}
+
+/// Bind the `enchantment` tag stack against the registry entries a load admits, mods' included.
+/// A reload runs the loot loader before `install_items`, so its items hold no such tags yet.
+pub(super) fn bind_loot_enchantment_tags(
+    root: &std::path::Path,
+    tag_files: &sunrise_world::loot::PackOverlay<'_>,
+    entries: impl IntoIterator<Item = (&'static str, String, bool)>,
+) -> std::io::Result<sunrise_world::loot::RegistryTags> {
+    // LOOKUP
+    let admitted: sunrise_core::fast_hash::FxHashSet<String> = entries
+        .into_iter()
+        .filter(|(registry, _, admitted)| *admitted && *registry == "minecraft:enchantment")
+        .map(|(_, id, _)| id)
+        .collect();
+    sunrise_world::tag_layers::load(root, "enchantment", tag_files, |id| admitted.contains(id))
+}
+
 /// Each tag's members, as `registry_source` reads them.
 fn sets<'a, M: IntoIterator<Item = &'a String>>(
     tags: impl IntoIterator<Item = (&'a String, M)>,
@@ -1352,3 +1390,7 @@ fn publish_mob_registry_snapshots(
         item_tags,
     ));
 }
+
+#[cfg(test)]
+#[path = "world_entry_loot_tags_tests.rs"]
+mod world_entry_loot_tags_tests;
