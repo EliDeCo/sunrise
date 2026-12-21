@@ -432,8 +432,7 @@ pub fn base_value_with(m: &Mob, a: Attr, default: impl FnOnce() -> Option<f64>) 
 /// - `movement_speed`: Zombie and Piglin.setBaby (the load calls it even for an
 ///   adult), `Enderman.setTarget` (the load ends in `readPersistentAngerSaveData`,
 ///   which calls it), and the first tick of any mob (`LivingEntity.removeFrost`).
-/// - `max_health`: `Wolf.applyTamingSideEffects`, through `setTame(false, true)`
-///   when the load finds no owner (a wolf that is tamed in game makes it too).
+/// - `max_health`: an untamed wolf's, from `setTame(false, true)` on a load with no owner.
 /// - `attack_damage`: `Rabbit.setVariant`, and a baby Goat or Hoglin, whose load's
 ///   `setAge` crosses the baby boundary (`ageBoundaryReached`).
 pub(crate) fn made_at_load(m: &Mob, base: &EntityBase) -> Vec<Attr> {
@@ -445,7 +444,7 @@ pub(crate) fn made_at_load(m: &Mob, base: &EntityBase) -> Vec<Attr> {
     {
         made.push(Attr::MovementSpeed);
     }
-    if s == Species::Wolf {
+    if s == Species::Wolf && !m.extra.tame {
         made.push(Attr::MaxHealth);
     }
     if s == Species::Rabbit || (matches!(s, Species::Goat | Species::Hoglin) && m.is_baby()) {
@@ -456,11 +455,6 @@ pub(crate) fn made_at_load(m: &Mob, base: &EntityBase) -> Vec<Attr> {
 /// The base of an instance `made_at_load` lists, as `AttributeMap.pack` writes it.
 pub(crate) fn made_base(m: &Mob, a: Attr) -> f64 {
     match (m.species(), a) {
-        // `Wolf.applyTamingSideEffects` sets 40 for a tame wolf and 8 for the others;
-        // `attrs.max_health` is the value (modifiers included), never the base.
-        (Species::Wolf, Attr::MaxHealth) => {
-            base_value_with(m, a, || Some(super::tame::wolf_health_base(m.extra.tame)))
-        }
         (s @ (Species::Goat | Species::Hoglin), Attr::AttackDamage) => {
             base_value_with(m, a, || age_attack_damage(s, m.is_baby()))
         }
@@ -1424,22 +1418,10 @@ pub fn zombie_attributes(m: &mut Mob, synced: &mut MobSyncedWork, special: f32, 
 pub fn max_health(m: &Mob) -> f32 {
     value(m, Attr::MaxHealth) as f32
 }
-/// Whether the mob stores a base for `a`: `set_base` or a load made one.
-pub(crate) fn has_base(m: &Mob, a: Attr) -> bool {
-    m.extra
-        .attributes
-        .as_ref()
-        .is_some_and(|s| s.bases.iter().any(|(x, _)| *x == a))
-}
 /// `LivingEntity.onAttributeUpdated(MAX_HEALTH)` after a Health Boost
 /// change: the cached maximum follows the attribute model again, and Health
-/// above it is lowered (nothing is healed). A wolf with no stored max health
-/// base keeps the cached maximum it was given outside the model; taming
-/// stores the base (`tame::set_tame`), so a tame wolf follows the model.
+/// above it is lowered (nothing is healed).
 pub(crate) fn health_boost_changed(m: &mut Mob, synced: &mut MobSyncedWork) {
-    if m.species() == Species::Wolf && !has_base(m, Attr::MaxHealth) {
-        return;
-    }
     refresh(m, Attr::MaxHealth);
     if synced.health() > m.attrs.max_health {
         synced.set_health(m.attrs.max_health);

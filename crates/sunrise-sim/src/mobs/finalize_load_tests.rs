@@ -16,6 +16,9 @@ fn types(id: &str, species: Species, defaults: &[(&str, f64)]) -> HashMap<String
     let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
     kind.id = id.into();
     kind.species = species;
+    if let Some((_, health)) = defaults.iter().find(|(k, _)| *k == HEALTH) {
+        kind.max_health = *health as f32;
+    }
     kind.attributes = Arc::new(defaults.iter().map(|(k, v)| ((*k).into(), *v)).collect());
     HashMap::from([(id.to_owned(), Arc::new(kind))])
 }
@@ -111,10 +114,91 @@ fn a_wolf_tamed_in_game_saves_its_forty_health() {
     // Wolf.applyTamingSideEffects (setTame(true, true)) sets the base to 40.
     let (mut m, input) = loaded("minecraft:wolf", Species::Wolf, &[(HEALTH, 8.0)], "");
     crate::mobs::tame::set_tame(&mut m.mob, &mut m.synced, true);
+    assert_eq!(m.attrs.max_health, 40.0);
+    assert_eq!(m.synced.health(), 40.0);
     assert_eq!(saved(&m, &input), [(HEALTH.to_owned(), 40.0)]);
     // And back: 8 again.
     crate::mobs::tame::set_tame(&mut m.mob, &mut m.synced, false);
     assert_eq!(saved(&m, &input), [(HEALTH.to_owned(), 8.0)]);
+}
+
+/// The mob saved and loaded again.
+fn reloaded(m: &TestMob) -> TestMob {
+    let tag = mob_to_nbt(
+        &m.mob,
+        &m.base,
+        m.synced.read(),
+        None,
+        None,
+        |_| None,
+        &Default::default(),
+    );
+    let types = types("minecraft:wolf", Species::Wolf, &[(HEALTH, 8.0)]);
+    let (base, mob, synced) = mob_from_nbt(&tag, &types, 1, None).unwrap();
+    TestMob { mob, base, synced }
+}
+
+#[test]
+fn a_wolf_loaded_with_only_an_owner_keeps_eight_health() {
+    // TamableAnimal.readAdditionalSaveData: setTame(true, false), no taming side effects.
+    let d = [(HEALTH, 8.0)];
+    let owner = ",Owner:[I;1,2,3,4]";
+    expect("minecraft:wolf", Species::Wolf, &d, owner, &[]);
+    let (m, _) = loaded("minecraft:wolf", Species::Wolf, &d, owner);
+    for m in [&m, &reloaded(&m), &reloaded(&reloaded(&m))] {
+        assert!(m.extra.tame);
+        assert_eq!(m.extra.owner, Some([1, 2, 3, 4]));
+        assert_eq!(m.attrs.max_health, 8.0);
+        assert_eq!(value(m, Attr::MaxHealth), 8.0);
+        assert_eq!(m.synced.health(), 8.0);
+    }
+    let (m, _) = loaded(
+        "minecraft:wolf",
+        Species::Wolf,
+        &d,
+        ",Owner:[I;1,2,3,4],Health:40f",
+    );
+    assert_eq!(m.synced.health(), 8.0);
+}
+
+#[test]
+fn a_saved_tame_wolf_loads_its_forty_health() {
+    let extra =
+        r#",Owner:[I;1,2,3,4],Health:31f,attributes:[{id:"minecraft:max_health",base:40d}]"#;
+    let (m, _) = loaded("minecraft:wolf", Species::Wolf, &[(HEALTH, 8.0)], extra);
+    for m in [&m, &reloaded(&m)] {
+        assert_eq!(m.attrs.max_health, 40.0);
+        assert_eq!(m.synced.health(), 31.0);
+    }
+}
+
+#[test]
+fn a_loaded_wild_wolf_keeps_its_health_modifier() {
+    // setTame(false, true) sets only the base; a saved modifier still adds to it.
+    let extra = r#",Health:12f,attributes:[{id:"minecraft:max_health",base:8d,modifiers:[{id:"test:boost",amount:4d,operation:"add_value"}]}]"#;
+    let (m, _) = loaded("minecraft:wolf", Species::Wolf, &[(HEALTH, 8.0)], extra);
+    assert_eq!(m.attrs.max_health, 12.0);
+    assert_eq!(m.synced.health(), 12.0);
+}
+
+#[test]
+fn a_wolf_owned_by_nbt_follows_health_boost() {
+    let (mut m, _) = loaded(
+        "minecraft:wolf",
+        Species::Wolf,
+        &[(HEALTH, 8.0)],
+        ",Owner:[I;1,2,3,4]",
+    );
+    m.mob
+        .add_effect(&mut m.synced, "minecraft:health_boost", 600, 0);
+    assert_eq!(m.attrs.max_health, 12.0);
+    m.synced.set_health(12.0);
+    assert!(
+        m.mob
+            .retain_effects(&mut m.synced, |e| e.id != "minecraft:health_boost")
+    );
+    assert_eq!(m.attrs.max_health, 8.0);
+    assert_eq!(m.synced.health(), 8.0);
 }
 
 #[test]
@@ -208,11 +292,18 @@ fn the_other_species_stay_as_they_were() {
 
 #[test]
 fn a_wolf_with_a_health_modifier_keeps_its_taming_base() {
-    // Wolf.applyTamingSideEffects owns the base (8 wild, 40 tame); a max_health
+    // Wolf.applyTamingSideEffects owns the base (8 wild, 40 tamed in game); a max_health
     // modifier changes the value, never the saved base, save after save.
     let d = [(HEALTH, 8.0)];
-    for (extra, base) in [("", 8.0), (",Owner:[I;1,2,3,4]", 40.0)] {
+    for (extra, tame, base) in [
+        ("", false, 8.0),
+        (",Owner:[I;1,2,3,4]", false, 8.0),
+        (",Owner:[I;1,2,3,4]", true, 40.0),
+    ] {
         let (mut m, mut tag) = loaded("minecraft:wolf", Species::Wolf, &d, extra);
+        if tame {
+            crate::mobs::tame::set_tame(&mut m.mob, &mut m.synced, true);
+        }
         add_modifier(&mut m, Attr::MaxHealth, "test:boost", 10.0, Op::AddValue);
         for _ in 0..2 {
             assert_eq!(saved(&m, &tag), [(HEALTH.to_owned(), base)], "{extra}");

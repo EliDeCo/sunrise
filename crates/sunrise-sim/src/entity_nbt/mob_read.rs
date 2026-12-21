@@ -511,11 +511,13 @@ fn mob_from_nbt_at(
         crate::mobs::tame::restore_sitting(&mut m, flag(tag, "Sitting"));
     }
     if m.species() == crate::mobs::Species::Wolf {
-        let health = synced.health();
         m.extra.owner = crate::save::uuid_from_tag(tag.get("Owner"));
-        let tame = m.extra.owner.is_some();
-        crate::mobs::tame::set_tame(&mut m, &mut synced, tame);
-        synced.set_health(health);
+        // TamableAnimal.readAdditionalSaveData: `setTame(true, false)` with an owner, `(false, true)` without.
+        if m.extra.owner.is_some() {
+            m.extra.tame = true;
+        } else {
+            crate::mobs::tame::set_tame(&mut m, &mut synced, false);
+        }
         crate::mobs::tame::restore_sitting(&mut m, flag(tag, "Sitting"));
         let legacy = |c: i64| u8::try_from(c as i8).ok().filter(|c| *c < 16).unwrap_or(0);
         m.extra.color = number(tag.get("CollarColor")).map_or(crate::mobs::tame::RED, legacy);
