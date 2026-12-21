@@ -126,6 +126,14 @@ class ProfileCaptureTests(unittest.TestCase):
              "reports/started.hzperf", "GPU tracing"),
             ("null_gpu", {"ok": True, "path": "reports/started.hzperf", "complete": True, "gpu": None},
              "reports/started.hzperf", "GPU tracing"),
+            ("legacy_missing_complete_and_gpu", {"ok": True, "path": "reports/started.hzperf"},
+             "reports/started.hzperf", "incomplete"),
+            ("missing_complete", {"ok": True, "path": "reports/started.hzperf", "gpu": "off"},
+             "reports/started.hzperf", "incomplete"),
+            ("non_bool_complete", {"ok": True, "path": "reports/started.hzperf", "complete": 1, "gpu": "off"},
+             "reports/started.hzperf", "incomplete"),
+            ("missing_gpu", {"ok": True, "path": "reports/started.hzperf", "complete": True},
+             "reports/started.hzperf", "GPU tracing"),
         ]
         for label, reply, expected, pattern in cases:
             with self.subTest(label=label), TemporaryDirectory() as tmp:

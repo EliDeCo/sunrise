@@ -1,7 +1,9 @@
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
+use sunrise_perf::{Entry, Follower};
 use sunrise_perf_format::CHANNEL_CAPACITY;
 use sunrise_perf_format::v1::HealthSample;
 
@@ -10,6 +12,7 @@ use super::*;
 #[derive(Clone, Default)]
 struct StalledDisk {
     open: Arc<(Mutex<bool>, Condvar)>,
+    flushes: Arc<(Mutex<usize>, Condvar)>,
     bytes: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -17,6 +20,19 @@ impl StalledDisk {
     fn release(&self) {
         *self.open.0.lock().unwrap() = true;
         self.open.1.notify_all();
+    }
+
+    fn wait_flushes(&self, target: usize) {
+        let (lock, cvar) = &*self.flushes;
+        let (_guard, timeout) = cvar
+            .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(5), |n| {
+                *n < target
+            })
+            .unwrap();
+        assert!(
+            !timeout.timed_out(),
+            "stalled disk did not flush {target} fields in time"
+        );
     }
 }
 
@@ -33,6 +49,9 @@ impl Write for StalledDisk {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        let (lock, cvar) = &*self.flushes;
+        *lock.lock().unwrap() += 1;
+        cvar.notify_all();
         Ok(())
     }
 }
@@ -230,5 +249,193 @@ fn normal_capture_reports_zero_required_drops_and_effective_gpu_mode() {
         assert_eq!(capture.start[0].options.as_ref().unwrap().gpu(), gpu);
         assert_eq!(capture.stop[0].reason(), reason);
         assert_eq!(capture.marks.len(), 1);
+    }
+}
+
+fn assert_counter_stream_order(bytes: &[u8], expected_name: &str, expect_samples: bool) {
+    let entries = Follower::new().push(bytes).unwrap();
+    let mut seen_strings = BTreeSet::new();
+    let mut seen_defs = BTreeSet::new();
+    let mut sample_count = 0usize;
+    for entry in entries {
+        match entry {
+            Entry::Field(Field::String(s)) => {
+                seen_strings.insert(s.id);
+            }
+            Entry::Field(Field::CounterDef(def)) => {
+                assert!(
+                    seen_strings.contains(&def.name),
+                    "counter def {} referenced undefined name string {}",
+                    def.id,
+                    def.name
+                );
+                for label in &def.labels {
+                    assert!(seen_strings.contains(&label.key));
+                    assert!(seen_strings.contains(&label.value));
+                }
+                if def.unit != 0 {
+                    assert!(seen_strings.contains(&def.unit));
+                }
+                seen_defs.insert(def.id);
+            }
+            Entry::Field(Field::Counters(sample)) => {
+                sample_count += 1;
+                for id in &sample.ids {
+                    assert!(
+                        seen_defs.contains(id),
+                        "counter sample referenced undefined counter id {id}"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    let capture = sunrise_perf::read_capture(bytes).unwrap();
+    let target = capture
+        .counter_defs
+        .iter()
+        .find(|def| text(&capture, def.name) == expected_name)
+        .expect("expected counter definition in capture");
+    if expect_samples {
+        assert!(sample_count > 0, "expected at least one counter sample");
+        assert!(
+            capture
+                .counters
+                .iter()
+                .any(|sample| sample.ids.contains(&target.id))
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sampler_start_failure_sets_samples_missing() {
+    let _turn = crate::server_perf::SAMPLED_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::thread::spawn(|| {
+        assert!(sunrise_threads::sampler::sampled_thread("tick"));
+        let conflicting =
+            sunrise_threads::sampler::start(sunrise_threads::sampler::Config::default(), |name| {
+                name == "tick"
+            })
+            .expect("claim tick thread");
+
+        let scratch = Scratch::new("capture-integrity-sampler-start-failed");
+        let mut perf = ServerPerf::new(0.0, 250.0);
+        let mut opts = options(5.0);
+        opts.samples = true;
+        perf.start_capture(0.0, &scratch.0, opts).unwrap();
+        let saved = perf
+            .stop_capture(1.0, R::Normal, CaptureEnd::default())
+            .unwrap()
+            .unwrap();
+        drop(conflicting);
+
+        assert!(saved.samples_missing);
+        let capture = read(&saved.path);
+        assert!(capture.samples.is_empty());
+        assert!(
+            capture
+                .warnings
+                .iter()
+                .any(|w| w.code() == WarningCode::SamplerUnavailable)
+        );
+        assert!(
+            capture
+                .warnings
+                .iter()
+                .any(|w| w.code() == WarningCode::SampleTableUnavailable)
+        );
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn dropped_counter_def_is_retried_and_flushed_before_samples() {
+    let counter_name = "test_dropped_def_counter";
+    let counter = sunrise_perf_format::counter(counter_name, &[]);
+    counter.add(7);
+
+    // Subcase 1: deferred while saturated, then retried mid-capture before the next CounterSample.
+    {
+        let disk = StalledDisk::default();
+        let _guard = ReleaseOnDrop(disk.clone());
+        let writer = WriterThread::spawn(disk.clone()).unwrap();
+        let tx = writer.sender();
+        let mut perf = ServerPerf::new(0.0, 250.0);
+        perf.join_capture(0.0, 0.0, tx.clone(), PathBuf::new(), options(10.0))
+            .unwrap();
+        fill_channel(&tx);
+
+        perf.tick(1.5, 10.0, None, WorldCounts::default, Vec::new);
+        assert!(
+            !perf
+                .session
+                .as_ref()
+                .unwrap()
+                .pending_counter_defs
+                .is_empty()
+        );
+
+        disk.release();
+        disk.wait_flushes(CHANNEL_CAPACITY);
+
+        perf.tick(2.5, 10.0, None, WorldCounts::default, Vec::new);
+        assert!(
+            perf.session
+                .as_ref()
+                .unwrap()
+                .pending_counter_defs
+                .is_empty()
+        );
+
+        assert!(perf.begin_stop(3.0, R::Normal, CaptureEnd::default()));
+        let saved = perf.take_saved(true).pop().unwrap().unwrap();
+        assert!(!saved.dropped_required);
+        assert!(!saved.samples_missing);
+
+        drop(perf);
+        drop(tx);
+        let (disk, samples_missing) = writer.finish_with_sample_status(Ok(())).unwrap();
+        assert!(!samples_missing);
+        let bytes = disk.bytes.lock().unwrap().clone();
+        assert_counter_stream_order(&bytes, counter_name, true);
+    }
+
+    // Subcase 2: still pending at begin_stop, flushed losslessly in Session::finish.
+    {
+        let disk = StalledDisk::default();
+        let _guard = ReleaseOnDrop(disk.clone());
+        let writer = WriterThread::spawn(disk.clone()).unwrap();
+        let tx = writer.sender();
+        let mut perf = ServerPerf::new(0.0, 250.0);
+        perf.join_capture(0.0, 0.0, tx.clone(), PathBuf::new(), options(10.0))
+            .unwrap();
+        fill_channel(&tx);
+
+        perf.tick(1.5, 10.0, None, WorldCounts::default, Vec::new);
+        assert!(
+            !perf
+                .session
+                .as_ref()
+                .unwrap()
+                .pending_counter_defs
+                .is_empty()
+        );
+
+        assert!(perf.begin_stop(2.0, R::Normal, CaptureEnd::default()));
+        disk.release();
+        let saved = perf.take_saved(true).pop().unwrap().unwrap();
+        assert!(!saved.dropped_required);
+        assert!(!saved.samples_missing);
+
+        drop(perf);
+        drop(tx);
+        let (disk, samples_missing) = writer.finish_with_sample_status(Ok(())).unwrap();
+        assert!(!samples_missing);
+        let bytes = disk.bytes.lock().unwrap().clone();
+        assert_counter_stream_order(&bytes, counter_name, false);
     }
 }

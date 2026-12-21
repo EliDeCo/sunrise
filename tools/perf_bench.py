@@ -696,16 +696,21 @@ def start_profile(control):
         raise RuntimeError(f"cannot record the client benchmark: {error}; use --no-profile for an unrecorded run") from error
 
 
+VALID_GPU_MODES = ("off", "passes", "detail")
+
+
 def finish_profile(control, home, output, expected_path=None):
     reply = control("profile client stop")
     if reply.get("ok") is not True or not reply.get("path"):
         raise RuntimeError("the game did not finish its client capture")
     if expected_path is not None and reply["path"] != expected_path:
         raise RuntimeError(f"client capture path mismatch: started {expected_path}, stopped {reply['path']}")
-    if reply.get("complete") is False or reply.get("samples_missing") or reply.get("dropped_required"):
+    if reply.get("complete") is not True or reply.get("samples_missing") or reply.get("dropped_required"):
         raise RuntimeError("the client capture is incomplete")
-    gpu = reply.get("gpu", "off")
-    if gpu not in ("off", "passes", "detail"):
+    if "gpu" not in reply:
+        raise RuntimeError("the client capture did not report GPU tracing mode")
+    gpu = reply["gpu"]
+    if not isinstance(gpu, str) or gpu not in VALID_GPU_MODES:
         raise RuntimeError(f"unknown GPU tracing mode: {gpu!r}")
     saved = Path(reply["path"])
     source = home / saved
@@ -728,7 +733,7 @@ def profiling_condition(runs):
             raise ValueError("profiling was incomplete")
         if conditions[0].get("threads") not in ("main", "all"):
             raise ValueError("profiling thread choice is unknown")
-        if conditions[0].get("gpu") not in ("off", "passes", "detail"):
+        if conditions[0].get("gpu") not in VALID_GPU_MODES:
             raise ValueError("profiling GPU tracing choice is unknown")
     return conditions[0]
 

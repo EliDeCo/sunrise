@@ -13,8 +13,8 @@ use sunrise_java_properties::now_millis;
 use sunrise_level::spans::Span;
 use sunrise_perf_format::files;
 use sunrise_perf_format::v1::{
-    BenchResult, GpuMode, Kind, Mark, MemorySnapshot, Options, Overhead, Side, Start, Stop,
-    StopReason, StringEntry, ThreadSelection, Trigger, Unit, Warning, WarningCode,
+    BenchResult, CounterDef, GpuMode, Kind, Mark, MemorySnapshot, Options, Overhead, Side, Start,
+    Stop, StopReason, StringEntry, ThreadSelection, Trigger, Unit, Warning, WarningCode,
 };
 use sunrise_perf_format::{
     CounterReporter, Field, FieldSender, Gauges, HealthRecorder, Interner, SlowRecord, SlowRing,
@@ -28,6 +28,7 @@ mod tests;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use crate::perf_types::SAMPLED_TESTS;
 
+mod finish;
 mod samples;
 pub mod spans;
 mod system;
@@ -35,7 +36,7 @@ pub mod timeline;
 pub mod traffic;
 pub mod world;
 pub use samples::MAX_WINDOW_S;
-use samples::{Sampling, Stopped};
+use samples::{Sampling, StartOutcome, Stopped};
 use spans::{SpanRecorder, Tick};
 use system::{BackgroundProbe, SystemProbe};
 pub use system::{
@@ -196,10 +197,12 @@ struct Session {
     cursor: u64,
     strings: Interner,
     pending_strings: VecDeque<StringEntry>,
+    pending_counter_defs: VecDeque<CounterDef>,
     writer_closed: bool,
     dropped_required: bool,
     counters: CounterReporter,
     sampling: Option<Sampling>,
+    sampler_start_failed: bool,
     block_names: Vec<String>,
     spans: SpanRecorder,
     traffic: TrafficRecorder,
@@ -451,21 +454,21 @@ impl ServerPerf {
         options: CaptureOptions,
     ) {
         let now_ms = now_millis();
-        let sampling = options
-            .samples
-            .then(|| {
-                Sampling::start(
-                    self.role.thread,
-                    options.window_s.unwrap_or(MAX_WINDOW_S),
-                    options.sampler.over_ms.unwrap_or(self.slow.threshold_ms()),
-                    &options.sampler,
-                    options.trigger == Trigger::Benchmark,
-                )
-            })
-            .flatten();
-        // Samples asked for that no sampler can take (no backend on this platform, or a thread it
-        // cannot sample): the capture says so instead of leaving the side silently without them.
-        let sampler_unavailable = options.samples && sampling.is_none();
+        let (sampling, sampler_unavailable, sampler_start_failed) = if options.samples {
+            match Sampling::start(
+                self.role.thread,
+                options.window_s.unwrap_or(MAX_WINDOW_S),
+                options.sampler.over_ms.unwrap_or(self.slow.threshold_ms()),
+                &options.sampler,
+                options.trigger == Trigger::Benchmark,
+            ) {
+                StartOutcome::Started(sampling) => (Some(sampling), false, false),
+                StartOutcome::Unsupported => (None, true, false),
+                StartOutcome::Failed => (None, true, true),
+            }
+        } else {
+            (None, false, false)
+        };
         self.health.advance(t);
         let (_, pushed) = self.health.samples_since(u64::MAX, t);
         let partial = (t - self.base).fract() > 1e-9;
@@ -483,10 +486,12 @@ impl ServerPerf {
             cursor: pushed + u64::from(partial),
             strings: Interner::default(),
             pending_strings: VecDeque::new(),
+            pending_counter_defs: VecDeque::new(),
             writer_closed: false,
             dropped_required: false,
             counters: CounterReporter::new(self.role.side),
             sampling,
+            sampler_start_failed,
             block_names: options.block_names,
             spans: SpanRecorder::new(self.role.span_thread, self.role.side, self.role.unit),
             traffic: TrafficRecorder::new(options.wire),
@@ -571,11 +576,14 @@ impl ServerPerf {
         let (overhead, final_fields) = session.close(stop_t, end);
         let had_sampler = session.sampling.is_some();
         let stopped = session.sampling.take().and_then(Sampling::stop);
-        let samples_missing = had_sampler && stopped.is_none();
+        let enrollment_failed = stopped.as_ref().is_some_and(Stopped::enrollment_failed);
+        let samples_missing =
+            session.sampler_start_failed || (had_sampler && stopped.is_none()) || enrollment_failed;
         // The file's owner waits for the sides that joined it, so it never finishes on the caller's thread.
         let ending = if stopped.is_none()
             && session.writer.is_none()
             && session.pending_strings.is_empty()
+            && session.pending_counter_defs.is_empty()
             && !samples_missing
             && final_fields.is_empty()
         {
@@ -884,6 +892,10 @@ impl Session {
     }
 
     fn counters_now(&mut self, t: f64) {
+        if self.writer_closed {
+            self.pending_counter_defs.clear();
+            return;
+        }
         let registry = counter_registry();
         if registry.is_empty() {
             return;
@@ -892,95 +904,22 @@ impl Session {
             .counters
             .report(registry, &mut self.strings, t - self.origin);
         self.entries();
-        for def in report.defs {
-            self.send_with_strings(Field::CounterDef(def));
+        if self.writer_closed {
+            self.pending_counter_defs.clear();
+            return;
+        }
+        self.pending_counter_defs.extend(report.defs);
+        if !self.pending_strings.is_empty() {
+            self.tx.record_drop(self.side);
+            return;
+        }
+        while let Some(def) = self.pending_counter_defs.pop_front() {
+            if !self.tx.send(Field::CounterDef(def.clone())) {
+                self.pending_counter_defs.push_front(def);
+                return;
+            }
         }
         self.send_with_strings(Field::Counters(report.sample));
-    }
-
-    /// Writes final fields, samples (when any) and `Stop`, closes the file and applies retention.
-    fn finish(
-        mut self,
-        stopped: Option<Stopped>,
-        stop_t: f64,
-        reason: StopReason,
-        mut overhead: Overhead,
-        samples_missing: bool,
-        final_fields: Vec<Field>,
-    ) -> std::io::Result<Saved> {
-        let sent = (|| {
-            if self.writer_closed {
-                return Err(std::io::ErrorKind::BrokenPipe.into());
-            }
-            let done = stopped.map(|stopped| {
-                stopped.finish(self.side, self.unit, &self.block_names, &mut self.strings)
-            });
-            for entry in self
-                .pending_strings
-                .drain(..)
-                .chain(self.strings.take_new(self.side))
-            {
-                self.tx.send_required(Field::String(entry))?;
-            }
-            for field in final_fields {
-                self.tx.send_required(field)?;
-            }
-            if let Some(done) = done {
-                self.tx.send_required(Field::Samples(done.samples))?;
-                overhead = Overhead {
-                    spans_ms_per_tick: overhead.spans_ms_per_tick,
-                    spans_share: overhead.spans_share,
-                    mob_timing_ms_per_tick: overhead.mob_timing_ms_per_tick,
-                    mob_timing_share: overhead.mob_timing_share,
-                    timeline_stopped_t: overhead.timeline_stopped_t,
-                    memory_snapshot_ns: overhead.memory_snapshot_ns,
-                    ..done.overhead
-                };
-            }
-            if samples_missing {
-                let msg = warning(self.side, stop_t, WarningCode::SampleTableUnavailable);
-                self.tx.send_required(msg)?;
-            }
-            self.tx.send_required(Field::Stop(Stop {
-                side: self.side as i32,
-                t: stop_t,
-                reason: reason as i32,
-                overhead: Some(overhead),
-            }))?;
-            Ok(())
-        })();
-        let Session {
-            writer,
-            tx,
-            path,
-            dir,
-            dropped_required,
-            gpu,
-            ..
-        } = self;
-        drop(tx);
-        let (deleted, samples_missing) = match writer {
-            Some(writer) => {
-                let (_, samples_missing) = writer.finish_with_sample_status(sent)?;
-                let deleted = match dir {
-                    Some(dir) => files::retain(&dir, &path, files::KEEP_FILES, files::KEEP_BYTES)?,
-                    None => Vec::new(),
-                };
-                (deleted, samples_missing)
-            }
-            None => {
-                sent?;
-                (Vec::new(), samples_missing)
-            }
-        };
-        Ok(Saved {
-            path,
-            deleted,
-            samples_missing,
-            dropped_required,
-            gpu,
-            reason,
-        })
     }
 }
 

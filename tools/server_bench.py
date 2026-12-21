@@ -873,16 +873,17 @@ def prepare_entity_load(server, directory, bots, args, deadline):
     server.wait_for(re.escape(ready), max(0, deadline - time.monotonic()))
 
 
-def run_once(kind, bots, behaviour, args, out):
-    name = f'{kind}-{behaviour}-{bots}'
+def run_once(kind, bots, behaviour, args, out, round_num=1):
+    base_name = f'{kind}-{behaviour}-{bots}'
     if args.spread_bots:
-        name += f'-spread-{args.spread_bots}'
+        base_name += f'-spread-{args.spread_bots}'
     elif args.water_stands:
-        name += f'-water-stands-{args.water_stands}'
+        base_name += f'-water-stands-{args.water_stands}'
     elif args.spawn_plan:
-        name += f'-plan-{args.spawn_plan.stem}'
+        base_name += f'-plan-{args.spawn_plan.stem}'
         if args.out is not None:
-            name += f'-{args.out.stem}'
+            base_name += f'-{args.out.stem}'
+    name = f'{base_name}-r{round_num}' if getattr(args, 'repeat', 1) > 1 else base_name
     plan = parse_spawn_plan(args.spawn_plan) if args.spawn_plan else None
     directory = out / name
     shutil.rmtree(directory, ignore_errors=True)
@@ -903,7 +904,14 @@ def run_once(kind, bots, behaviour, args, out):
         command = ['nice', '-n', str(args.nice), *command]
     started = time.time()
     server = Server(command, directory, out / f'{name}.log', env=benchmark_server_env())
-    result = {'server': kind, 'bots': bots, 'behaviour': behaviour, 'profile_recording': False}
+    result = {
+        'server': kind,
+        'bots': bots,
+        'behaviour': behaviour,
+        'round': round_num,
+        'run_id': name,
+        'profile_recording': False,
+    }
     entity_load = args.spread_bots or args.water_stands
     bot_process = None
     bot_reader = None
@@ -976,17 +984,19 @@ def run_once(kind, bots, behaviour, args, out):
         except (RuntimeError, OSError) as error:
             result['profile_error'] = str(error)
             profile_start_failed = args.profile is not None and kind == 'sunrise'
+        measure_start = time.monotonic()
+        wall_start = time.time()
+        deadline = measure_start + args.seconds
         if session is not None:
             result['profile_recording'] = True
             result['profile_seconds'] = session.requested_seconds
         if plan_record is not None:
             plan_record['capture_boundaries']['gametime_start'] = query_gametime(server)
-        wall_start = time.time()
-        if plan_record is not None:
             plan_record['capture_boundaries']['wall_start_unix'] = round(wall_start, 3)
         measure_start, measure_end, rss, cpu, ticks, load_samples, sample_failures = sample_server_window(
             server, args.seconds, sample_usage=tree_usage, query_tick=tick_query,
-            load_status=(lambda: entity_load_status(directory)) if entity_load else None)
+            load_status=(lambda: entity_load_status(directory)) if entity_load else None,
+            start_at=measure_start, deadline=deadline)
         wall_end = time.time()
         measured_seconds = round(measure_end - measure_start, 3)
         result['measured_seconds'] = measured_seconds
@@ -1076,7 +1086,8 @@ def run_once(kind, bots, behaviour, args, out):
             result['profile_coverage'] = build_profile_coverage(
                 session, measured_seconds, wall_start, saved=False)
             output = args.out.parent if args.out is not None else out
-            finish_profile(server, session, result, output, name)
+            finish_profile(server, session, result, output, name,
+                           wall_start=wall_start, wall_end=wall_end)
         elif profile_start_failed:
             result['profile_coverage'] = build_failed_profile_coverage(
                 args.seconds, measured_seconds)
@@ -1208,13 +1219,13 @@ def main():
     out = lab.LOCAL / 'server-bench'
     out.mkdir(parents=True, exist_ok=True)
     runs = []
-    for round_ in range(args.repeat):
+    for round_num in range(1, args.repeat + 1):
         for behaviour in args.behaviour.split(','):
             for bots in [int(b) for b in args.bots.split(',')]:
                 for kind in args.servers.split(','):
                     print(f'{kind}, {bots} {behaviour} bots...', flush=True)
-                    result = run_once(kind, bots, behaviour, args, out)
-                    result['round'] = round_
+                    result = run_once(kind, bots, behaviour, args, out, round_num=round_num)
+                    result['round'] = round_num
                     runs.append(result)
                     print(json.dumps(result), flush=True)
     report = {

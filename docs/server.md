@@ -885,10 +885,13 @@ reproducible by anyone, and show the same gameplay on both sides.
   `SUNRISE_GPU_PASS_DETAIL`) from benchmarked servers. The driver anchors `measure_window` and
   `measured_seconds` after capture acknowledgment, saves each completed capture beside the JSON report
   (including with `--out`), and attaches the run record when `sunrise-perf` is available. Use `--no-profile`
-  for an unrecorded run or `--profile=--no-samples` to keep the capture without CPU sampling. Each run records
-  `profile_recording`, the requested `profile_seconds` within the server's 600-second cap, `profile_coverage`
-  (marking runs longer than 600 seconds as `partial: true`, `complete: false`, `capped: true`), and the
-  basename in `profile` when saved. Capture or attachment failures appear in `profile_error`. Other servers
+  for an unrecorded run or `--profile=--no-samples` to keep the capture without CPU sampling. Each run
+  records `round`, `run_id` (with `-r<N>` suffixes across `--repeat` rounds so captures never overwrite one
+  another), `profile_recording`, the requested `profile_seconds` within the server's 600-second cap,
+  `profile_coverage`, and the basename in `profile` when saved. `profile_coverage` derives capture bounds
+  and `stop_reason` directly from the saved `.hzperf` (marking capped, short, non-normal, or corrupt
+  captures as not complete) and records `attached` (`false`, with `complete: false`, if
+  `sunrise-perf attach` fails). Capture or attachment failures appear in `profile_error`. Other servers
   run without this capture.
 - **First run (PR 5,** on a busy shared Mac mini, so the numbers are noisy). With 1 bot Sunrise ticks in
   3.5 ms against vanilla's 11.2 ms and uses 1.6 GB against 3.6 GB. At 10 and 25 `mixed` bots Sunrise falls

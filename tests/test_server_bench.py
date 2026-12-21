@@ -1,8 +1,10 @@
 import contextlib
+import gzip
 import io
 import json
 import os
 import re
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -18,6 +20,44 @@ from tools.server_bench import (DONE, PERF, PUMPKIN_READY, REPORT_MAX_SECONDS, R
                                 plan_alternation, pumpkin_config, report_line,
                                 sample_server_window, select_bot_window, spawn_plan_equal,
                                 start_profile, work)
+from tools.server_bench_profile import read_capture_bounds
+
+
+def _encode_varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _encode_field(field_num: int, wire_type: int, payload: bytes) -> bytes:
+    return _encode_varint((field_num << 3) | wire_type) + payload
+
+
+def _encode_len_delimited(field_num: int, payload: bytes) -> bytes:
+    return _encode_field(field_num, 2, _encode_varint(len(payload)) + payload)
+
+
+def make_capture_bytes(started_unix_s: float, duration_s: float, reason: int = 1, side: int = 2,
+                       *, include_stop: bool = True, extra_top_level: bytes = b'') -> bytes:
+    start_msg = (
+        _encode_field(1, 0, _encode_varint(side))
+        + _encode_field(4, 0, _encode_varint(int(round(started_unix_s * 1000))))
+    )
+    payload = _encode_field(1, 0, _encode_varint(1)) + _encode_len_delimited(2, start_msg) + extra_top_level
+    if include_stop:
+        stop_msg = (
+            _encode_field(1, 0, _encode_varint(side))
+            + _encode_field(2, 1, struct.pack('<d', duration_s))
+            + _encode_field(3, 0, _encode_varint(reason))
+        )
+        payload += _encode_len_delimited(23, stop_msg)
+    return gzip.compress(payload)
 
 
 def run(server, bots, sent, new, waited=0.0, behaviour="mixed"):
@@ -251,7 +291,8 @@ class ServerBenchProfileTests(unittest.TestCase):
             result = dict(record, bots_failed=[{'error': 'connect to 10.0.0.5:25599 refused'}])
             source = directory / CAPTURE_PATH
             source.parent.mkdir()
-            source.write_bytes(b'capture')
+            capture_bytes = make_capture_bytes(1000.0, 120.0)
+            source.write_bytes(capture_bytes)
             output = directory / 'benchmarks'
             session = _session(after_start=1, requested_seconds=120)
             clock = FakeClock()
@@ -259,7 +300,7 @@ class ServerBenchProfileTests(unittest.TestCase):
                            session, result, output, 'sunrise-idle-25',
                            run=attach, monotonic=clock.monotonic, sleep=clock.sleep)
             capture = output / 'sunrise-idle-25.hzperf'
-            self.assertEqual(capture.read_bytes(), b'capture')
+            self.assertEqual(capture.read_bytes(), capture_bytes)
         [(argv, body, kwargs)] = calls
         self.assertEqual(argv[:3], [PERF, 'attach', capture])
         self.assertEqual(argv[3:5], ['--name', RUN_RECORD])
@@ -268,6 +309,10 @@ class ServerBenchProfileTests(unittest.TestCase):
         self.assertTrue(body['profile_coverage']['complete'])
         self.assertFalse(body['profile_coverage']['partial'])
         self.assertTrue(body['profile_coverage']['saved'])
+        self.assertTrue(body['profile_coverage']['attached'])
+        self.assertEqual(body['profile_coverage']['stop_reason'], 'normal')
+        self.assertEqual(body['profile_coverage']['capture_seconds'], 120.0)
+        self.assertEqual(body['profile_coverage']['covered_seconds'], 120.0)
         self.assertTrue(kwargs['check'])
         self.assertEqual(result['profile'], capture.name)
 
@@ -284,25 +329,202 @@ class ServerBenchProfileTests(unittest.TestCase):
         self.assertNotIn('profile', result)
         self.assertIn(CAPTURE_PATH, result['profile_error'])
         self.assertFalse(result['profile_coverage']['saved'])
+        self.assertFalse(result['profile_coverage']['attached'])
         self.assertFalse(result['profile_coverage']['complete'])
 
     def test_a_failing_attach_is_noted_and_the_run_stands(self):
         def fails(argv, **kwargs):
             raise subprocess.CalledProcessError(1, argv)
 
-        result = {'server': 'sunrise', 'measured_seconds': 120.0}
+        result = {'server': 'sunrise', 'measured_seconds': 120.0,
+                  'measure_window': {'start_unix': 1000.0, 'end_unix': 1120.0, 'seconds': 120.0}}
         clock = FakeClock()
+        capture_bytes = make_capture_bytes(1000.0, 120.0)
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
             source = directory / CAPTURE_PATH
             source.parent.mkdir()
-            source.write_bytes(b'capture')
+            source.write_bytes(capture_bytes)
             finish_profile(FakeServer([SAVED_LINE], directory=directory),
                            _session(after_start=0, requested_seconds=120), result, directory, 'run-1',
                            run=fails, monotonic=clock.monotonic, sleep=clock.sleep)
-            self.assertEqual((directory / result['profile']).read_bytes(), b'capture')
+            self.assertEqual((directory / result['profile']).read_bytes(), capture_bytes)
         self.assertIn('profile_error', result)
         self.assertTrue(result['profile_coverage']['saved'])
+        self.assertFalse(result['profile_coverage']['attached'])
+        self.assertFalse(result['profile_coverage']['complete'])
+
+    def test_early_shutdown_and_short_capture_are_not_marked_complete(self):
+        clock = FakeClock()
+        ok = lambda *a, **k: subprocess.CompletedProcess(a[0], 0)
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            source = directory / CAPTURE_PATH
+            source.parent.mkdir()
+
+            source.write_bytes(make_capture_bytes(1000.0, 10.0, reason=4))
+            shutdown_result = {'server': 'sunrise', 'measured_seconds': 10.0,
+                               'measure_window': {'start_unix': 1000.0, 'end_unix': 1010.0, 'seconds': 10.0}}
+            finish_profile(FakeServer([SAVED_LINE], directory=directory),
+                           _session(after_start=0, requested_seconds=10), shutdown_result,
+                           directory / 'out', 'early-shutdown',
+                           run=ok, monotonic=clock.monotonic, sleep=clock.sleep)
+            cov = shutdown_result['profile_coverage']
+            self.assertTrue(cov['saved'])
+            self.assertEqual(cov['stop_reason'], 'shutdown')
+            self.assertFalse(cov['complete'])
+            self.assertTrue(cov['partial'])
+
+            source.write_bytes(make_capture_bytes(2000.0, 2.0, reason=1))
+            short_result = {'server': 'sunrise', 'measured_seconds': 5.0,
+                            'measure_window': {'start_unix': 2000.0, 'end_unix': 2005.0, 'seconds': 5.0}}
+            finish_profile(FakeServer([SAVED_LINE], directory=directory),
+                           _session(after_start=0, requested_seconds=5), short_result,
+                           directory / 'out', 'short-capture',
+                           run=ok, monotonic=clock.monotonic, sleep=clock.sleep)
+            cov = short_result['profile_coverage']
+            self.assertTrue(cov['saved'])
+            self.assertFalse(cov['complete'])
+            self.assertTrue(cov['partial'])
+            self.assertEqual(cov['capture_seconds'], 2.0)
+            self.assertEqual(cov['covered_seconds'], 2.0)
+
+    def test_corrupt_or_missing_stop_capture_is_rejected_and_removed(self):
+        clock = FakeClock()
+        calls = []
+        cases = (
+            ('invalid-gzip', b'not-a-gzip-stream'),
+            ('missing-stop', make_capture_bytes(1000.0, 10.0, include_stop=False)),
+        )
+        for label, payload in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as folder:
+                directory = Path(folder)
+                source = directory / CAPTURE_PATH
+                source.parent.mkdir()
+                source.write_bytes(payload)
+                output = directory / 'out'
+                result = {'server': 'sunrise', 'measured_seconds': 10.0,
+                          'measure_window': {'start_unix': 1000.0, 'end_unix': 1010.0, 'seconds': 10.0}}
+                finish_profile(FakeServer([SAVED_LINE], directory=directory),
+                               _session(after_start=0, requested_seconds=10), result, output, label,
+                               run=lambda *a, **k: calls.append(a), monotonic=clock.monotonic, sleep=clock.sleep)
+                self.assertEqual(calls, [])
+                self.assertNotIn('profile', result)
+                self.assertIn('profile_error', result)
+                self.assertFalse(result['profile_coverage']['saved'])
+                self.assertFalse(result['profile_coverage']['attached'])
+                self.assertFalse(result['profile_coverage']['complete'])
+                self.assertFalse(result['profile_coverage']['partial'])
+                self.assertEqual(result['profile_coverage']['covered_seconds'], 0.0)
+                self.assertFalse((output / f'{label}.hzperf').exists())
+
+    def test_read_capture_bounds_selects_server_and_validates_fields(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'cap.hzperf'
+            client_start = _encode_len_delimited(
+                2, _encode_field(1, 0, _encode_varint(1)) + _encode_field(4, 0, _encode_varint(500_000)))
+            client_stop = _encode_len_delimited(
+                23, _encode_field(1, 0, _encode_varint(1)) + _encode_field(2, 1, struct.pack('<d', 1.0))
+                + _encode_field(3, 0, _encode_varint(3)))
+            path.write_bytes(make_capture_bytes(1000.0, 12.5, reason=1, side=2,
+                                                extra_top_level=client_start + client_stop))
+            bounds = read_capture_bounds(path)
+            self.assertEqual((bounds.started_unix_s, bounds.duration_s, bounds.stop_reason),
+                             (1000.0, 12.5, 'normal'))
+
+            for label, bad in (
+                ('zero-start', make_capture_bytes(0.0, 10.0)),
+                ('negative-duration', make_capture_bytes(1000.0, -1.0)),
+                ('nan-duration', make_capture_bytes(1000.0, float('nan'))),
+                ('inf-duration', make_capture_bytes(1000.0, float('inf'))),
+                ('bad-wire-type', gzip.compress(_encode_field(99, 3, b''))),
+            ):
+                with self.subTest(label=label):
+                    path.write_bytes(bad)
+                    with self.assertRaises(ValueError):
+                        read_capture_bounds(path)
+
+    def test_repeat_runs_emit_distinct_artifacts_and_refuse_overwrite(self):
+        attached = []
+
+        def fake_attach(capture, record, directory, run=subprocess.run):
+            body = Path(directory) / 'run-record.json'
+            body.write_text(json.dumps(record))
+            attached.append((Path(capture), json.loads(body.read_text())))
+
+        capture_bytes = make_capture_bytes(1000.0, 10.0)
+
+        class StubServer:
+            def __init__(self, command, directory, log_path, env=None):
+                self.directory = Path(directory)
+                self.process = SimpleNamespace(pid=42, poll=lambda: None)
+                source = self.directory / CAPTURE_PATH
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(capture_bytes)
+                self._lines = [STARTED_LINE, SAVED_LINE]
+
+            def wait_for(self, pattern, timeout, after=0):
+                return None
+
+            def count(self):
+                return 0
+
+            def console(self, line):
+                return None
+
+            def since(self, n):
+                return self._lines[n:]
+
+            def stop(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as folder:
+            argv = ['server_bench.py', '--servers', 'sunrise', '--bots', '1', '--behaviour', 'idle',
+                    '--repeat', '2', '--seconds', '10', '--warmup', '0', '--join-every', '0']
+            with mock.patch('sys.argv', argv), \
+                    mock.patch.object(sb.lab, 'LOCAL', Path(folder)), \
+                    mock.patch.object(sb.lab, 'free_port', return_value=25568), \
+                    mock.patch.object(sb, 'versions', return_value={}), \
+                    mock.patch.object(sb, 'server_command', return_value=['true']), \
+                    mock.patch.object(sb, 'bots_command', return_value=['true']), \
+                    mock.patch.object(sb, 'Server', StubServer), \
+                    mock.patch.object(sb, 'sample_server_window', return_value=(10.0, 20.0, [1000], [5.0], [], [], 0)), \
+                    mock.patch.object(sb.time, 'time', side_effect=[999.0, 999.5, 1000.0, 1010.0, 999.0, 999.5, 1000.0, 1010.0]), \
+                    mock.patch.object(sb.time, 'sleep', return_value=None), \
+                    mock.patch.object(sb.subprocess, 'run', return_value=SimpleNamespace(stdout='')), \
+                    mock.patch('tools.server_bench_profile.attach_run', side_effect=fake_attach), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                sb.main()
+            report = json.loads((Path(folder) / 'server-bench' / 'report.json').read_text())
+            runs = report['runs']
+            self.assertEqual([r['round'] for r in runs], [1, 2])
+            self.assertEqual([r['profile'] for r in runs], ['sunrise-idle-1-r1.hzperf', 'sunrise-idle-1-r2.hzperf'])
+            self.assertEqual([r['run_id'] for r in runs], ['sunrise-idle-1-r1', 'sunrise-idle-1-r2'])
+            for r in runs:
+                self.assertTrue((Path(folder) / 'server-bench' / r['profile']).is_file())
+            self.assertEqual(len(attached), 2)
+            self.assertNotEqual(attached[0][0], attached[1][0])
+            self.assertNotEqual(attached[0][1], attached[1][1])
+            self.assertEqual([rec['round'] for _, rec in attached], [1, 2])
+            self.assertEqual([rec['run_id'] for _, rec in attached], ['sunrise-idle-1-r1', 'sunrise-idle-1-r2'])
+
+            existing = Path(folder) / 'server-bench' / 'sunrise-idle-1-r1.hzperf'
+            original = existing.read_bytes()
+            dup_result = {'server': 'sunrise', 'measured_seconds': 10.0,
+                          'measure_window': {'start_unix': 1000.0, 'end_unix': 1010.0, 'seconds': 10.0}}
+            src_dir = Path(folder) / 'dup'
+            (src_dir / CAPTURE_PATH).parent.mkdir(parents=True)
+            (src_dir / CAPTURE_PATH).write_bytes(make_capture_bytes(1000.0, 10.0))
+            finish_profile(FakeServer([SAVED_LINE], directory=src_dir),
+                           _session(after_start=0, requested_seconds=10), dup_result,
+                           Path(folder) / 'server-bench', 'sunrise-idle-1-r1',
+                           run=lambda *a, **k: None, monotonic=FakeClock().monotonic, sleep=lambda _s: None)
+            self.assertEqual(existing.read_bytes(), original)
+            self.assertNotIn('profile', dup_result)
+            self.assertIn('refusing to overwrite', dup_result['profile_error'])
+            self.assertFalse(dup_result['profile_coverage']['saved'])
+            self.assertFalse(dup_result['profile_coverage']['attached'])
+            self.assertFalse(dup_result['profile_coverage']['complete'])
 
     def test_stale_start_and_save_pairs_are_ignored(self):
         clock = FakeClock()
@@ -314,8 +536,9 @@ class ServerBenchProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
             (directory / STALE_PATH).parent.mkdir(parents=True)
-            (directory / STALE_PATH).write_bytes(b'stale-capture')
-            (directory / CAPTURE_PATH).write_bytes(b'current-capture')
+            (directory / STALE_PATH).write_bytes(make_capture_bytes(900.0, 5.0))
+            current_bytes = make_capture_bytes(1000.0, 60.0)
+            (directory / CAPTURE_PATH).write_bytes(current_bytes)
             server = FakeServer(
                 [STALE_STARTED_LINE, STALE_SAVED_LINE],
                 directory=directory,
@@ -326,13 +549,15 @@ class ServerBenchProfileTests(unittest.TestCase):
                                     timeout=5.0, poll_interval=1.0, monotonic=clock.monotonic, sleep=clock.sleep)
             self.assertEqual(session.capture_path, CAPTURE_PATH)
             self.assertEqual(session.after_start, 3)
-            result = {'server': 'sunrise', 'measured_seconds': 60.0}
+            result = {'server': 'sunrise', 'measured_seconds': 60.0,
+                      'measure_window': {'start_unix': 1000.0, 'end_unix': 1060.0, 'seconds': 60.0}}
             finish_profile(server, session, result, directory / 'out', 'current',
                            run=lambda *a, **k: subprocess.CompletedProcess(a[0], 0),
                            timeout=5.0, poll_interval=1.0, monotonic=clock.monotonic, sleep=clock.sleep)
-            self.assertEqual((directory / 'out' / 'current.hzperf').read_bytes(), b'current-capture')
+            self.assertEqual((directory / 'out' / 'current.hzperf').read_bytes(), current_bytes)
             self.assertEqual(result['profile_coverage']['capture_path'], CAPTURE_PATH)
             self.assertTrue(result['profile_coverage']['complete'])
+            self.assertTrue(result['profile_coverage']['attached'])
 
     def test_start_refusals_and_crash_fail_immediately_past_stale_start(self):
         cases = [
@@ -438,6 +663,19 @@ class ServerBenchProfileTests(unittest.TestCase):
         measured = [(74.9, {'t': 1}), (75.0, {'t': 2}), (80.0, {'t': 3}), (85.0, {'t': 4}), (85.1, {'t': 5})]
         self.assertEqual([s['t'] for s in select_bot_window(measured, start, end)], [2, 3, 4])
 
+    def test_sample_server_window_respects_deadline_before_sleep_or_query(self):
+        clock = FakeClock(start=20.0)
+        sleeps, queries = [], []
+        server = FakeServer(process=SimpleNamespace(pid=99, poll=lambda: None))
+        start, end, rss, _, ticks, _, _ = sample_server_window(
+            server, 10, sample_usage=lambda _pid: (1024, clock.monotonic()),
+            query_tick=lambda _srv: (queries.append(clock.now) or {'average': 1.0, 'p50': 1.0, 'p95': 1.0, 'p99': 1.0}),
+            interval=1.0, query_interval=1.0, monotonic=clock.monotonic,
+            sleep=lambda s: (sleeps.append(s), clock.sleep(s)),
+            start_at=10.0, deadline=20.0,
+        )
+        self.assertEqual((start, end, sleeps, queries, rss, ticks), (10.0, 20.0, [], [], [], []))
+
     def test_over_cap_run_marks_partial_coverage_and_matches_attachment(self):
         clock = FakeClock(start=100.0)
         calls = []
@@ -451,7 +689,7 @@ class ServerBenchProfileTests(unittest.TestCase):
             directory = Path(folder)
             source = directory / CAPTURE_PATH
             source.parent.mkdir()
-            source.write_bytes(b'capped-capture')
+            source.write_bytes(make_capture_bytes(2000.0, 600.0, reason=2))
             server = FakeServer(
                 directory=directory,
                 on_console=lambda cmd: STARTED_LINE if cmd.startswith('sunrise-report ') else None,
@@ -465,6 +703,7 @@ class ServerBenchProfileTests(unittest.TestCase):
                 'profile_recording': True,
                 'profile_seconds': session.requested_seconds,
                 'measured_seconds': 900.0,
+                'measure_window': {'start_unix': 2000.0, 'end_unix': 2900.0, 'seconds': 900.0},
                 'profile_coverage': build_profile_coverage(session, 900.0, 2000.0, saved=False),
             }
             server.lines.append(SAVED_LINE)
@@ -479,6 +718,8 @@ class ServerBenchProfileTests(unittest.TestCase):
             'cap_seconds': 600,
             'requested_seconds': 600,
             'measured_seconds': 900.0,
+            'capture_seconds': 600.0,
+            'stop_reason': 'window_cap',
             'start_offset_seconds': 0.0,
             'end_offset_seconds': 600.0,
             'covered_seconds': 600.0,
@@ -487,6 +728,7 @@ class ServerBenchProfileTests(unittest.TestCase):
             'ack_delay_seconds': 0.0,
             'capture_path': CAPTURE_PATH,
             'saved': True,
+            'attached': True,
         })
         [attached] = calls
         self.assertEqual(attached['profile_coverage'], cov)
