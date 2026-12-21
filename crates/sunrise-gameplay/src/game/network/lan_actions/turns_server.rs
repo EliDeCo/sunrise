@@ -1432,7 +1432,7 @@ impl crate::game::ServerGame<'_> {
             self.stat_criteria_changed(&name, stats);
         }
         if let Some(pos) = opened {
-            self.lan_open_container(lp, conn, pos);
+            self.lan_open_used_container(lp, conn, pos, ui.block_open);
         }
         if let Some(station) = station {
             self.lan_station_opened(lp, conn, station);
@@ -1442,6 +1442,7 @@ impl crate::game::ServerGame<'_> {
             lectern,
             command_block,
             mount,
+            block_open: _,
         } = ui;
         if let Some(edit) = sign_editor {
             self.lan_open_sign_editor(lp, conn, edit);

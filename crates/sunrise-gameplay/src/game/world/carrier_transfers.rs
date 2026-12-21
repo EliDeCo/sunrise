@@ -15,7 +15,7 @@
 //! breaking (`Game::break_block`), every mod write through the level's
 //! write gate (`native_level_write_allowed`), pistons
 //! (`Game::allow_piston_move`) and block-entity container opening
-//! (`refuse_locked_container`). With no operation in flight the check is
+//! (`container_fenced`). With no operation in flight the check is
 //! one load of an empty set.
 
 use crate::game::ServerGame;

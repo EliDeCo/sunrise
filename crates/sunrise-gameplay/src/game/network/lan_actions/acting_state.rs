@@ -26,12 +26,23 @@ pub(in crate::game) struct PendingSignEditor {
 
 /// Authoritative UI open requests recorded during one server guest turn,
 /// drained to clientbound packets on turn exit (`turns_server.rs:876-890`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::game) struct BlockOpenClearance {
+    pub pos: (i32, i32, i32),
+    pub menu: &'static str,
+    pub state: sunrise_world::registry::BlockStateId,
+    pub generation: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::game) struct ServerPendingGuestUi {
     pub sign_editor: Option<PendingSignEditor>,
     pub lectern: Option<(i32, i32, i32)>,
     pub command_block: Option<(i32, i32, i32)>,
     pub mount: Option<u32>,
+    /// The block and menu type the turn's use already had authorized
+    /// (`authorize_block_use`), for the menu install that ends the turn.
+    pub block_open: Option<BlockOpenClearance>,
 }
 
 impl ServerGame<'_> {
@@ -146,6 +157,20 @@ impl ServerGame<'_> {
             "server_clear_acting_input called on Client role"
         );
         lp.pl.action.input = ServerActingInput::default();
+    }
+
+    pub(in crate::game) fn server_record_block_open(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: (i32, i32, i32),
+        menu: &'static str,
+    ) {
+        lp.pl.out.pending_ui.block_open = Some(BlockOpenClearance {
+            pos,
+            menu,
+            state: lp.common.lv.world.block(pos.0, pos.1, pos.2),
+            generation: lp.common.lv.world.block_entities.generation(&pos),
+        });
     }
 
     #[allow(dead_code)]

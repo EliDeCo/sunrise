@@ -132,7 +132,7 @@ pub(crate) mod tests {
                     ));
                 });
                 // The block entity's container does not open.
-                assert!(game.refuse_locked_container(lp, (4, 64, 4), "minecraft:chest"));
+                assert!(game.container_fenced(lp, (4, 64, 4)));
                 // Every mod write through the level gate refuses.
                 let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
                 assert!(!game.native_level_write_allowed(lp, level, fenced));
@@ -140,7 +140,7 @@ pub(crate) mod tests {
                 // No operation, no refusals: the checks cost one set load.
                 lp.common.lv.world.carrier_fences.unlock_cell(fenced);
                 assert!(game.native_level_write_allowed(lp, level, fenced));
-                assert!(!game.refuse_locked_container(lp, (4, 64, 4), "minecraft:chest"));
+                assert!(!game.container_fenced(lp, (4, 64, 4)));
             });
         });
     }
