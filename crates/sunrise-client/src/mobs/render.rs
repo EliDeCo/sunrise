@@ -4275,12 +4275,7 @@ mod tests {
     /// that are not display copies take them.
     #[test]
     fn a_display_copy_draws_no_red_and_no_white_flash_and_keeps_the_state() {
-        let mut hurt = Mob::new(
-            1,
-            crate::mobs::sensor_scan_tests::kind(),
-            sunrise_core::geometry::Vec3::ZERO,
-            0.0,
-        );
+        let mut hurt = Mob::new(crate::mobs::sensor_scan_tests::kind(), 0.0);
         hurt.hurt_time = 5;
         let mut dying = hurt.clone();
         dying.hurt_time = 0;
@@ -4289,7 +4284,7 @@ mod tests {
         let creeper = std::sync::Arc::make_mut(&mut kind);
         creeper.id = "minecraft:creeper".into();
         creeper.species = Species::Creeper;
-        let mut swelling = Mob::new(2, kind, sunrise_core::geometry::Vec3::ZERO, 0.0);
+        let mut swelling = Mob::new(kind, 0.0);
         // (15 + 0.4) / 28 = 0.55: CreeperRenderer.getWhiteOverlayProgress 0.55, column 8.
         swelling.previous_swell = 15;
         swelling.swell = 16;
