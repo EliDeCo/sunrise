@@ -554,6 +554,12 @@ fn parse_entry(
     })
 }
 
+/// A composed root's folder (its own `data/` layout) of content mods' enchantments, read only by [`Enchantments::load`].
+pub const ROOT_ONLY_REGISTRIES: &str = "sunrise-root-only-registries";
+
+/// A root-only file that hides the root's own entry: a condition-false override.
+pub const ROOT_ONLY_TOMBSTONE: &[u8] = b"null";
+
 impl Enchantments {
     /// Use the same frozen registry and resolved tags as player damage.
     pub fn bind_damage_catalog(&mut self, catalog: &sunrise_world::damage_source::Catalog) {
@@ -569,12 +575,24 @@ impl Enchantments {
                 .collect(),
         );
     }
-    /// Load and bind the selected enchantment effects; decode errors name the definition.
+    /// Load a root alone: no pack stack holds the content mods' entries here, so they come from [`ROOT_ONLY_REGISTRIES`].
     pub fn load(
         root: &Path,
         defaults: &sunrise_world::item_defaults::ItemDefaults,
     ) -> crate::Result<Self> {
-        Self::load_with(root, &sunrise_world::loot::PackOverlay::NONE, defaults)
+        let overlay = &sunrise_world::loot::PackOverlay::NONE;
+        let mut files = Self::definition_files(root, overlay);
+        let layer = root.join(ROOT_ONLY_REGISTRIES);
+        for (id, bytes) in sunrise_world::damage_source::resource_files(&layer, "enchantment")? {
+            if bytes == ROOT_ONLY_TOMBSTONE {
+                files.remove(&id);
+            } else if let Some(value) =
+                sunrise_world::json_folder::enchantment_definition(&bytes, &layer.join(&id))
+            {
+                files.insert(id, value);
+            }
+        }
+        Self::from_definitions(root, overlay, defaults, files)?.with_entity_tags(root, overlay)
     }
     /// `RegistryDataLoader.load`: load from a resource root; `overlay` (world-pack content
     /// files) overrides definitions and joins enchantment tags in pack order, a
@@ -584,11 +602,18 @@ impl Enchantments {
         overlay: &sunrise_world::loot::PackOverlay,
         defaults: &sunrise_world::item_defaults::ItemDefaults,
     ) -> crate::Result<Self> {
-        let mut enchantments = Self::load_definitions(root, overlay, defaults)?;
+        Self::load_definitions(root, overlay, defaults)?.with_entity_tags(root, overlay)
+    }
+
+    fn with_entity_tags(
+        mut self,
+        root: &Path,
+        overlay: &sunrise_world::loot::PackOverlay,
+    ) -> crate::Result<Self> {
         use crate::items::ingredient_defaults::{LoadEntityTags, component_tables};
         let (_, tags) = component_tables(root, overlay, LoadEntityTags::Prepared)?;
-        enchantments.entity_tags = tags.members().clone();
-        Ok(enchantments)
+        self.entity_tags = tags.members().clone();
+        Ok(self)
     }
 
     pub(crate) fn load_definitions(
@@ -596,11 +621,25 @@ impl Enchantments {
         overlay: &sunrise_world::loot::PackOverlay,
         defaults: &sunrise_world::item_defaults::ItemDefaults,
     ) -> crate::Result<Self> {
-        // ORDER: RegistryDataLoader enchantment entries, sorted by id
-        let mut files: BTreeMap<String, Value> =
-            crate::items::data_files(root, "enchantment", overlay)
-                .into_iter()
-                .collect();
+        let files = Self::definition_files(root, overlay);
+        Self::from_definitions(root, overlay, defaults, files)
+    }
+
+    fn definition_files(
+        root: &Path,
+        overlay: &sunrise_world::loot::PackOverlay,
+    ) -> BTreeMap<String, Value> {
+        crate::items::data_files(root, "enchantment", overlay)
+            .into_iter()
+            .collect()
+    }
+
+    fn from_definitions(
+        root: &Path,
+        overlay: &sunrise_world::loot::PackOverlay,
+        defaults: &sunrise_world::item_defaults::ItemDefaults,
+        mut files: BTreeMap<String, Value>, // ORDER: RegistryDataLoader enchantment entries, sorted by id
+    ) -> crate::Result<Self> {
         if files.values().any(HolderSetBinding::needed) {
             let binding =
                 HolderSetBinding::load(root, overlay, defaults, files.keys().cloned().collect())?;

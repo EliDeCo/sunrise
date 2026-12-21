@@ -228,8 +228,8 @@ pub fn build_with_conditions(
     let mut modifier_order = 0;
     let mut worldgen_files = BTreeMap::new(); // LOOKUP
     let mut worldgen_order = 0;
-    // Damage type definitions by file: a later layer's file wins, as in a pack stack.
-    let mut damage_type_files = BTreeMap::new(); // LOOKUP
+    // Damage type and enchantment definitions by file: a later layer's file wins, as in a pack stack.
+    let mut registry_files = BTreeMap::new(); // LOOKUP
     let mut namespaces: std::collections::BTreeSet<String> = mods // LOOKUP
         .iter()
         .flat_map(|m| m.content.namespaces.iter().cloned()) // ORDER-FREE: collected into a BTreeSet
@@ -281,8 +281,8 @@ pub fn build_with_conditions(
                         worldgen_order += 1;
                         continue;
                     }
-                    if is_damage_type_file(&file) {
-                        damage_type_files.insert(file, (&m.id, layer));
+                    if let Some(registry) = RootRegistry::of(&file) {
+                        registry_files.insert(file, (&m.id, layer, registry));
                     }
                     continue;
                 }
@@ -337,22 +337,9 @@ pub fn build_with_conditions(
         static_view.apply_to(&conditions.clone().with_features(["minecraft:vanilla"]));
     let conditions = &bound_conditions;
 
-    // RegistryDataLoader loads every pack's `damage_type` entries before TagLoader binds
-    // `tags/damage_type`, and the tag files merged below name the mods' types. The root
-    // holds their definitions too, so a loader that reads the root alone (the startup
-    // damage catalog, structure mobs' tables, the client sync preload) binds vanilla's
-    // damage tags against the same registry instead of failing every tag naming one (#6120).
-    // Those loaders read the root with the vanilla-only inventory, so the winning file's
-    // `neoforge:conditions` are decided here, once, with the owning load's, as for the
-    // worldgen and modifier files: a file that fails them is left out, and one that holds
-    // is written without the key.
-    // A file that can't be read, isn't JSON or has no extractable `neoforge:value` is left
-    // out of the root with a warning instead of failing the build: it stays in the mod's
-    // own pack, so RegistryDataLoader still reports it when a world opens, where vanilla
-    // and NeoForge report a broken registry entry, and startup isn't blocked by it.
-
     // ORDER-FREE: sorted keys
-    for (file, (owner, layer)) in &damage_type_files {
+    for (file, (owner, layer, registry)) in &registry_files {
+        let target = registry.target(file);
         let left_out = "left out of the content root; the world's registry load reports it";
         let Some(bytes) = layer.data.read(file) else {
             warnings.push(format!("mod {owner}: {file}: unreadable; {left_out}"));
@@ -366,10 +353,14 @@ pub fn build_with_conditions(
             }
         };
         if !conditions.allows_file(&doc, file) {
+            // A condition-false override hides the base's entry, as the world load's tombstone does.
+            if matches!(registry, RootRegistry::Enchantment) {
+                overlay.write(&target, crate::enchant::ROOT_ONLY_TOMBSTONE)?;
+            }
             continue;
         }
         match without_conditions(&bytes, owner, file) {
-            Ok(payload) => overlay.write(file, &payload)?,
+            Ok(payload) => overlay.write(&target, &payload)?,
             Err(e) => warnings.push(format!("{e}; {left_out}")),
         }
     }
@@ -733,18 +724,36 @@ fn lock_roots(roots: &Path) -> Result<Option<fs::File>> {
     }
 }
 
-/// `data/<ns>/damage_type/<path>.json`: an entry of `Registries.DAMAGE_TYPE`.
-fn is_damage_type_file(file: &str) -> bool {
-    file.strip_prefix("data/")
-        .and_then(|rest| rest.split_once('/'))
-        .and_then(|(_, rest)| rest.strip_prefix("damage_type/"))
-        .is_some_and(|path| path.ends_with(".json"))
+/// A registry whose mod entries root-only readers need beside the merged vanilla tags.
+#[derive(Clone, Copy)]
+enum RootRegistry {
+    DamageType,
+    Enchantment,
 }
 
-/// A damage type file's bytes without `neoforge:conditions`, decoded as
-/// `ConditionalOps.ConditionalDecoder` does (`conditions::into_payload`) but on the raw
-/// text, so a number is read from its original decimal as the codec does. A file without
-/// the key is returned as it is.
+impl RootRegistry {
+    /// The registry `data/<ns>/<kind>/<path>.json` is an entry of.
+    fn of(file: &str) -> Option<Self> {
+        let (_, rest) = file.strip_prefix("data/")?.split_once('/')?;
+        let (kind, path) = rest.split_once('/')?;
+        let registry = match kind {
+            "damage_type" => Self::DamageType,
+            "enchantment" => Self::Enchantment,
+            _ => return None,
+        };
+        path.ends_with(".json").then_some(registry)
+    }
+
+    /// Enchantment copies stay out of the root's `data/`, which world loads read beside the pack stack.
+    fn target(self, file: &str) -> String {
+        match self {
+            Self::DamageType => file.to_owned(),
+            Self::Enchantment => format!("{}/{file}", crate::enchant::ROOT_ONLY_REGISTRIES),
+        }
+    }
+}
+
+/// The bytes without `neoforge:conditions`, decoded as `ConditionalOps` does but on the raw text, which keeps each number's decimal.
 fn without_conditions(bytes: &[u8], owner: &str, file: &str) -> Result<Vec<u8>> {
     use serde_json::value::RawValue;
     let mut fields: BTreeMap<String, Box<RawValue>> = // LOOKUP
