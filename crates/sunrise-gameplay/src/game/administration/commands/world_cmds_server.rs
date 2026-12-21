@@ -652,6 +652,8 @@ impl crate::game::ServerGame<'_> {
         let plan =
             self.prepare_knockback_credit(lp, id as i32, damage.attacker, lp.pl.combat.0.attack());
         let attack = lp.pl.combat.0.attack();
+        let decision =
+            crate::game::server_side::entity_server::causer_decision!(lp; self, attack.attacker);
         let hit_dim = lp.common.lv.dim();
         let mut credit = plan.lend(key, &mut lp.common.lv.bodies.living);
         let Some(mut base) = lp.common.lv.store.base(key).copied() else {
@@ -662,9 +664,15 @@ impl crate::game::ServerGame<'_> {
         else {
             return false;
         };
-        let Some(mob) = lp.common.lv.bodies.mobs.get_mut(key) else {
+        if !lp.common.lv.bodies.mobs.contains(key) {
             return false;
-        };
+        }
+        crate::game::server_side::entity_server::victim_and_causer!(lp;
+            self,
+            key,
+            attack.attacker,
+            decision => mob, lend
+        );
         let (queued, old_health) = (mob.outbox.len(), synced.health());
         let hurt = mob.damage(
             &mut base,
@@ -673,7 +681,7 @@ impl crate::game::ServerGame<'_> {
                 self,
                 attack,
                 &mut credit,
-                None
+                lend
             ),
             amount,
             damage,
