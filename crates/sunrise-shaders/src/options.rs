@@ -259,9 +259,18 @@ pub fn read_properties(
 ) -> (crate::Properties, Vec<String>) {
     // The answers start from none: a set the caller reuses may hold another pack's.
     macros.drop_feature_answers();
+    if pack.cancelled() {
+        return (crate::Properties::default(), Vec::new());
+    }
     // The file and the options are read once, so both reads see the same pack.
     let text = pack.read_text("shaders.properties").unwrap_or_default();
+    if pack.cancelled() {
+        return (crate::Properties::default(), Vec::new());
+    }
     let options = with_options(pack, macros);
+    if pack.cancelled() {
+        return (crate::Properties::default(), Vec::new());
+    }
     let (properties, notes, _) = read_properties_with_options(&text, options, macros);
     (properties, notes)
 }
@@ -790,10 +799,15 @@ fn option_texts(pack: &Pack, apply_chosen: bool) -> Vec<String> {
 }
 
 fn option_texts_with_cap(pack: &Pack, apply_chosen: bool, max_bytes: usize) -> Vec<String> {
-    let paths = pack.all_files();
-    let known: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+    if pack.cancelled() {
+        return Vec::new();
+    }
+    let paths = pack.source_files(&SOURCES);
     let mut root_pairs: Vec<(&str, String)> = Vec::new();
-    for path in paths.iter().filter(|path| source(path)) {
+    for path in &paths {
+        if pack.cancelled() {
+            return Vec::new();
+        }
         let text = if apply_chosen {
             pack.read_text(path)
         } else {
@@ -808,14 +822,17 @@ fn option_texts_with_cap(pack: &Pack, apply_chosen: bool, max_bytes: usize) -> V
         root_pairs.iter().map(|(p, t)| (*p, t.as_str())),
         max_bytes,
         |path, remaining| {
-            if !known.contains(path) {
-                return OptionRead::Missing;
+            if pack.cancelled() {
+                return OptionRead::OverBudget;
             }
             pack.read_text_capped(path, remaining, apply_chosen)
         },
         String::as_str,
         |_, text| extra.push(text),
     );
+    if pack.cancelled() {
+        return Vec::new();
+    }
     let mut texts: Vec<String> = root_pairs.into_iter().map(|(_, t)| t).collect();
     texts.extend(extra);
     texts

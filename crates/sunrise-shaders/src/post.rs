@@ -402,8 +402,13 @@ pub(crate) fn compute_paths(
 /// whether `program.<name>.enabled` turns a program off, whether the shadow pass runs and with
 /// geometry inputs, which program of a fallback list draws, and whether a drawn program
 /// translates before its compute programs are read.
+const STAGE_EXTS: [&str; 6] = ["vsh", "fsh", "gsh", "csh", "tcs", "tes"];
+
 pub fn program_stages(pack: &Pack, folder: &str, mod_programs: &[String]) -> Vec<String> {
-    let files: std::collections::HashSet<String> = (pack.files_in(folder).into_iter())
+    if pack.cancelled() {
+        return Vec::new();
+    }
+    let files: BTreeSet<String> = (pack.files_in(folder, Some(&STAGE_EXTS)).into_iter())
         .map(|f| match folder {
             "" => f,
             d => format!("{d}/{f}"),
@@ -1186,6 +1191,17 @@ fn buffer_object_file(pack: &Pack, object: BufferObject) -> Result<BufferObject,
     })
 }
 
+struct CancelGuard<'a> {
+    pack: &'a mut Pack,
+    previous: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.pack.replace_cancel(self.previous.take());
+    }
+}
+
 pub fn load_post(
     pack: &Pack,
     folder: &str,
@@ -1194,6 +1210,24 @@ pub fn load_post(
     inputs: &GameInputs,
 ) -> Post {
     load_post_inner(pack, folder, properties, macros, inputs, false).0
+}
+
+/// Loads a pack on a worker and discards partial translation when cancelled.
+pub fn load_post_cancellable(
+    pack: &mut Pack,
+    folder: &str,
+    properties: &Properties,
+    macros: &Macros,
+    inputs: &GameInputs,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Option<Post> {
+    let previous = pack.replace_cancel(Some(cancel));
+    let guard = CancelGuard { pack, previous };
+    if guard.pack.cancelled() {
+        return None;
+    }
+    let post = load_post_inner(guard.pack, folder, properties, macros, inputs, false).0;
+    (!guard.pack.cancelled()).then_some(post)
 }
 
 /// Loads a post-processing pack and returns the preprocessed byte size of every stage in its
@@ -1280,10 +1314,16 @@ fn load_post_inner(
         hdr: inputs.hdr,
     };
     // One file's work for every size's options, as for the file itself.
+    if pack.cancelled() {
+        return (post, BTreeMap::new());
+    }
     let options = crate::with_options(pack, macros).for_file();
     // `indirect.<pass>`, by pass, read as each compute shader loads.
     let mut indirect = std::collections::BTreeMap::new();
     for e in &properties.entries {
+        if pack.cancelled() {
+            return (post, BTreeMap::new());
+        }
         if let Some(pass) = e.key.strip_prefix("indirect.") {
             indirect.insert(pass, e.value.as_str());
             continue;
@@ -1332,12 +1372,19 @@ fn load_post_inner(
     let (textures, notes) = crate::load_textures(pack, properties);
     post.textures = textures;
     post.notes.extend(notes);
+    if pack.cancelled() {
+        return (post, BTreeMap::new());
+    }
+    let switches = crate::switches_on(pack);
+    if pack.cancelled() {
+        return (post, BTreeMap::new());
+    }
     let mut loader = Loader {
         pack,
         folder,
         properties,
         macros,
-        switches: crate::switches_on(pack),
+        switches,
         options,
         geometry: None,
         audit_sizes,
@@ -1360,6 +1407,10 @@ fn load_post_inner(
             _ => Target::Buffers,
         };
         for name in names {
+            if loader.pack.cancelled() {
+                drop(loader);
+                return (post, BTreeMap::new());
+            }
             if let Some(mut p) = loader.load(name, group, |v, f| {
                 translate_composite(v, f, target, limits)
             }) {
@@ -1373,6 +1424,10 @@ fn load_post_inner(
             }
         }
     }
+    if loader.pack.cancelled() {
+        drop(loader);
+        return (post, BTreeMap::new());
+    }
     let split_terrain = ["gbuffers_terrain_solid", "gbuffers_terrain_cutout"]
         .iter()
         .any(|n| loader.has(n));
@@ -1380,7 +1435,13 @@ fn load_post_inner(
     let [has_solid, has_cutout] =
         [&TERRAIN_SOLID, &TERRAIN_CUTOUT].map(|chain| chain.iter().any(|n| loader.has(n)));
     let mut gbuffers = |names: &[&str], group, inputs: &GbuffersInputs| {
+        if loader.pack.cancelled() {
+            return None;
+        }
         names.iter().find_map(|name| {
+            if loader.pack.cancelled() {
+                return None;
+            }
             // `alphaTest.<program>` replaces the geometry's default test (OQ-23).
             let key = properties.get(&format!("alphaTest.{name}"));
             let test = key.and_then(|v| crate::AlphaTest::parse(v.trim()));
@@ -1675,6 +1736,10 @@ fn load_post_inner(
         None => !flag("particles.before.deferred").unwrap_or(false),
     };
     loader.post.mod_programs = mod_programs;
+    if loader.pack.cancelled() {
+        drop(loader);
+        return (post, BTreeMap::new());
+    }
     load_shadow(
         &mut loader,
         inputs.terrain.as_ref(),
@@ -1682,7 +1747,7 @@ fn load_post_inner(
         [&inputs.terrain_geometry, &inputs.entity_geometry].map(Option::as_ref),
         &inputs.mod_programs,
     );
-    if audit_sizes {
+    if audit_sizes && !loader.pack.cancelled() {
         let unprocessed: Vec<String> = loader
             .pack
             .list(folder)
@@ -1699,6 +1764,9 @@ fn load_post_inner(
             .filter(|file| !loader.stage_sizes.borrow().contains_key(file))
             .collect();
         for file in unprocessed {
+            if loader.pack.cancelled() {
+                break;
+            }
             let _ = loader.preprocess(&file);
         }
     }
@@ -1719,6 +1787,9 @@ fn load_shadow(
     geometry: [Option<&crate::GeometryInputs>; 2],
     mod_requests: &[ModPackProgramRequest],
 ) {
+    if loader.pack.cancelled() {
+        return;
+    }
     let post = &*loader.post;
     let gbuffers = [
         &post.terrain,
@@ -1774,6 +1845,9 @@ fn load_shadow(
             .chain(std::iter::once("shadowcomp".to_owned()))
             .chain((1..=99).map(|n| format!("shadowcomp{n}")));
         for name in names {
+            if loader.pack.cancelled() {
+                return;
+            }
             // `shadow.fsh`'s shadow settings count too (`Config::read_formats_and_shadow`).
             let shadow = name == "shadow";
             loader.read_formats(&name, shadow);
@@ -1784,6 +1858,9 @@ fn load_shadow(
         std::iter::once("shadowcomp".to_owned()).chain((1..=99).map(|n| format!("shadowcomp{n}")));
     let limits = loader.limits;
     for name in names {
+        if loader.pack.cancelled() {
+            return;
+        }
         let program = loader.load(name, Group::ShadowComp, |v, f| {
             translate_composite(v, f, Target::Buffers, limits)
         });
@@ -1792,8 +1869,14 @@ fn load_shadow(
     let properties = loader.properties;
     let mut load =
         |names: &[&str], inputs: Option<&GbuffersInputs>, terrain: bool, cutout: bool| {
+            if loader.pack.cancelled() {
+                return None;
+            }
             let inputs = inputs?;
             names.iter().find_map(|name| {
+                if loader.pack.cancelled() {
+                    return None;
+                }
                 // Cutout geometry (leaves) casts the shadow of its texels only: the cutout test,
                 // unless `alphaTest.<program>` says otherwise, as for the gbuffers programs.
                 // Translucent terrain keeps no test, as gbuffers_water does.
@@ -1891,10 +1974,16 @@ fn load_shadow(
     loader.post.shadow_only_player = only_player;
     loader.post.shadow_only_lit_blocks = only_lit;
     for (idx, req) in mod_requests.iter().enumerate() {
+        if loader.pack.cancelled() {
+            return;
+        }
         if !req.group.shadow() {
             continue;
         }
         let resolved = req.programs.iter().find_map(|name| {
+            if loader.pack.cancelled() {
+                return None;
+            }
             let test = match properties.get(&format!("alphaTest.{name}")) {
                 Some(v) => crate::AlphaTest::parse(v.trim()).flatten(),
                 None => req.inputs.alpha_test,
@@ -1959,6 +2048,9 @@ impl Loader<'_> {
         group: Group,
         translate: impl FnOnce(&Preprocessed, &Preprocessed) -> Result<Program, Vec<crate::Error>>,
     ) -> Option<PostProgram> {
+        if self.pack.cancelled() {
+            return None;
+        }
         let path = |ext: &str| stage_path(self.folder, &name, ext);
         let (vsh, fsh) = (path("vsh"), path("fsh"));
         let read = program_read(
@@ -2042,7 +2134,13 @@ impl Loader<'_> {
             ProgramRead::Nothing | ProgramRead::Compute | ProgramRead::Drawn => {}
         }
         let vertex = self.preprocess(&vsh);
+        if self.pack.cancelled() {
+            return None;
+        }
         let fragment = self.preprocess(&fsh);
+        if self.pack.cancelled() {
+            return None;
+        }
         let problems: Vec<String> = [&vertex, &fragment]
             .iter()
             .flat_map(|pp| diagnostics(pp))
@@ -2101,6 +2199,9 @@ impl Loader<'_> {
         } else {
             Vec::new()
         };
+        if self.pack.cancelled() {
+            return None;
+        }
         Some(PostProgram {
             buffer_blends: buffer_blends(self.properties, &name),
             flips: flips(self.properties, &name),
@@ -2121,6 +2222,9 @@ impl Loader<'_> {
     /// enabled: those of its fragment shader, as [`Self::load`] reads them; with `shadow`, its
     /// shadow settings too.
     fn read_formats(&mut self, name: &str, shadow: bool) {
+        if self.pack.cancelled() {
+            return;
+        }
         let path = |ext: &str| stage_path(self.folder, name, ext);
         let (vsh, fsh) = (path("vsh"), path("fsh"));
         let on = enabled(
@@ -2134,6 +2238,9 @@ impl Loader<'_> {
             return;
         }
         let fragment = self.preprocess(&fsh);
+        if self.pack.cancelled() {
+            return;
+        }
         if shadow {
             self.post.config.read_formats_and_shadow(&fragment);
         } else {
@@ -2145,58 +2252,63 @@ impl Loader<'_> {
     /// (GLSL lets a write-only image omit it) get the one `image.*` gives them. A rewrite that
     /// changes the line count is recorded as a refusal on the stage file.
     fn preprocess(&self, path: &str) -> Preprocessed {
+        if self.pack.cancelled() {
+            return Preprocessed::from_source(path, "");
+        }
         #[cfg(test)]
         tests::STAGES_READ.with_borrow_mut(|read| read.push(path.to_owned()));
         let mut pp = preprocess(self.pack, path, self.macros);
-        let pp = if self.post.images.is_empty() || !pp.code().contains("image") {
-            pp
-        } else {
-            let source: Vec<&str> = pp.code().split('\n').collect();
-            let lines: Vec<String> = source
-                .iter()
-                .enumerate()
-                .map(|(n, &line)| {
-                    // A qualifier on the line before (`layout(r32ui)` then `uniform uimage3D v;`).
-                    let qualified = line.contains("layout")
-                        || source[..n]
+        let pp =
+            if self.pack.cancelled() || self.post.images.is_empty() || !pp.code().contains("image")
+            {
+                pp
+            } else {
+                let source: Vec<&str> = pp.code().split('\n').collect();
+                let lines: Vec<String> = source
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &line)| {
+                        // A qualifier on the line before (`layout(r32ui)` then `uniform uimage3D v;`).
+                        let qualified = line.contains("layout")
+                            || source[..n]
+                                .iter()
+                                .rev()
+                                .find(|l| !l.trim().is_empty())
+                                .is_some_and(|l| {
+                                    l.trim_start().starts_with("layout") && !l.contains(';')
+                                });
+                        let words: Vec<&str> = line
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .collect();
+                        let image = self
+                            .post
+                            .images
                             .iter()
-                            .rev()
-                            .find(|l| !l.trim().is_empty())
-                            .is_some_and(|l| {
-                                l.trim_start().starts_with("layout") && !l.contains(';')
-                            });
-                    let words: Vec<&str> = line
-                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                        .collect();
-                    let image = self
-                        .post
-                        .images
-                        .iter()
-                        .find(|i| words.contains(&i.name.as_str()));
-                    match image {
-                        Some(i)
-                            if words.contains(&"uniform")
-                                && !qualified
-                                && words.iter().any(|w| {
-                                    ["image1D", "image2D", "image3D"]
-                                        .iter()
-                                        .any(|d| w.ends_with(d))
-                                }) =>
-                        {
-                            format!("layout({}) {line}", i.qualifier)
+                            .find(|i| words.contains(&i.name.as_str()));
+                        match image {
+                            Some(i)
+                                if words.contains(&"uniform")
+                                    && !qualified
+                                    && words.iter().any(|w| {
+                                        ["image1D", "image2D", "image3D"]
+                                            .iter()
+                                            .any(|d| w.ends_with(d))
+                                    }) =>
+                            {
+                                format!("layout({}) {line}", i.qualifier)
+                            }
+                            _ => line.to_owned(),
                         }
-                        _ => line.to_owned(),
+                    })
+                    .collect();
+                match pp.with_code("image format rewrite", lines.join("\n")) {
+                    Ok(out) => out,
+                    Err(error) => {
+                        pp.refuse(error.message);
+                        pp
                     }
-                })
-                .collect();
-            match pp.with_code("image format rewrite", lines.join("\n")) {
-                Ok(out) => out,
-                Err(error) => {
-                    pp.refuse(error.message);
-                    pp
                 }
-            }
-        };
+            };
         if self.audit_sizes {
             let size = pp.code().len();
             self.stage_sizes
@@ -2219,7 +2331,13 @@ impl Loader<'_> {
         fsh: &str,
         inputs: &crate::GeometryInputs,
     ) -> Option<PostProgram> {
+        if self.pack.cancelled() {
+            return None;
+        }
         let stages = [vsh, gsh, fsh].map(|p| self.preprocess(p));
+        if self.pack.cancelled() {
+            return None;
+        }
         let problems: Vec<String> = stages.iter().flat_map(diagnostics).collect();
         if !problems.is_empty() {
             self.post
@@ -2288,10 +2406,16 @@ impl Loader<'_> {
     /// The compute programs of composite-style program `name` that are on and translate.
     /// Translation refusals are noted with their authored position and stage when known.
     fn compute(&mut self, name: &str) -> Vec<(String, ComputeProgram)> {
+        if self.pack.cancelled() {
+            return Vec::new();
+        }
         let owner = name.to_owned();
         let mut out = Vec::new();
         let paths = compute_paths(|p| self.pack.exists(p), self.folder, name);
         for (name, path) in paths {
+            if self.pack.cancelled() {
+                break;
+            }
             if !enabled(
                 self.properties,
                 self.folder,
@@ -2307,6 +2431,9 @@ impl Loader<'_> {
                 path: path.clone(),
             });
             let pp = self.preprocess(&path);
+            if self.pack.cancelled() {
+                break;
+            }
             let problems = diagnostics(&pp);
             if !problems.is_empty() {
                 self.post
