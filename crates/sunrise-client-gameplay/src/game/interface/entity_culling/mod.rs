@@ -37,10 +37,13 @@ impl crate::game::ClientGame<'_> {
         start: usize,
     ) -> bool {
         let hidden = self.occlusion_hidden(lp, Some(vertices), start, None);
-        if hidden
-            && !(self.client.occlusion.0.shadow_casters.0
-                && self.hide_spans_from(start, vertices.len()))
-        {
+        let kept_hidden = hidden
+            && self.client.occlusion.0.shadow_casters.0
+            && self.hide_spans_from(start, vertices.len());
+        if hidden {
+            crate::game::native_block_entity_draw::hide_additive(&mut vertices[start..]);
+        }
+        if hidden && !kept_hidden {
             if self.client.settings.sunrise.entity_culling == EntityCullingMode::Asynchronous
                 && let Some(culler) = &self.client.occlusion.0.async_culler
             {

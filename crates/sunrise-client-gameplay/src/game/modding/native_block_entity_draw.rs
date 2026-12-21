@@ -33,6 +33,307 @@ use sunrise_world::registry::BlockStateId;
 // The native block-entity draw helper submits the outline and fill as one material.
 const TEXT_OVER_OUTLINE: f32 = 0.05;
 
+pub(in crate::game) use sunrise_client::gfx::ADDITIVE_PASS;
+
+thread_local! {
+    /// The quads draws on this thread tagged [`ADDITIVE_PASS`] since the world frame last moved
+    /// them: the frame's entity batch holds each twice until then (its place in the entities
+    /// and its copy in the additive stream), so later draws reserve them
+    /// ([`Game::entity_batch_reserved_quads`]).
+    static ADDITIVE_QUADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Entities left out whole for want of room on this thread; a draw it grew in is not kept.
+    static LEFT_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The world frame's entity pass is running on this thread ([`AdditivePassRouted`]) and its
+    /// geometry stays in the frame's entities, whose [`ADDITIVE_PASS`] quads it moves.
+    static ADDITIVE_ROUTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The world frame's entity pass is running on this thread, routed or not
+    /// ([`AdditivePassRouted::off`] leaves it set): world entity draws record their ranges.
+    static ENTITY_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The vertex ranges of the frame's entities that outermost world entity draws
+    /// (`BlockEntityDrawContext::entity`) drew in this entity pass, in order: a glowing entity's
+    /// outline leaves out the entities it nests, which take their own outline (none). A range
+    /// is dropped when the vertices it names are (`forget_nested_draws_from`), and the list
+    /// keeps its capacity across frames.
+    static NESTED_DRAWN: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The world frame's entity pass (`Game::entity_geometry`) while this lives: the draws it runs
+/// may tag [`ADDITIVE_PASS`] quads, which it moves to its additive stream when it ends.
+pub(in crate::game) struct AdditivePassRouted {
+    routed: bool,
+    pass: bool,
+}
+
+impl AdditivePassRouted {
+    /// Once a frame: out of line, so the entity pass's own code stays as small as before.
+    #[inline(never)]
+    pub(in crate::game) fn enter() -> Self {
+        let pass = ENTITY_PASS.replace(true);
+        if !pass {
+            NESTED_DRAWN.with_borrow_mut(Vec::clear);
+        }
+        Self {
+            routed: ADDITIVE_ROUTED.replace(true),
+            pass,
+        }
+    }
+    /// A stretch of the entity pass whose geometry leaves the frame's entities before the pass
+    /// moves their additive quads (the first-person body out of the camera's view): draws in
+    /// it tag none. Nested draws are still recorded for its outline.
+    pub(in crate::game) fn off() -> Self {
+        Self {
+            routed: ADDITIVE_ROUTED.replace(false),
+            pass: ENTITY_PASS.get(),
+        }
+    }
+}
+
+impl Drop for AdditivePassRouted {
+    fn drop(&mut self) {
+        ADDITIVE_ROUTED.set(self.routed);
+        ENTITY_PASS.set(self.pass);
+    }
+}
+
+/// Whether the draws running now reach a frame stream whose [`ADDITIVE_PASS`] quads are moved
+/// to the additive pass: the world frame's entity pass, not a hand, a screen or a scene.
+pub(in crate::game) fn additive_pass_routed() -> bool {
+    ADDITIVE_ROUTED.get()
+}
+
+/// Moves the quads a draw tagged [`ADDITIVE_PASS`] from the frame's `entities` to its
+/// `additive` stream, untagged. Each moved quad keeps its place in `entities` as a quad of no
+/// area, so the spans and prepared copies that count vertices up to it stay right; the draw
+/// that tagged it reserved room for both. Nothing is read unless a draw tagged a quad.
+#[inline(always)]
+pub(in crate::game) fn route_additive_pass(entities: &mut [Vertex], additive: &mut Vec<Vertex>) {
+    if ADDITIVE_QUADS.replace(0) > 0 {
+        move_additive_pass(entities, additive);
+    }
+}
+
+/// Records `start..end` of the frame's entities as drawn by a world entity draw, in the world
+/// frame's entity pass, dropping the ranges recorded since `mark` (the draws nested in it, which
+/// lie inside it): only outermost draws are kept.
+pub(in crate::game) fn record_nested_draw(mark: usize, start: usize, end: usize) {
+    if ENTITY_PASS.get() {
+        NESTED_DRAWN.with_borrow_mut(|drawn| {
+            drawn.truncate(mark);
+            if start < end {
+                drawn.push((start, end));
+            }
+        });
+    }
+}
+
+/// Where the nested draws recorded from now on start: an entity's draw takes it before it draws.
+pub(in crate::game) fn nested_draws_mark() -> usize {
+    NESTED_DRAWN.with_borrow(Vec::len)
+}
+
+/// Runs `with` on the ranges world entity draws recorded since `mark`, sorted, then forgets
+/// them, in place.
+pub(in crate::game) fn with_nested_draws_since<R>(
+    mark: usize,
+    with: impl FnOnce(&[(usize, usize)]) -> R,
+) -> R {
+    NESTED_DRAWN.with_borrow_mut(|drawn| {
+        let from = mark.min(drawn.len());
+        let since = &mut drawn[from..];
+        since.sort_unstable();
+        let result = with(since);
+        drawn.truncate(mark);
+        result
+    })
+}
+
+/// Forgets the recorded ranges past `len`, the length a draw's vertices were cut back to before
+/// it draws on (a renderer's failed draw rolled back for the model, a budget trim before a
+/// layer), so the vertices drawn there next are not taken for nested ones. An entity cut back
+/// and done (culled, outline only) needs none: a later entity reads only ranges past its own
+/// mark.
+pub(in crate::game) fn forget_nested_draws_from(len: usize) {
+    NESTED_DRAWN.with_borrow_mut(|drawn| {
+        drawn.retain_mut(|(start, end)| {
+            *end = (*end).min(len);
+            *start < *end
+        });
+    });
+}
+
+/// Notes a draw on this thread that left an entity out whole though the batch may have room left.
+pub(in crate::game) fn note_left_out() {
+    LEFT_OUT.set(LEFT_OUT.get().wrapping_add(1));
+}
+
+/// One moved or hidden [`ADDITIVE_PASS`] quad's place among the frame's entities: a quad of no
+/// area at its first corner, untagged.
+fn collapse_tagged(quad: &mut [Vertex; 4]) {
+    let at = quad[0].pos;
+    for v in quad.iter_mut() {
+        v.pos = at;
+        v.layer &= !ADDITIVE_PASS;
+    }
+}
+
+/// Clears the [`ADDITIVE_PASS`] quads of `vertices`, a span hidden from the camera (an
+/// occlusion-culled entity, kept for a pack's shadow pass or dropped, and a shadow-only block
+/// entity), so the frame moves none of them into the camera's additive pass: each is left as a
+/// quad of no area, untagged, and its reservation is given back.
+#[inline]
+pub(in crate::game) fn hide_additive(vertices: &mut [Vertex]) {
+    if ADDITIVE_QUADS.get() != 0 {
+        hide_tagged_quads(vertices);
+    }
+}
+
+/// [`hide_additive`] once a draw tagged a quad this frame: out of line, so the stock entity
+/// path that reaches it (every culled entity) keeps its own code as small as before.
+#[cold]
+#[inline(never)]
+fn hide_tagged_quads(vertices: &mut [Vertex]) {
+    let mut hidden = 0;
+    for quad in vertices.as_chunks_mut::<4>().0 {
+        if quad[0].layer & ADDITIVE_PASS != 0 {
+            collapse_tagged(quad);
+            hidden += 1;
+        }
+    }
+    release_additive(hidden);
+}
+
+/// The [`ADDITIVE_PASS`] quads among `vertices`, read whatever the frame's count.
+pub(in crate::game) fn count_tagged_quads(vertices: &[Vertex]) -> usize {
+    vertices
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|q| q[0].layer & ADDITIVE_PASS != 0)
+        .count()
+}
+
+/// The [`ADDITIVE_PASS`] quads among `vertices`: none read while no draw tagged one.
+fn tagged_quads(vertices: &[Vertex]) -> usize {
+    if ADDITIVE_QUADS.get() == 0 {
+        0
+    } else {
+        count_tagged_quads(vertices)
+    }
+}
+
+/// Gives back the reservation of `quads` [`ADDITIVE_PASS`] quads that were dropped before the
+/// frame moved them (a draw left out whole, an entity culled or drawn only as its outline).
+pub(in crate::game) fn release_additive(quads: usize) {
+    ADDITIVE_QUADS.set(ADDITIVE_QUADS.get().saturating_sub(quads));
+}
+
+/// Runs `edit` on `out`, which may drop vertices from `start` on (an outline-only entity), and
+/// gives back the reservation of the [`ADDITIVE_PASS`] quads it dropped. Nothing is read while
+/// no draw tagged a quad this frame. The nested-draw ranges past what is left are not read
+/// again: only the entity that took a mark before them reads them, and it already has.
+#[inline]
+pub(in crate::game) fn dropping_additive(
+    out: &mut Vec<Vertex>,
+    start: usize,
+    edit: impl FnOnce(&mut Vec<Vertex>),
+) {
+    if ADDITIVE_QUADS.get() == 0 {
+        edit(out);
+    } else {
+        dropping_tagged_quads(out, start, edit);
+    }
+}
+
+/// [`dropping_additive`] once a draw tagged a quad this frame, out of line.
+#[cold]
+#[inline(never)]
+fn dropping_tagged_quads(out: &mut Vec<Vertex>, start: usize, edit: impl FnOnce(&mut Vec<Vertex>)) {
+    let before = count_tagged_quads(&out[start.min(out.len())..]);
+    let waiting = ADDITIVE_QUADS.get();
+    edit(out);
+    let after = tagged_quads(&out[start.min(out.len())..]);
+    // What `edit` gave back itself (a span it hid, `hide_additive`) is not given back twice.
+    let given = waiting.saturating_sub(ADDITIVE_QUADS.get());
+    release_additive(before.saturating_sub(after).saturating_sub(given));
+}
+
+/// Runs `draw` and says how many [`ADDITIVE_PASS`] quads the draws inside it tagged: a draw that
+/// nests others (an entity drawn in a block, whose renderer draws the dragon) holds them too.
+pub(in crate::game) fn additive_quads_during<R>(draw: impl FnOnce() -> R) -> (R, usize) {
+    let before = ADDITIVE_QUADS.get();
+    let drawn = draw();
+    (drawn, ADDITIVE_QUADS.get().saturating_sub(before))
+}
+
+#[cold]
+#[inline(never)]
+fn move_additive_pass(entities: &mut [Vertex], additive: &mut Vec<Vertex>) {
+    for quad in entities.as_chunks_mut::<4>().0 {
+        if quad[0].layer & ADDITIVE_PASS == 0 {
+            continue;
+        }
+        additive.extend(quad.iter().map(|v| Vertex {
+            layer: v.layer & !ADDITIVE_PASS,
+            ..*v
+        }));
+        collapse_tagged(quad);
+    }
+}
+
+/// The rules a draw submits by that the draws nested in it keep: the combined entity batch's
+/// capacity and the quads other sources reserved in it (with the vertices the draw already holds,
+/// its budget), and whether it is a first-person hand or arm draw, which refuses dynamic-texture
+/// quads ([`BlockEntityDraw::textured_quad`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::game) struct SubmitRules {
+    quad_capacity: sunrise_client::gfx::EntityQuadCapacity,
+    reserved_quads: usize,
+    /// The frame's [`ADDITIVE_PASS`] reservations when these rules were taken: what draws
+    /// nested under them reserve after that is added to `reserved_quads` ([`Self::now`]).
+    additive_at: usize,
+    first_person: bool,
+}
+
+impl SubmitRules {
+    /// A first-person hand or arm draw's rules.
+    pub(in crate::game) fn first_person(self) -> bool {
+        self.first_person
+    }
+
+    /// These rules with the [`ADDITIVE_PASS`] reservations made since they were taken: a dragon
+    /// an earlier callback nested (`begin_additive_pass`) holds its copies in the batch, so a
+    /// later sibling's room leaves them out; one rolled back (`release_additive`) gives them back.
+    fn now(self) -> Self {
+        Self {
+            reserved_quads: (self.reserved_quads + ADDITIVE_QUADS.get())
+                .saturating_sub(self.additive_at),
+            ..self
+        }
+    }
+}
+
+thread_local! {
+    /// The rules of the world entity draw (`BlockEntityDrawContext::entity`) running on this
+    /// thread, if one is: the renderers and layers it dispatches draw by them, into its vertices.
+    static ENCLOSING_RULES: std::cell::Cell<Option<SubmitRules>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `draw` with the renderers and layers it dispatches submitting by `rules`
+/// ([`Game::entity_draw_rules`]), the enclosing ones coming back after it, even if it panics.
+pub(in crate::game) fn under_rules<R>(rules: SubmitRules, draw: impl FnOnce() -> R) -> R {
+    /// Puts the enclosing rules back.
+    struct Restore(Option<SubmitRules>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ENCLOSING_RULES.set(self.0);
+        }
+    }
+    let _restore = Restore(ENCLOSING_RULES.replace(Some(rules)));
+    draw()
+}
+
 /// How [`Game::world_text_quads`] colours a line, in the HUD batch's colours.
 #[derive(Clone, Copy)]
 pub(in crate::game) struct TextLook {
@@ -735,6 +1036,9 @@ pub struct BlockEntityDraw<'v> {
     /// which are drawn from the shared atlas by a pass of their own, so `textured_quad` is
     /// refused.
     first_person: bool,
+    /// Quads of the additive pass were drawn ([`Self::begin_additive_pass`]): the world frame
+    /// moves them each frame, so this block's draw is not kept.
+    additive: bool,
 }
 
 /// One element (`block`, `model`, `terrain_model`, `cube` or `quad`) drawn under
@@ -1049,6 +1353,7 @@ impl<'v> BlockEntityDraw<'v> {
             reserved_quads: 0,
             nested: false,
             first_person: false,
+            additive: false,
         }
     }
 
@@ -1069,6 +1374,24 @@ impl<'v> BlockEntityDraw<'v> {
         self
     }
 
+    /// The rules a draw nested in this one keeps ([`SubmitRules`]).
+    pub(in crate::game) fn submit_rules(&self) -> SubmitRules {
+        SubmitRules {
+            quad_capacity: self.quad_capacity,
+            reserved_quads: self.reserved_quads,
+            additive_at: ADDITIVE_QUADS.get(),
+            first_person: self.first_person,
+        }
+    }
+
+    /// This draw submitting by `rules`, the rules of the draw it is nested in.
+    pub(in crate::game) fn with_submit_rules(mut self, rules: SubmitRules) -> Self {
+        self.quad_capacity = rules.quad_capacity;
+        self.reserved_quads = rules.reserved_quads;
+        self.first_person = rules.first_person;
+        self
+    }
+
     /// Opens the renderer-owned scoped quad submission sink for this draw.
     pub(in crate::game) fn quad_scope(&mut self) -> sunrise_client::gfx::EntityQuadScope<'_> {
         sunrise_client::gfx::EntityQuadScope::new(
@@ -1081,6 +1404,21 @@ impl<'v> BlockEntityDraw<'v> {
     /// Number of vertices currently recorded in this draw.
     pub(in crate::game) fn vertices_len(&self) -> usize {
         self.vertices.len()
+    }
+
+    /// This draw added `quads` quads tagged [`ADDITIVE_PASS`]: the world frame moves them to its
+    /// additive pass after the entities, as `RenderTypes.eyes` and `dragonRays` draw. The batch
+    /// holds each twice until then, so this draw and every later one reserve them, and this
+    /// draw is not kept.
+    pub(in crate::game) fn begin_additive_pass(&mut self, quads: usize) {
+        ADDITIVE_QUADS.set(ADDITIVE_QUADS.get().saturating_add(quads));
+        self.hold_additive(quads);
+    }
+
+    /// This draw holds `quads` [`ADDITIVE_PASS`] quads: it reserves their copies and is not kept.
+    fn hold_additive(&mut self, quads: usize) {
+        self.additive = true;
+        self.reserved_quads = self.reserved_quads.saturating_add(quads);
     }
 
     /// This frame on the client's animation clock (`Game::animation_time`),
@@ -1240,7 +1578,12 @@ impl<'v> BlockEntityDraw<'v> {
 
     fn finish_light(&mut self, level: Option<&LevelLight<'_>>) {
         let first = self.first_vertex;
+        let drawn = self.vertices.len();
         self.quad_scope().truncate_to_budget_since(first);
+        if self.vertices.len() < drawn {
+            // Nested entity draws past the trim name vertices that are gone.
+            forget_nested_draws_from(self.vertices.len());
+        }
         for e in &self.lit {
             let end = e.end.min(self.vertices.len());
             if e.start >= end {
@@ -1694,7 +2037,7 @@ fn shaded(tint: u32, brightness: f32) -> u32 {
 }
 
 /// Game ticks kept geometry stays after it was last drawn, as signs' text.
-const KEPT_FOR: i64 = 100;
+pub(in crate::game) const KEPT_FOR: i64 = 100;
 
 /// What kept geometry was drawn with besides its block entity: drawn again
 /// when any of it changes.
@@ -1923,6 +2266,7 @@ impl KeptGeometry {
         draw.parent_poses.clear();
         draw.light = target.key.light;
         draw.kept = false;
+        draw.additive = false;
         draw.spins.clear();
         draw.level_lit = false;
         draw.unlit = false;
@@ -1932,6 +2276,8 @@ impl KeptGeometry {
         draw.lit.clear();
         draw.records.clear();
         draw.items.clear();
+        // An entity left out whole leaves room behind, which `has_room` alone does not show.
+        let left_out = LEFT_OUT.get();
         submit(draw);
         let vertices_end = draw.vertices.len();
         // Offsets in the shared scratch draw become local to this block's vertices.
@@ -1963,9 +2309,9 @@ impl KeptGeometry {
         // The scope drops quads only once it is full, so a draw that leaves room dropped none:
         // only a complete extraction is retained. A full one may have been cut short, and a
         // later frame with more room must extract it again.
-        let complete = cpu_complete && items_complete;
+        let complete = cpu_complete && items_complete && LEFT_OUT.get() == left_out;
         let vertices = &mut draw.vertices[start..vertices_end];
-        let (spins, lit, crumbled, cached) = if draw.kept && complete {
+        let (spins, lit, crumbled, cached) = if draw.kept && complete && !draw.additive {
             // Keep the intrinsic floors, not the sampled light written into the frame.
             let entry = self.keep(
                 target.pos,
@@ -2219,6 +2565,38 @@ impl crate::game::ClientGame<'_> {
         })
     }
 
+    /// The rules a mod's entity renderer or layer draws by: those of the world entity draw
+    /// (`BlockEntityDrawContext::entity`) that dispatched it ([`under_rules`]), with what the
+    /// callbacks before it reserved for the additive pass since ([`SubmitRules::now`]), else the
+    /// frame's combined entity batch, not a hand's.
+    #[inline(always)]
+    pub(in crate::game) fn entity_draw_rules(&self) -> SubmitRules {
+        ENCLOSING_RULES.get().map_or_else(
+            || SubmitRules {
+                quad_capacity: self.entity_quad_capacity(),
+                reserved_quads: self.entity_batch_reserved_quads(),
+                additive_at: ADDITIVE_QUADS.get(),
+                first_person: false,
+            },
+            SubmitRules::now,
+        )
+    }
+
+    /// Appends a layer's redrawn stock geometry as far as the budget its own quads drew by holds.
+    pub(in crate::game) fn admit_stock_redraw(&self, out: &mut Vec<Vertex>, redrawn: &[Vertex]) {
+        let rules = self.entity_draw_rules();
+        let start = out.len();
+        out.extend_from_slice(redrawn);
+        dropping_additive(out, start, |out| {
+            sunrise_client::gfx::EntityQuadScope::new(
+                out,
+                rules.quad_capacity,
+                rules.reserved_quads,
+            )
+            .truncate_to_budget_since(start);
+        });
+    }
+
     /// Device-derived combined entity quad capacity for this frame's renderer.
     pub(in crate::game) fn entity_quad_capacity(&self) -> sunrise_client::gfx::EntityQuadCapacity {
         self.mod_gpu().map_or_else(
@@ -2243,6 +2621,8 @@ impl crate::game::ClientGame<'_> {
         self.client
             .frame_batch_reserved_quads
             .get()
+            // The additive copies of quads still waiting in the entities (`ADDITIVE_PASS`).
+            .saturating_add(ADDITIVE_QUADS.get())
             .saturating_add(posed)
             .saturating_add(outlined)
             .saturating_add(see_through)
@@ -2326,6 +2706,7 @@ impl crate::game::ClientGame<'_> {
                 reserved_quads: self.entity_batch_reserved_quads(),
                 nested: false,
                 first_person: false,
+                additive: false,
             };
             let now = view.game_time;
             let mut kept = self.client.kept_block_entities.borrow_mut();
@@ -3603,6 +3984,134 @@ pub mod tests {
             diffuse_lights(false),
             Vec::new(),
         )
+    }
+
+    /// A quad of `layer` at height `y`, one block wide.
+    #[cfg(test)]
+    fn tagged_quad(layer: u32, y: f32) -> [Vertex; 4] {
+        std::array::from_fn(|i| Vertex {
+            pos: [i as f32 % 2.0, y + (i / 2) as f32, 0.0],
+            uv: [0.0; 2],
+            layer,
+            color: 0xFFFF_FFFF,
+            light: 0,
+            normal: [0; 4],
+            glint_uv: [0.0; 2],
+        })
+    }
+
+    #[cfg(test)]
+    /// The world frame's entity pass turns the additive route on, a stretch whose geometry
+    /// leaves the frame's entities (`AdditivePassRouted::off`) turns it off inside, and each
+    /// comes back to what it was when it ends.
+    #[test]
+    fn the_additive_route_is_on_in_the_entity_pass_and_off_where_geometry_leaves_it() {
+        assert!(!additive_pass_routed());
+        let pass = AdditivePassRouted::enter();
+        assert!(additive_pass_routed());
+        {
+            let _off = AdditivePassRouted::off();
+            assert!(!additive_pass_routed());
+        }
+        assert!(additive_pass_routed());
+        drop(pass);
+        assert!(!additive_pass_routed());
+    }
+
+    #[cfg(test)]
+    /// An entity whose tagged quads are dropped (culled, outline only) gives back their
+    /// reservation, once, even when what dropped them hid them first; a span hidden from the
+    /// camera keeps its quads in place, untagged and of no area, so the route moves none of them.
+    #[test]
+    fn dropped_and_hidden_additive_quads_give_back_their_reservation() {
+        route_additive_pass(&mut [], &mut Vec::new());
+        let body = tagged_quad(0, 0.0);
+        let eye = tagged_quad(2 | ADDITIVE_PASS, 1.0);
+        let mut out: Vec<Vertex> = body.iter().chain(&eye).copied().collect();
+        let mut draw = draw();
+        draw.begin_additive_pass(1);
+        assert_eq!(ADDITIVE_QUADS.get(), 1);
+        dropping_additive(&mut out, 0, Vec::clear);
+        assert_eq!(ADDITIVE_QUADS.get(), 0, "a dropped quad reserves nothing");
+
+        // Another draw's quad stays reserved: the hidden one is given back once, not twice.
+        let mut out: Vec<Vertex> = body.iter().chain(&eye).copied().collect();
+        draw.begin_additive_pass(2);
+        dropping_additive(&mut out, 0, |out| hide_additive(&mut out[4..]));
+        assert_eq!(ADDITIVE_QUADS.get(), 1, "given back once");
+        release_additive(1);
+        assert_eq!(out.len(), 8);
+        assert!(out[4..].iter().all(|v| v.pos == eye[0].pos && v.layer == 2));
+        let mut additive = Vec::new();
+        route_additive_pass(&mut out, &mut additive);
+        assert!(
+            additive.is_empty(),
+            "a hidden span adds nothing to the camera's pass"
+        );
+        assert!(
+            out[..4]
+                .iter()
+                .zip(&body)
+                .all(|(a, b)| a.pos == b.pos && a.layer == b.layer)
+        );
+    }
+
+    #[cfg(test)]
+    /// Only outermost world entity draws are recorded, after their own trims, and only in the
+    /// entity pass (routed or not); they come back once from the mark an entity took.
+    #[test]
+    fn nested_draws_are_recorded_in_the_entity_pass_from_a_mark() {
+        let base = nested_draws_mark();
+        record_nested_draw(base, 0, 4);
+        assert_eq!(
+            nested_draws_mark(),
+            base,
+            "outside the pass nothing is recorded"
+        );
+        let _pass = AdditivePassRouted::enter();
+        assert_eq!(nested_draws_mark(), 0, "the pass starts with none");
+        record_nested_draw(0, 0, 4);
+        let mark = nested_draws_mark();
+        // A draw from 4 to 20 whose own nested draw recorded 8..16 keeps one range.
+        let inner = nested_draws_mark();
+        record_nested_draw(inner, 8, 16);
+        record_nested_draw(inner, 4, 20);
+        {
+            // The first-person body out of view: unrouted, still recorded.
+            let _off = AdditivePassRouted::off();
+            let at = nested_draws_mark();
+            record_nested_draw(at, 24, 28);
+            record_nested_draw(nested_draws_mark(), 28, 28);
+        }
+        let seen = with_nested_draws_since(mark, <[(usize, usize)]>::to_vec);
+        assert_eq!(seen, [(4, 20), (24, 28)]);
+        assert!(with_nested_draws_since(mark, <[(usize, usize)]>::is_empty));
+        assert_eq!(nested_draws_mark(), 1);
+    }
+
+    #[cfg(test)]
+    /// Ranges past a cut-back length are forgotten, so what is drawn at those vertices next is
+    /// not taken for a nested draw: a draw's trim to its batch budget cuts a recorded range.
+    #[test]
+    fn a_trim_forgets_the_nested_draws_it_cuts() {
+        let _pass = AdditivePassRouted::enter();
+        let most = sunrise_client::gfx::EntityQuadCapacity::default_device().max_quads();
+        let mut tight = draw().with_quad_budget(
+            sunrise_client::gfx::EntityQuadCapacity::default_device(),
+            most - 1,
+        );
+        tight
+            .vertices_mut()
+            .extend(tagged_quad(0, 0.0).into_iter().chain(tagged_quad(0, 1.0)));
+        // Two sibling draws, one quad each: the trim keeps the first and drops the second.
+        record_nested_draw(0, 0, 4);
+        record_nested_draw(1, 4, 8);
+        assert_eq!(tight.into_vertices().len(), 4, "one quad's room");
+        let seen = with_nested_draws_since(0, <[(usize, usize)]>::to_vec);
+        assert_eq!(seen, [(0, 4)], "what is left of them");
+        record_nested_draw(0, 4, 8);
+        forget_nested_draws_from(4);
+        assert_eq!(nested_draws_mark(), 0, "a range past the cut is gone");
     }
 
     #[cfg(test)]
@@ -7540,6 +8049,10 @@ impl BlockEntityDraw<'_> {
     }
     pub fn test_vertices(&self) -> &[Vertex] {
         &self.vertices
+    }
+    /// Whether this draw holds additive-pass quads (`begin_additive_pass`, `hold_additive`).
+    pub fn test_additive(&self) -> bool {
+        self.additive
     }
     pub fn test_set_pose_light(&mut self, pose: Mat4, light: u32) {
         self.pose = pose;

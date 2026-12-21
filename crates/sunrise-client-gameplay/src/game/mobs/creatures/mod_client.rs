@@ -831,8 +831,8 @@ impl crate::game::ClientGame<'_> {
         // A glowing projectile's outline: what it drew up to the next one.
         let mut glowing = None;
         for (key, a, at) in projectiles {
-            if let Some((start, rgb)) = glowing.take() {
-                self.mark_outline(&out[start..], rgb);
+            if let Some((start, mark, rgb)) = glowing.take() {
+                self.mark_entity_outline(out, start, mark, rgb);
             }
             let (Some(wire), Some(base), Some(old)) = (
                 self.client.replicas.wire_of_key(key).map(|id| id.get()),
@@ -843,7 +843,8 @@ impl crate::game::ClientGame<'_> {
             };
             self.mark_entity(out.len(), a.entity_type());
             if let Some(rgb) = self.thing_outline(lp, wire, a.kind.id()) {
-                glowing = Some((out.len(), rgb));
+                let mark = crate::game::native_block_entity_draw::nested_draws_mark();
+                glowing = Some((out.len(), mark, rgb));
             }
             self.projectile_flames(
                 lp,
@@ -1004,8 +1005,8 @@ impl crate::game::ClientGame<'_> {
                 });
             }
         }
-        if let Some((start, rgb)) = glowing {
-            self.mark_outline(&out[start..], rgb);
+        if let Some((start, mark, rgb)) = glowing {
+            self.mark_entity_outline(out, start, mark, rgb);
         }
     }
     /// Whether this frame's models can be posed on the GPU (`begin_skinning`).

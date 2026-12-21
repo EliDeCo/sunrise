@@ -192,6 +192,9 @@ fn render_hand_chains_pose_and_draw_until_cancelled() {
         fn push(&mut self) {
             self.0 += 1;
         }
+        fn entity(&mut self, _: &crate::GuiEntity) -> Result<(), crate::GuiEntityError> {
+            Err(crate::GuiEntityError::Unavailable)
+        }
     }
     impl crate::HandDrawContext for Draw {
         fn render_arm(&mut self, _: crate::MainHand) {}

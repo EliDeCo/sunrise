@@ -14,6 +14,9 @@ struct Script {
     heard: Vec<(u32, String, NameTagLine, String, [f64; 3])>,
     cancel: Option<NameTagLine>,
     draw: bool,
+    /// Draw the dragon on the name line, keeping what each call returned.
+    dragon: bool,
+    dragons: Vec<Result<(), mod_api::GuiEntityError>>,
 }
 
 struct Listener(Arc<Mutex<Script>>);
@@ -42,6 +45,11 @@ impl Hooks for Listener {
             event
                 .draw
                 .quad("block/stone", corners, [0.0, 0.0, 16.0, 16.0], 0xFF_FFFF);
+        }
+        if script.dragon && event.line == NameTagLine::Name {
+            let dragon = mod_api::GuiEntity::kind("minecraft:ender_dragon");
+            let drawn = event.draw.entity(&dragon);
+            script.dragons.push(drawn);
         }
         event.cancelled = script.cancel == Some(event.line);
         mod_api::Flow::Continue
@@ -140,6 +148,11 @@ fn name_tag_lines_are_asked_in_order_and_draw_as_before_unless_canceled() {
                 }
                 let (drawn, _) = tags(game, lp);
                 assert_eq!(drawn.len(), out.len() - name.len() + 4 * size);
+
+                // With no other draw callback, the frame's entity pass still takes the dragon.
+                script.lock().unwrap().dragon = true;
+                game.entity_geometry(lp, CAMERA, 1.0, None, Vec::new(), &mut Vec::new());
+                assert_eq!(script.lock().unwrap().dragons, [Ok(())]);
             })
         })
     });

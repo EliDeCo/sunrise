@@ -969,8 +969,8 @@ impl Dragon {
         if let Some(phase) = saved_dragon_phase(tag.get("DragonPhase")) {
             self.phase = phase;
         }
-        if let Some(t) = nbt_value::number(tag.get("DragonDeathTime")) {
-            self.death_time = t as i32;
+        if let Some(t) = saved_dragon_death_time(tag.get("DragonDeathTime")) {
+            self.death_time = t;
         }
         self.left_handed = sunrise_sim::entity_nbt::flag(tag, "LeftHanded");
         self.persistent = sunrise_sim::entity_nbt::flag(tag, "PersistenceRequired");
@@ -1014,6 +1014,11 @@ pub fn finalize_spawn_left_handed(random: &mut impl RandomSource) -> bool {
 
 pub fn saved_dragon_phase(tag: Option<&Tag>) -> Option<Phase> {
     nbt_value::number(tag).map(|phase| Phase::from_id(phase as i32))
+}
+
+/// `EnderDragon.readAdditionalSaveData`'s `getIntOr("DragonDeathTime", ...)`: any numeric tag.
+pub fn saved_dragon_death_time(tag: Option<&Tag>) -> Option<i32> {
+    nbt_value::number(tag).map(|t| t as i32)
 }
 
 impl Crystal {
