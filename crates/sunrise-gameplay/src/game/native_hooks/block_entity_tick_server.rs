@@ -377,9 +377,7 @@ impl crate::game::ServerGame<'_> {
     ) -> bool {
         use sunrise_level::block_entities::Ticking;
 
-        if !lp.common.lv.world.block_entities.has_states() {
-            self.bind_server_ticking_states(lp);
-        }
+        self.ensure_block_entity_tables(lp);
         let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get(&pos) else {
             return false;
         };

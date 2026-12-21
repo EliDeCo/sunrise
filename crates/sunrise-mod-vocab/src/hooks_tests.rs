@@ -69,6 +69,40 @@ fn resident_visitors_refuse_without_calling_a_listener_when_the_backend_is_absen
 }
 
 #[test]
+fn block_entity_set_ticking_is_a_server_handle_write() {
+    // Must type-check for every server host and refuse cleanly when no backend answers.
+    struct NoWorld;
+    impl Host for NoWorld {}
+    mod_api::impl_host_areas!(NoWorld);
+    impl ServerHost for NoWorld {}
+    mod_api::impl_server_host_areas!(NoWorld);
+
+    fn set_ticking(
+        host: &mut dyn ServerHost,
+        entity: BlockEntityRef,
+        ticking: bool,
+    ) -> Result<bool, BlockEntityError> {
+        entity.set_ticking(host, ticking)
+    }
+    let mut fake = FakeHost::new();
+    let level = fake.level.level();
+    fake.level.block_entity([0, 64, 0]);
+    let entity = crate::prelude::BlockEntitiesHost::block_entity(&fake, level, [0, 64, 0]).unwrap();
+    assert_eq!(
+        set_ticking(&mut NoWorld, entity, false),
+        Err(BlockEntityError::Stale)
+    );
+    assert_eq!(
+        set_ticking(&mut fake, entity, false),
+        Err(BlockEntityError::Stale)
+    );
+    assert_eq!(
+        set_ticking(&mut fake, entity, true),
+        Err(BlockEntityError::Stale)
+    );
+}
+
+#[test]
 fn chat_line_exposes_text_conversion_failure() {
     // This function must type-check for every client host, so callers can
     // propagate a refused text conversion instead of losing the error.
