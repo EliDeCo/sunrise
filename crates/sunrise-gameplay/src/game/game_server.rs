@@ -537,6 +537,11 @@ impl crate::game::ServerGame<'_> {
         self.clear_world_parts();
         self.server.worldgen_publisher = Default::default();
     }
+    fn retire_worldgen_parts_if_closed(&mut self) {
+        if self.server.session.0.root().is_err() {
+            self.retire_worldgen_parts();
+        }
+    }
     /// The world's bundle retires before its lock is let go; a failed retirement is returned and keeps the lock quarantined.
     pub fn finish_close_world_server(&mut self) -> Result<()> {
         self.retire_worldgen_parts();
@@ -558,6 +563,7 @@ impl crate::game::ServerGame<'_> {
     ) {
         if let Err((error, refused)) = self.server.session.0.adopt(opening.session.take()) {
             drop(refused);
+            self.retire_worldgen_parts_if_closed();
             opening.refused = Some(error);
             return;
         }
@@ -588,10 +594,11 @@ impl crate::game::ServerGame<'_> {
         let (stack, terrain) = match opened {
             Ok(opened) => opened,
             Err(error) => {
-                if prepared.session.is_taken()
-                    && let Err(released) = self.server.session.0.release()
-                {
-                    log::error!("Sunrise: {released}");
+                if prepared.session.is_taken() {
+                    if let Err(released) = self.server.session.0.release() {
+                        log::error!("Sunrise: {released}");
+                    }
+                    self.retire_worldgen_parts_if_closed();
                 }
                 return Err(error.diagnostic().into());
             }
