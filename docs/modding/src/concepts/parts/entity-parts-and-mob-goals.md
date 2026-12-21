@@ -26,6 +26,33 @@ and never ask this hook. Server interaction checks remain reach-only.
 The existing family traversal order is retained; exact vanilla section and
 within-section insertion ordering is a separate engine correction.
 
+## Entity events of a thrown type
+
+`handle_entity_event` is vanilla's `Entity.handleEntityEvent` for a content mod's thrown
+projectile, on the client. Attach an `EntityPart` to the thrown type, draw from `event.random`,
+take item crumbs from `host.item_particle_options` and spawn each with `host.add_particle`.
+`Flow::Cancel` takes the event: event 3's eight crumbs at rest are not spawned. `Flow::Continue`
+leaves the game's handling.
+
+```rust,ignore
+fn handle_entity_event(&self, event: &mut HandleEntityEventEvent<'_>) -> Flow {
+    if event.id != 3 {
+        return Flow::Continue;
+    }
+    let (Some(at), Some(stack)) = (event.subject.with_view(|e| e.position()), event.stack) else {
+        return Flow::Continue;
+    };
+    let Some(crumb) = event.subject.host().item_particle_options(stack) else {
+        return Flow::Continue;
+    };
+    for _ in 0..12 {
+        let velocity = std::array::from_fn(|_| (f64::from(event.random.next_float()) - 0.5) * 0.08);
+        event.subject.host().add_particle(&crumb, at, velocity);
+    }
+    Flow::Cancel
+}
+```
+
 ## Entity tags
 
 On the server, `entity.tags(host)` lends an `EntityTags<'_>` view of the entity's scoreboard

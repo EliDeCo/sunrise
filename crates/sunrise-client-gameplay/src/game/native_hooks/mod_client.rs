@@ -216,6 +216,9 @@ pub(in crate::game) mod fluid_draw;
 #[path = "gui_ticks_client.rs"]
 pub(in crate::game) mod gui_ticks;
 
+#[path = "handle_entity_event_client.rs"]
+pub(in crate::game) mod handle_entity_event;
+
 #[path = "hud_mode_client.rs"]
 pub(in crate::game) mod hud_mode;
 

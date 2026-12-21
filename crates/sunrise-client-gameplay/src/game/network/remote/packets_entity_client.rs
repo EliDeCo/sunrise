@@ -584,15 +584,22 @@ impl crate::game::ClientGame<'_> {
             };
             (Some(key), base.kind)
         };
+        let thrown = key.filter(|&k| {
+            lp.common.lv.bodies.projectiles.get(k).is_some_and(|pr| {
+                matches!(pr.kind, sunrise_sim::projectiles::ProjectileKind::Thrown(_))
+            })
+        });
+        // A mod thrown type's part overrides `handleEntityEvent`, as its Java class would.
+        if let Some(key) = thrown
+            && self.ask_handle_entity_event(lp, key, p.event as u8)
+        {
+            return Ok(());
+        }
         let event_chain: &'static [ClassId] = if let Some(spec) = kind_spec(kind) {
             spec.traits.event_chain
         } else if key.is_some_and(|k| lp.common.lv.bodies.mobs.contains(k)) {
             &[ClassId::Entity, ClassId::LivingEntity, ClassId::Mob]
-        } else if key.is_some_and(|k| {
-            lp.common.lv.bodies.projectiles.get(k).is_some_and(|pr| {
-                matches!(pr.kind, sunrise_sim::projectiles::ProjectileKind::Thrown(_))
-            })
-        }) {
+        } else if thrown.is_some() {
             &[ClassId::Entity, ClassId::Snowball]
         } else {
             &[ClassId::Entity]
@@ -1315,5 +1322,160 @@ mod inherited_data_tests {
         assert!(saved.get("Glowing").is_none());
         assert!(mob.is_on_fire_with_synced(&base, true));
         assert!(!mob.is_on_fire_with_synced(&base, false));
+    }
+}
+
+#[cfg(test)]
+mod thrown_entity_event_tests {
+    use crate::game::native_entity_refs::tests::with_client_game;
+    use mod_api::{Flow, Hooks};
+    use std::sync::{Arc, Mutex};
+    use sunrise_core::geometry::Vec3;
+    use sunrise_gameplay_common::game::test_fixtures::run_fresh_cases;
+    use sunrise_protocol::packets::play::{self, Clientbound as C};
+
+    type Heard = Arc<Mutex<Vec<(u8, [f64; 3], bool)>>>;
+    type Crumbs = Arc<Mutex<Vec<[f64; 3]>>>;
+
+    /// A `handleEntityEvent` override scattering twelve crumbs on 3; `takes` false only listens.
+    struct Splatter {
+        heard: Heard,
+        takes: bool,
+    }
+    #[mod_api::sunrise_part]
+    impl mod_api::EntityPart for Splatter {
+        fn handle_entity_event(&self, event: &mut mod_api::HandleEntityEventEvent<'_>) -> Flow {
+            let at = event.subject.with_view(|view| view.position()).unwrap();
+            let snowball = event.stack.is_some();
+            self.heard.lock().unwrap().push((event.id, at, snowball));
+            if !self.takes || event.id != 3 {
+                return Flow::Continue;
+            }
+            let stack = event.stack.unwrap();
+            let options = event.subject.host().item_particle_options(stack).unwrap();
+            for _ in 0..12 {
+                let v = std::array::from_fn(|_| (f64::from(event.random.next_float()) - 0.5) * 0.2);
+                assert!(event.subject.host().add_particle(&options, at, v));
+            }
+            Flow::Cancel
+        }
+    }
+
+    struct Register(Heard, Crumbs);
+    #[mod_api::__subscriptions]
+    impl Hooks for Register {
+        fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+            // The fixture's entity-type registry lists a mod's general types, not its content files.
+            for path in ["bolt", "dart", "pin"] {
+                r.declare_general_entity(
+                    path,
+                    mod_api::GeneralEntityCategory::Misc,
+                    0.25,
+                    0.25,
+                    None,
+                    mod_api::GeneralSavePolicy::NoSave,
+                    false,
+                    false,
+                    false,
+                    None,
+                    4,
+                    10,
+                    1,
+                    &[],
+                )
+                .unwrap();
+            }
+            for (kind, takes) in [("ruby:bolt", true), ("ruby:dart", false)] {
+                let heard = self.0.clone();
+                r.entity_part(kind, Splatter { heard, takes });
+            }
+        }
+        fn client_particle_add(&self, event: &mut mod_api::ClientParticleAddEvent<'_>) -> Flow {
+            self.1.lock().unwrap().push(*event.velocity);
+            Flow::Continue
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_thrown_types_part_replaces_the_event_3_crumbs_only_when_it_takes_the_event() {
+        if run_fresh_cases(
+            concat!(
+                module_path!(),
+                "::a_mod_thrown_types_part_replaces_the_event_3_crumbs_only_when_it_takes_the_event"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+            "SUNRISE_THROWN_ENTITY_EVENT_CHILD",
+            &["event"],
+        ) {
+            return;
+        }
+        const TYPES: [&str; 3] = ["ruby:bolt", "ruby:dart", "ruby:pin"];
+        mod_platform::__private::test_platform::install();
+        let heard = Heard::default();
+        let crumbs = Crumbs::default();
+        let mods = vec![mod_api::ModEntry::new(
+            "ruby",
+            Box::new(Register(heard.clone(), crumbs.clone())),
+        )];
+        mod_platform::testing::with_mods(mods.into(), || {
+            assert!(sunrise_sim::projectiles::register_thrown_types(
+                TYPES.map(|id| (id.into(), "minecraft:snowball".into(), 0.0))
+            ));
+            with_client_game(|game| {
+                game.with_here(|game, lp| {
+                    sunrise_sim::projectiles::bind_thrown_type_keys(
+                        mod_api::__private::resolved_entity_type_key,
+                    )
+                    .unwrap();
+                    let _server =
+                        crate::game::client_side::native_client_session::tests::logged_client(
+                            game, lp,
+                        );
+                    lp.common
+                        .pl
+                        .player
+                        .set_live(sunrise_sim::motion::PlayerMotion::new(
+                            game.common.motion,
+                            Vec3::new(1.0, 1.0, 1.0),
+                        ));
+                    game.sync_render_hooks();
+                    for (id, kind) in [(31, "ruby:bolt"), (32, "ruby:dart"), (33, "ruby:pin")] {
+                        let packet = play::AddEntity {
+                            id,
+                            uuid: id as u128,
+                            kind: 0,
+                            position: [2.5, 1.0, 2.5],
+                            velocity: [0.0; 3],
+                            pitch: 0,
+                            yaw: 0,
+                            head_yaw: 0,
+                            data: 0,
+                        };
+                        game.add_entity_of_kind(lp, packet, kind);
+                    }
+                    let mut send = |id, event| {
+                        crumbs.lock().unwrap().clear();
+                        game.handle_packet(lp, C::EntityEvent(play::EntityEvent { id, event }))
+                            .unwrap();
+                        std::mem::take(&mut *crumbs.lock().unwrap())
+                    };
+
+                    let scattered = send(31, 3);
+                    assert_eq!(scattered.len(), 12, "the part's crumbs replace the game's");
+                    assert!(scattered.iter().all(|v| *v != [0.0; 3]));
+                    assert_eq!(send(32, 3), [[0.0; 3]; 8], "a declined event 3");
+                    assert_eq!(send(33, 3), [[0.0; 3]; 8], "a type with no part");
+                    assert!(send(31, -56).is_empty());
+                });
+            });
+        });
+        let at = [2.5, 1.0, 2.5];
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [(3, at, true), (3, at, true), (200, at, true)]
+        );
     }
 }
