@@ -52,6 +52,8 @@ pub struct Config {
     pub names: Names,
     #[cfg(test)]
     pub test_clock: Option<Arc<TestClock>>,
+    #[cfg(test)]
+    pub drain_every: Option<Duration>,
 }
 
 impl Default for Config {
@@ -64,6 +66,8 @@ impl Default for Config {
             names: Names::default(),
             #[cfg(test)]
             test_clock: None,
+            #[cfg(test)]
+            drain_every: None,
         }
     }
 }
@@ -117,10 +121,13 @@ pub struct Session {
 
 /// Starts sampling the opted-in threads `config` selects, with a writer thread draining them.
 pub fn start(config: Config) -> io::Result<Session> {
-    let wanted = config.threads.clone();
-    let mut session = sampler::start(config.sampler, |name| {
-        wanted.is_empty() || wanted.iter().any(|w| w == name)
-    })?;
+    let mut session = if config.threads.is_empty() {
+        sampler::start_following(config.sampler, |_| true)?
+    } else {
+        sampler::start(config.sampler, |name| {
+            config.threads.iter().any(|w| w == name)
+        })?
+    };
     let rttime_wall_only = session.rttime_wall_only();
     let shared = Arc::new(Shared::default());
     let slow_ns = (config.ticks_over_ms.max(0.0) * 1e6) as u64;
@@ -130,6 +137,10 @@ pub fn start(config: Config) -> io::Result<Session> {
     let publish = shared.clone();
     #[cfg(test)]
     let test_clock = config.test_clock.clone();
+    #[cfg(test)]
+    let drain_every = config.drain_every.unwrap_or(DRAIN_EVERY);
+    #[cfg(not(test))]
+    let drain_every = DRAIN_EVERY;
     let writer = thread::Builder::new()
         .name("sunrise-profile".into())
         .spawn(move || {
@@ -144,16 +155,14 @@ pub fn start(config: Config) -> io::Result<Session> {
                     .map_or(elapsed, |clock| clock(begun, agg));
                 agg.set_time_block((elapsed.as_secs_f64() / block.as_secs_f64()) as usize)
             };
-            let mut reported_registration_error = false;
-            while stopped.recv_timeout(DRAIN_EVERY) == Err(mpsc::RecvTimeoutError::Timeout) {
-                if wanted.is_empty()
-                    && let Err(error) = session.add_threads(|_| true)
-                    && !std::mem::replace(&mut reported_registration_error, true)
-                {
-                    eprintln!("Sunrise: could not sample a newly registered thread: {error}");
-                }
+            let mut enrollment_error_logged = false;
+            while stopped.recv_timeout(drain_every) == Err(mpsc::RecvTimeoutError::Timeout) {
                 in_block(&mut agg);
                 session.drain(|name, record| agg.add(name, record));
+                if !enrollment_error_logged && let Some(error) = session.take_enrollment_error() {
+                    eprintln!("Sunrise: could not sample a newly registered thread: {error}");
+                    enrollment_error_logged = true;
+                }
                 publish.cpu_samples.store(agg.cpu_samples, Relaxed);
                 publish.wall_samples.store(agg.wall_samples, Relaxed);
                 publish.ticks.store(agg.tick_markers, Relaxed);
@@ -161,6 +170,11 @@ pub fn start(config: Config) -> io::Result<Session> {
                 publish.nodes.store(agg.nodes() as u64, Relaxed);
             }
             in_block(&mut agg);
+            if let Some(error) = session.detach_enrollment()
+                && !enrollment_error_logged
+            {
+                eprintln!("Sunrise: could not sample a newly registered thread: {error}");
+            }
             let stats = session.stop(|name, record| agg.add(name, record));
             agg.finish();
             Finished {

@@ -3895,6 +3895,15 @@ impl crate::game::ServerGame<'_> {
         next: &mut Instant,
         paused: bool,
     ) -> (Option<Duration>, Duration) {
+        self.wait_for_next_server_tick_with::<false>(lp, next, paused)
+    }
+
+    pub(in crate::game::server_side) fn wait_for_next_server_tick_with<const CAPTURE_PUMP: bool>(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        next: &mut Instant,
+        paused: bool,
+    ) -> (Option<Duration>, Duration) {
         let now = Instant::now();
         let mut idle = Duration::ZERO;
         if !paused && self.common.clock.sprinting() {
@@ -3903,62 +3912,68 @@ impl crate::game::ServerGame<'_> {
         }
         *next += self.common.clock.tick_duration();
         if *next > now {
-            // The chunks loading (the players', force-loaded ones, a
-            // `/pregen` task) keep the workers fed until the next tick.
-            idle = self.pump_chunks(lp, *next, paused);
-            // Integrated servers also service window `OwnerRequest`s while idle
-            // between ticks (`MinecraftServer.waitUntilNextTick`), so synchronous
-            // queries (`StatusExtras`, publish/unpublish, control ops) do not
-            // stall the client frame for up to a full 50 ms server tick.
-            loop {
-                let now = Instant::now();
-                if now >= *next {
-                    break;
-                }
-                let remaining = *next - now;
-                let received = match &self.server.serving {
-                    Some(serving) => {
-                        if serving
-                            .flags
-                            .stop
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                        {
-                            break;
-                        }
-                        serving.tasks.recv_timeout(remaining)
-                    }
-                    None => {
-                        std::thread::sleep(remaining);
-                        idle += now.elapsed();
-                        break;
-                    }
-                };
-                match received {
-                    Ok(request) => {
-                        idle += now.elapsed();
-                        self.serve_owner_request(lp, request);
-                        self.apply_publish(lp);
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        idle += now.elapsed();
-                        break;
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        let now2 = Instant::now();
-                        if *next > now2 {
-                            std::thread::sleep(*next - now2);
-                        }
-                        idle += now.elapsed();
-                        break;
-                    }
-                }
-            }
+            // The chunks loading (the players', force-loaded ones, a `/pregen` task) keep the workers fed until the next tick.
+            idle = self.pump_chunks::<CAPTURE_PUMP>(lp, *next, paused)
+                + self.wait_until_next_tick_idle(lp, *next);
         } else if now - *next > Duration::from_secs(2) {
             let behind = now - *next;
             *next = now;
             return (Some(behind), idle);
         }
         (None, idle)
+    }
+
+    fn wait_until_next_tick_idle(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        next: Instant,
+    ) -> Duration {
+        let mut idle = Duration::ZERO;
+        // Integrated servers also service window `OwnerRequest`s while idle between ticks.
+        loop {
+            let now = Instant::now();
+            if now >= next {
+                break;
+            }
+            let remaining = next - now;
+            let received = match &self.server.serving {
+                Some(serving) => {
+                    if serving
+                        .flags
+                        .stop
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        break;
+                    }
+                    serving.tasks.recv_timeout(remaining)
+                }
+                None => {
+                    std::thread::sleep(remaining);
+                    idle += now.elapsed();
+                    break;
+                }
+            };
+            match received {
+                Ok(request) => {
+                    idle += now.elapsed();
+                    self.serve_owner_request(lp, request);
+                    self.apply_publish(lp);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    idle += now.elapsed();
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let now2 = Instant::now();
+                    if next > now2 {
+                        std::thread::sleep(next - now2);
+                    }
+                    idle += now.elapsed();
+                    break;
+                }
+            }
+        }
+        idle
     }
 
     /// The levels this server tick runs, in `MinecraftServer.levels` order

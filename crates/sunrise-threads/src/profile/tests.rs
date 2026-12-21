@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::agg::{MAX_KEYS, MAX_NODES};
 use super::*;
-use crate::sampler::test_support::{cpu_count, ensure, first_passing_run};
+use crate::sampler::test_support::{cpu_count, cpu_ms_for_samples, ensure, first_passing_run};
 use crate::sampler::{self, Context, Kind, Record};
 use crate::unwind::MAX_FRAMES;
 
@@ -64,6 +64,9 @@ fn config(wall: bool) -> Config {
 
 /// Runs `body` on a thread opted in as `name`, profiled for exactly its duration.
 fn profiled(name: &'static str, config: Config, body: fn()) -> (Profile, Status) {
+    let _guard = sampler::TEST_SESSIONS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     let (ready, wait) = mpsc::channel();
     let (go, start) = mpsc::channel::<()>();
     let (done_tx, done) = mpsc::channel();
@@ -586,6 +589,10 @@ fn samples_and_ticks_fall_in_the_time_block_current_when_they_were_added() {
 fn a_live_session_cuts_its_samples_into_blocks_of_block_s() {
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
+    let _guard = sampler::TEST_SESSIONS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+
     // CPU-budgeted work has no wall-time upper bound when the thread is descheduled.
     // Advance a controlled elapsed clock only after the live sampler filled each bucket.
     // Keep the production elapsed / block_s calculation, and wait for a notification
@@ -639,4 +646,85 @@ fn a_live_session_cuts_its_samples_into_blocks_of_block_s() {
     let blocks: std::collections::BTreeSet<u16> =
         profile.agg.counts.keys().map(|k| k.time_block).collect();
     assert_eq!(blocks, (0..=5).collect());
+}
+
+#[test]
+fn all_threads_session_samples_short_lived_and_persistent_late_threads() {
+    let _guard = sampler::TEST_SESSIONS
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    first_passing_run(|| {
+        let cpu_ms = cpu_ms_for_samples(40);
+        let (anchor_ready, anchor_registered) = mpsc::channel();
+        let (anchor_stop, anchor_done) = mpsc::channel::<()>();
+        let anchor = thread::spawn(move || {
+            assert!(sampler::sampled_thread("p-all-anchor"));
+            anchor_ready.send(()).unwrap();
+            let _ = anchor_done.recv();
+        });
+        anchor_registered.recv().unwrap();
+
+        let session = super::start(Config {
+            threads: Vec::new(),
+            drain_every: Some(Duration::from_secs(60)),
+            ..config(false)
+        })
+        .expect("start all-threads profile");
+
+        let short = thread::spawn(move || {
+            assert!(sampler::sampled_thread("p-all-short"));
+            spin_slow(cpu_ms);
+        });
+        let (persist_done_tx, persist_done) = mpsc::channel();
+        let (persist_stop_tx, persist_stop) = mpsc::channel::<()>();
+        let persist = thread::spawn(move || {
+            assert!(sampler::sampled_thread("p-all-persist"));
+            spin_fast(cpu_ms);
+            persist_done_tx.send(()).unwrap();
+            let _ = persist_stop.recv();
+        });
+
+        short.join().unwrap();
+        persist_done.recv().unwrap();
+        let profile = session.stop().expect("stop all-threads profile");
+
+        drop(persist_stop_tx);
+        persist.join().unwrap();
+        drop(anchor_stop);
+        anchor.join().unwrap();
+
+        let agg = &profile.agg;
+        let check_thread = |name: &str, func: fn(u64)| -> Result<(), String> {
+            let idx = agg
+                .threads
+                .iter()
+                .position(|t| t == name)
+                .ok_or_else(|| format!("missing thread {name} in {:?}", agg.threads))?
+                as u16;
+            let mut total = 0u64;
+            let mut matching = 0u64;
+            for (key, &count) in &agg.counts {
+                if key.state == State::Cpu
+                    && agg.path(key.node).first().copied().map(|n| agg.frame(n))
+                        == Some(Frame::Thread(idx))
+                {
+                    total += count;
+                    if path_has(agg, key, func) {
+                        matching += count;
+                    }
+                }
+            }
+            ensure(matching >= 15, || {
+                format!("{name}: only {matching} matching CPU samples (total {total})")
+            })?;
+            ensure(matching * 10 >= total * 8, || {
+                format!("{name}: {matching} of {total} CPU samples matched expected function")
+            })
+        };
+        check_thread("p-all-short", spin_slow)?;
+        check_thread("p-all-persist", spin_fast)?;
+        ensure(profile.stats.dropped == 0, || {
+            format!("dropped samples: {:?}", profile.stats)
+        })
+    });
 }
