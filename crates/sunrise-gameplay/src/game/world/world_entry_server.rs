@@ -75,6 +75,7 @@ impl crate::game::ServerGame<'_> {
         self.sync_timeline_registries();
         self.share_mob_maps(lp);
         self.share_biome_keys(lp);
+        self.share_worldgen_session(lp);
         lp.common.lv.world.pois.clear();
         for (_, home) in self.server.levels.0.iter_home() {
             home.common.world.pois.clear();
@@ -264,6 +265,7 @@ impl crate::game::ServerGame<'_> {
         self.sync_timeline_registries();
         self.share_mob_maps(lp);
         self.share_biome_keys(lp);
+        self.share_worldgen_session(lp);
         self.sync_test_registry_ids();
         // Publish wire snapshots only after every fallible open step succeeded.
         sunrise_sim::datapack_net::serve(self.common.mods.datapack_registries.clone());
@@ -276,6 +278,22 @@ impl crate::game::ServerGame<'_> {
                 .map(|t| Arc::new(t.data_maps.synced_snapshot())),
         );
         Ok(())
+    }
+
+    /// Bind every open level's terrain generator to the active server worldgen session ID.
+    pub(in crate::game) fn share_worldgen_session(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) {
+        let session = self.server.worldgen_publisher.id();
+        if let Some(locator) = lp.common.lv.end.locator() {
+            locator.set_worldgen_session(session);
+        }
+        for (_, home) in self.server.levels.0.iter_home() {
+            if let Some(locator) = home.common.end.locator() {
+                locator.set_worldgen_session(session);
+            }
+        }
     }
 
     /// Publish what gameplay and drawing read of the open world's data-driven registries, from

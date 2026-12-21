@@ -458,22 +458,55 @@ pub trait WorldTablesExt<'__sg>: crate::game::SideGame<'__sg> {
     }
 
     fn resolve_parts(&self, lp: &crate::game::Turn<Self::TurnSide>) -> Result<()> {
+        self.resolve_parts_with_features(lp, self.level.enabled_features.as_arc().clone())
+    }
+
+    /// Resolve and publish world parts using explicit `features` for worldgen snapshots.
+    fn resolve_parts_with_features(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        features: Arc<[String]>,
+    ) -> Result<()> {
         let prepared = self.prepare_parts(self.items())?;
         if !self.is_logical_server() && self.side_state().side_remote_tags_present() {
-            self.bind_parts(lp, prepared);
+            self.bind_parts_with_features(lp, prepared, features);
         } else {
-            self.install_parts(lp, prepared);
+            self.install_parts_with_features(lp, prepared, features);
         }
         self.side_resolve_enchant_particles(lp);
         Ok(())
     }
 
     fn install_parts(&self, lp: &crate::game::Turn<Self::TurnSide>, prepared: PreparedParts) {
-        self.bind_parts(lp, prepared);
+        self.install_parts_with_features(
+            lp,
+            prepared,
+            self.level.enabled_features.as_arc().clone(),
+        );
+    }
+
+    /// Install prepared world parts using explicit `features` for worldgen snapshots.
+    fn install_parts_with_features(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        prepared: PreparedParts,
+        features: Arc<[String]>,
+    ) {
+        self.bind_parts_with_features(lp, prepared, features);
         self.resolve_primary_items(lp);
     }
 
     fn bind_parts(&self, lp: &crate::game::Turn<Self::TurnSide>, prepared: PreparedParts) {
+        self.bind_parts_with_features(lp, prepared, self.level.enabled_features.as_arc().clone());
+    }
+
+    /// Bind prepared world parts and publish server worldgen tables with explicit `features`.
+    fn bind_parts_with_features(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        prepared: PreparedParts,
+        features: Arc<[String]>,
+    ) {
         if self.is_logical_server() {
             self.side_state()
                 .side_publish_cauldron_registrations(&prepared.cauldrons);
@@ -488,7 +521,7 @@ pub trait WorldTablesExt<'__sg>: crate::game::SideGame<'__sg> {
                 &prepared.block_states,
                 self.pack.assets.registry,
                 prepared.block_tags,
-                self.level.enabled_features.as_arc().clone(),
+                features,
             );
         }
         api_values::install_block_states(&self.tick, prepared.block_states);
@@ -534,6 +567,11 @@ pub trait WorldTablesExt<'__sg>: crate::game::SideGame<'__sg> {
             }
         }
         self.side_clear_loot_enchantment_answers();
+        if self.is_logical_server()
+            && let Some(publisher) = self.side_state().side_worldgen_publisher()
+        {
+            publisher.retire();
+        }
         mod_api::__private::clear_game_parts();
     }
 

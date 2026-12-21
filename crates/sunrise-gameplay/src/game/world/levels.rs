@@ -2864,6 +2864,7 @@ impl crate::game::ServerGame<'_> {
         if let Some(terrain) = &locator {
             terrain.set_mob_maps(self.mob_map_snapshot());
             terrain.set_biome_keys(&self.biome_key_snapshot());
+            terrain.set_worldgen_session(self.server.worldgen_publisher.id());
         }
         let mut world =
             sunrise_gameplay_common::game::authoritative_world_for_mods(&self.common.res, seed);

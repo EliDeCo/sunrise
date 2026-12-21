@@ -5,11 +5,12 @@ use mod_api::{
     Registrar, RegistrationContext,
 };
 use native_worldgen_parts::{Publisher, publishing};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use sunrise_core::geometry::{Direction, VoxelShape};
 use sunrise_world::fluid::{FluidKind, FluidState as EngineFluid};
 use sunrise_world::native_load_context::{DataLoadOrigin, LoadContext, LoadInputs};
+use sunrise_world::native_survival_hooks::SurvivalHookMask;
 
 const AIR: EngineState = EngineState(0);
 const SAND: EngineState = EngineState(1);
@@ -167,30 +168,28 @@ impl Hooks for Desert {
     }
 }
 
-/// Runs `test` over `FACTS` with both mods' Parts published as a server does; `desert` owns the cactus.
-fn with_published(test: impl FnOnce(&'static BlockRegistry)) {
+/// Runs `test` over `FACTS` with the given mods published as a server does.
+fn with_published_mods(
+    mods: Mods,
+    owners: &[(&str, &str)],
+    tags: &HashMap<String, HashSet<String>>,
+    test: impl FnOnce(
+        &'static BlockRegistry,
+        &Arc<block_state::Index>,
+        Option<&mod_api::Parts>,
+        &Publisher,
+    ),
+) {
     let _publishing = publishing();
-    let mods: Mods = vec![
-        ModEntry::new("garden", Box::new(Garden)),
-        ModEntry::new("desert", Box::new(Desert)),
-    ]
-    .into();
     mod_platform::testing::with_mods(mods.clone(), || {
-        mod_api::__private::install_content_owners([("minecraft:cactus", "desert")], [], [], []);
+        mod_api::__private::install_content_owners(owners.iter().copied(), [], [], []);
         install_parts(&mods).unwrap();
         let registry: &'static BlockRegistry = Box::leak(Box::new(
             BlockRegistry::from_facts_json(FACTS.as_bytes()).unwrap(),
         ));
         resolve_block_definitions(registry).unwrap();
-        let tags = [
-            ("minecraft:small_flowers", "minecraft:poppy"),
-            ("minecraft:sand", "minecraft:sand"),
-        ]
-        .into_iter()
-        .map(|(tag, block)| (tag.to_owned(), [block.to_owned()].into_iter().collect()))
-        .collect();
         let parts = mod_api::__private::prepare_parts(
-            &tags,
+            tags,
             &Default::default(),
             mod_api::__private::KnownIds {
                 block: &|id| registry.default_state(id).is_some(),
@@ -205,19 +204,46 @@ fn with_published(test: impl FnOnce(&'static BlockRegistry)) {
             [],
         );
         sunrise_world::native_worldgen_hooks::publish_context(Arc::new(load.worldgen_context([])));
+        let index = block_state::current().unwrap();
         let publisher = Publisher::default();
         native_worldgen_parts::publish(
             &publisher,
             parts.as_ref(),
-            &block_state::current().unwrap(),
+            &index,
             registry,
             Some(Arc::new(native_worldgen_parts::BlockTagTables::from_map(
-                &tags,
+                tags,
             ))),
             Arc::from(["minecraft:vanilla".to_owned()]),
         );
-        test(registry);
+        test(registry, &index, parts.as_ref(), &publisher);
     });
+}
+
+fn default_tags() -> HashMap<String, HashSet<String>> {
+    [
+        ("minecraft:small_flowers", "minecraft:poppy"),
+        ("minecraft:sand", "minecraft:sand"),
+    ]
+    .into_iter()
+    .map(|(tag, block)| (tag.to_owned(), [block.to_owned()].into_iter().collect()))
+    .collect()
+}
+
+/// Runs `test` over `FACTS` with both mods' Parts published as a server does; `desert` owns the cactus.
+fn with_published(test: impl FnOnce(&'static BlockRegistry)) {
+    let mods: Mods = vec![
+        ModEntry::new("garden", Box::new(Garden)),
+        ModEntry::new("desert", Box::new(Desert)),
+    ]
+    .into();
+    let tags = default_tags();
+    with_published_mods(
+        mods,
+        &[("minecraft:cactus", "desert")],
+        &tags,
+        |registry, _, _, _| test(registry),
+    );
 }
 
 /// The three questions over several grounds, as a decoration asks them.
@@ -226,7 +252,7 @@ fn answers(registry: &'static BlockRegistry) -> Vec<SurvivalAnswer> {
         let level = Region(registry, ground);
         [
             (HOOKS.can_survive)(&level, plant, POS),
-            (HOOKS.can_sustain_plant)(&level, plant, ground, BELOW),
+            (HOOKS.can_sustain_plant)(&level, plant, ground, BELOW, Direction::Up),
             (HOOKS.may_place_on)(&level, plant, ground, BELOW),
         ]
     };
@@ -269,10 +295,10 @@ const ANSWERS: [SurvivalAnswer; 18] = {
 #[test]
 fn key_and_tag_parts_answer_from_the_region_and_none_leaves_the_rule() {
     with_published(|registry| {
-        assert!(listened());
+        assert_eq!(listened(), SurvivalHookMask::ALL);
         assert_eq!(answers(registry), ANSWERS);
     });
-    assert!(!listened());
+    assert_eq!(listened(), SurvivalHookMask::NONE);
 }
 
 #[test]
@@ -325,6 +351,165 @@ fn a_disabled_mods_rule_never_allows_a_new_placement() {
         assert!(mod_api::__private::set_mod_enabled("desert", true));
         assert_eq!(cactus(), SurvivalAnswer::Answer(true));
     });
+}
+
+#[test]
+fn non_up_facing_is_forwarded_to_can_sustain_plant() {
+    struct FacingRecorder(Arc<Mutex<Vec<Direction>>>);
+    #[mod_api::sunrise_part]
+    impl BlockPart for FacingRecorder {
+        fn can_sustain_plant(
+            &self,
+            _: LevelSide<'_>,
+            event: &mut CanSustainPlantEvent,
+        ) -> Option<bool> {
+            self.0.lock().unwrap().push(event.facing);
+            Some(true)
+        }
+    }
+    struct FacingMod(Arc<Mutex<Vec<Direction>>>);
+    #[mod_api::__subscriptions]
+    impl Hooks for FacingMod {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            let dirt = r.block_key("minecraft:dirt");
+            r.block_part(dirt, FacingRecorder(self.0.clone()));
+        }
+    }
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let mods: Mods = vec![ModEntry::new(
+        "facing",
+        Box::new(FacingMod(recorded.clone())),
+    )]
+    .into();
+    let expected = [Direction::East, Direction::Down, Direction::Up];
+    with_published_mods(mods, &[], &HashMap::new(), |registry, _, _, _| {
+        let level = Region(registry, DIRT);
+        for facing in expected {
+            assert_eq!(
+                (HOOKS.can_sustain_plant)(&level, DANDELION, DIRT, BELOW, facing),
+                SurvivalAnswer::Answer(true)
+            );
+        }
+    });
+    assert_eq!(*recorded.lock().unwrap(), expected);
+}
+
+#[test]
+fn listened_tracks_each_survival_hook_bit_and_retire_clears_it() {
+    struct OnlySustain;
+    #[mod_api::__subscriptions]
+    impl Hooks for OnlySustain {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            let dirt = r.block_key("minecraft:dirt");
+            r.block_part(dirt, Soil);
+        }
+    }
+    struct OnlyMayPlaceOn;
+    #[mod_api::__subscriptions]
+    impl Hooks for OnlyMayPlaceOn {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            let dandelion = r.block_key("minecraft:dandelion");
+            r.block_part(dandelion, OnSand);
+        }
+    }
+    let check = |mods: Mods, expected: SurvivalHookMask| {
+        with_published_mods(mods, &[], &HashMap::new(), |_, _, _, publisher| {
+            let mask = listened();
+            assert_eq!(mask, expected);
+            assert!(!mask.is_empty());
+            for bit in [
+                SurvivalHookMask::CAN_SURVIVE,
+                SurvivalHookMask::CAN_SUSTAIN_PLANT,
+                SurvivalHookMask::MAY_PLACE_ON,
+            ] {
+                assert_eq!(mask.contains(bit), expected.contains(bit));
+            }
+            publisher.retire();
+            assert_eq!(listened(), SurvivalHookMask::NONE);
+            assert!(listened().is_empty());
+        });
+    };
+    check(
+        vec![ModEntry::new("desert", Box::new(Desert))].into(),
+        SurvivalHookMask::CAN_SURVIVE,
+    );
+    check(
+        vec![ModEntry::new("soil", Box::new(OnlySustain))].into(),
+        SurvivalHookMask::CAN_SUSTAIN_PLANT,
+    );
+    check(
+        vec![ModEntry::new("place", Box::new(OnlyMayPlaceOn))].into(),
+        SurvivalHookMask::MAY_PLACE_ON,
+    );
+    check(
+        vec![
+            ModEntry::new("desert", Box::new(Desert)),
+            ModEntry::new("soil", Box::new(OnlySustain)),
+        ]
+        .into(),
+        SurvivalHookMask::CAN_SURVIVE.union(SurvivalHookMask::CAN_SUSTAIN_PLANT),
+    );
+}
+
+#[test]
+fn session_scoped_dispatch_ignores_unbound_and_retired_sessions() {
+    let tags = default_tags();
+    let mods: Mods = vec![
+        ModEntry::new("garden", Box::new(Garden)),
+        ModEntry::new("desert", Box::new(Desert)),
+    ]
+    .into();
+    with_published_mods(
+        mods,
+        &[("minecraft:cactus", "desert")],
+        &tags,
+        |registry, index, parts, active| {
+            let block_tags = Arc::new(native_worldgen_parts::BlockTagTables::from_map(&tags));
+            let features: Arc<[String]> = Arc::from(["minecraft:vanilla".to_owned()]);
+            let retired = Publisher::default();
+            active.retire();
+            native_worldgen_parts::publish(
+                &retired,
+                parts,
+                index,
+                registry,
+                Some(block_tags.clone()),
+                features.clone(),
+            );
+            retired.retire();
+            assert_eq!(listened(), SurvivalHookMask::NONE);
+            native_worldgen_parts::publish(
+                active,
+                parts,
+                index,
+                registry,
+                Some(block_tags),
+                features,
+            );
+            let level = Region(registry, SAND);
+            for session in [Some(0), Some(retired.id())] {
+                native_worldgen_parts::in_feature_for(session, || {
+                    assert_eq!(listened(), SurvivalHookMask::NONE);
+                    assert_eq!(
+                        (HOOKS.can_survive)(&level, POPPY, POS),
+                        SurvivalAnswer::Unanswered
+                    );
+                    assert_eq!(
+                        (HOOKS.can_sustain_plant)(&level, DANDELION, DIRT, BELOW, Direction::Up),
+                        SurvivalAnswer::Unanswered
+                    );
+                    assert_eq!(
+                        (HOOKS.may_place_on)(&level, DANDELION, SAND, BELOW),
+                        SurvivalAnswer::Unanswered
+                    );
+                });
+            }
+            native_worldgen_parts::in_feature_for(Some(active.id()), || {
+                assert_eq!(listened(), SurvivalHookMask::ALL);
+                assert_eq!(answers(registry), ANSWERS);
+            });
+        },
+    );
 }
 
 #[path = "reload_tests.rs"]

@@ -281,12 +281,12 @@ thread_local! {
 /// `/reload`, for the Part methods asked while a feature generates: the worldgen workers and the
 /// server thread read it from their next feature on. Only a server publishes, so a client window's
 /// table never reaches the workers.
-pub fn publish_worldgen_parts(parts: Option<Parts>) {
+pub fn publish_worldgen_parts(parts: Option<Arc<Parts>>) {
     let mut published = WORLDGEN_PARTS
         .write()
         .unwrap_or_else(PoisonError::into_inner);
     let generation = published.0 + 1;
-    *published = (generation, parts.map(Arc::new));
+    *published = (generation, parts);
     WORLDGEN_GENERATION.store(generation, Ordering::Release);
 }
 
@@ -333,6 +333,26 @@ pub fn worldgen_feature<T>(feature: impl FnOnce() -> T) -> T {
     if !outer {
         WORLDGEN_TABLE.with_borrow_mut(refresh_worldgen_table);
     }
+    feature()
+}
+
+/// Run one feature against `parts` directly without reading `WORLDGEN_PARTS`.
+pub fn worldgen_feature_with<T>(parts: Option<Arc<Parts>>, feature: impl FnOnce() -> T) -> T {
+    struct Leave {
+        in_feature: bool,
+        table: Option<(u64, Option<Arc<Parts>>)>,
+    }
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            IN_FEATURE.set(self.in_feature);
+            let replaced =
+                WORLDGEN_TABLE.with_borrow_mut(|slot| std::mem::replace(slot, self.table.take()));
+            drop(replaced);
+        }
+    }
+    let in_feature = IN_FEATURE.replace(true);
+    let table = WORLDGEN_TABLE.with_borrow_mut(|slot| slot.replace((0, parts)));
+    let _leave = Leave { in_feature, table };
     feature()
 }
 

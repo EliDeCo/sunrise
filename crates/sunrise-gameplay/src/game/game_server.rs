@@ -533,9 +533,13 @@ impl crate::game::ServerGame<'_> {
         }
         self.close_ender_chest(lp);
     }
+    fn retire_worldgen_parts(&mut self) {
+        self.clear_world_parts();
+        self.server.worldgen_publisher = Default::default();
+    }
     /// The world's bundle retires before its lock is let go; a failed retirement is returned and keeps the lock quarantined.
     pub fn finish_close_world_server(&mut self) -> Result<()> {
-        self.clear_world_parts();
+        self.retire_worldgen_parts();
         self.server.server_loot.0.set(None);
         self.common.server_items = None;
         self.server.world_tables.0 = None;
@@ -557,6 +561,7 @@ impl crate::game::ServerGame<'_> {
             opening.refused = Some(error);
             return;
         }
+        self.server.worldgen_publisher = Default::default();
         self.server.cmds.0.vanilla_disabled = vanilla_disabled;
         self.server.server_loot.0 = Default::default();
         self.server.world_adopted = false;
@@ -619,7 +624,7 @@ impl crate::game::ServerGame<'_> {
             sunrise_sim::mobs::spawn_selection::StructureSpawns::load(&root);
         // Native tag reads use the lock to tell that the tag tables are ready.
         self.server.session.0.publish_tables();
-        self.resolve_parts(lp)?;
+        self.resolve_parts_with_features(lp, level.enabled_features.as_arc().clone())?;
         self.refresh_recipe_property_context();
         // Warm this world's pack-aware loot data before gameplay can unpack
         // a container's pending table on its first inventory access.
@@ -683,7 +688,13 @@ impl crate::game::ServerGame<'_> {
         lp.common.pl.selected = level.selected_slot.clamp(0, 8) as usize;
         self.bind_chunk_disk_worker(&save, dim);
         self.install_save_codec_context(lp, &save);
-        let old_world = self.adopt_world(lp, dim, world)?;
+        let old_world = match self.adopt_world(lp, dim, world) {
+            Ok(old_world) => old_world,
+            Err(error) => {
+                self.retire_worldgen_parts();
+                return Err(error);
+            }
+        };
         lp.lv.streaming = streaming;
         lp.lv.chunk_spawn_enemies = true;
         lp.common.pl.inventory = inventory;
@@ -777,10 +788,16 @@ impl crate::game::ServerGame<'_> {
             );
         let facts = self.common.dimension_type_of(dim);
         lp.lv.streaming.sky_light = facts.height.has_skylight;
-        self.load_world_state(lp)?;
+        if let Err(error) = self.load_world_state(lp) {
+            self.retire_worldgen_parts();
+            return Err(error);
+        }
         self.load_scoreboard();
         self.import_legacy_portal_arrivals();
-        self.open_configured_levels(lp, &configured_levels)?;
+        if let Err(error) = self.open_configured_levels(lp, &configured_levels) {
+            self.retire_worldgen_parts();
+            return Err(error);
+        }
         Ok(stack)
     }
     /// `Block.fallOn` for item `id`, which fell `distance` onto the block at `on`

@@ -534,6 +534,9 @@ pub(in crate::game) mod native_tick_time;
 pub mod native_unspawned_mob;
 #[path = "modding/native_world_edit.rs"]
 pub(in crate::game) mod native_world_edit;
+#[cfg(test)]
+#[path = "modding/native_worldgen_session_tests.rs"]
+mod native_worldgen_session_tests;
 #[path = "mobs/natural_spawning.rs"]
 pub mod natural_spawning;
 #[path = "modding/neoforge_block_maps.rs"]

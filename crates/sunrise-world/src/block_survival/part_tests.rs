@@ -211,8 +211,12 @@ impl SurvivalWorld for Level {
         _: BlockStateId,
         ground: BlockStateId,
         ground_position: [i32; 3],
+        facing: Direction,
     ) -> SurvivalAnswer {
-        assert_eq!((ground, ground_position), (self.blocks[&BELOW], BELOW));
+        assert_eq!(
+            (ground, ground_position, facing),
+            (self.blocks[&BELOW], BELOW, Direction::Up)
+        );
         self.asked.push("can_sustain_plant");
         self.answers.unwrap()[1]
     }

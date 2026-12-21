@@ -7,9 +7,13 @@ use mod_api::{
     FluidState, HookId, Identifier, ItemKey, LevelHost, LevelSide, LightLayer, SupportType, TagKey,
     TagMembers, Tags,
 };
-use sunrise_core::{dimension::Dimension, level_key::LevelKey, position::BlockPos};
+use sunrise_core::{
+    dimension::Dimension, geometry::Direction, level_key::LevelKey, position::BlockPos,
+};
 use sunrise_world::block_support::SupportType as EngineSupport;
-use sunrise_world::native_survival_hooks::{NativeSurvivalHooks, SurvivalAnswer, SurvivalRead};
+use sunrise_world::native_survival_hooks::{
+    NativeSurvivalHooks, SurvivalAnswer, SurvivalHookMask, SurvivalRead,
+};
 use sunrise_world::registry::{BlockRegistry, BlockStateId as EngineState};
 
 /// The callbacks the executable installs.
@@ -20,9 +24,9 @@ pub const HOOKS: NativeSurvivalHooks = NativeSurvivalHooks {
     may_place_on,
 };
 
-/// Whether any Part of the active generation answers a survival question.
-pub fn listened() -> bool {
-    native_worldgen_parts::current_published().is_some_and(|p| p.listens_survival())
+/// Which survival hooks at least one Part of the active generation answers.
+pub fn listened() -> SurvivalHookMask {
+    native_worldgen_parts::survival_mask()
 }
 
 fn can_survive(level: &dyn SurvivalRead, state: EngineState, pos: [i32; 3]) -> SurvivalAnswer {
@@ -41,11 +45,12 @@ fn can_survive(level: &dyn SurvivalRead, state: EngineState, pos: [i32; 3]) -> S
     })
 }
 
-fn can_sustain_plant(
+pub fn can_sustain_plant(
     level: &dyn SurvivalRead,
     state: EngineState,
     ground: EngineState,
     ground_pos: [i32; 3],
+    facing: Direction,
 ) -> SurvivalAnswer {
     ask(
         level,
@@ -61,6 +66,7 @@ fn can_sustain_plant(
                 state,
                 ground,
                 block_pos(ground_pos),
+                facing,
                 answer,
                 inert,
             );
@@ -105,14 +111,17 @@ fn ask(
         let Some(published) = native_worldgen_parts::current_published() else {
             return SurvivalAnswer::Unanswered;
         };
-        if !published.survival_listens(hook) || !resources.index.worldgen_listens(hook, asked) {
+        if !std::ptr::eq(registry, published.registry)
+            || !published.survival_listens(hook)
+            || !resources.index.worldgen_listens(hook, asked)
+        {
             return SurvivalAnswer::Unanswered;
         }
         let view = WorkerLevel {
             level,
             registry,
             resources,
-            features: published.features.clone(),
+            published: &published,
         };
         let (mut answer, mut inert) = (None, false);
         mod_api::__private::with_worldgen_parts(|| dispatch(&view, &mut answer, &mut inert));
@@ -133,7 +142,7 @@ struct WorkerLevel<'a> {
     level: &'a dyn SurvivalRead,
     registry: &'static BlockRegistry,
     resources: &'static WorkerResources,
-    features: FeatureFlags,
+    published: &'a native_worldgen_parts::Published,
 }
 
 impl WorkerLevel<'_> {
@@ -246,7 +255,7 @@ impl LevelHost for WorkerLevel<'_> {
             .map(|key| mod_api::__private::dimension_key(key.id()))
     }
     fn enabled_features(&self) -> FeatureFlags {
-        self.features.clone()
+        self.published.features.clone()
     }
     fn collision_shape(&self, pos: [i32; 3]) -> Option<mod_api::VoxelShape> {
         self.level
@@ -270,10 +279,9 @@ impl Tags for WorkerLevel<'_> {
         None
     }
     fn block_in_tag(&self, block: BlockKey, tag: TagKey<BlockKey>) -> Option<bool> {
+        let tags = self.published.block_tags.as_ref()?;
         let block = self.resources.metadata.name(block).ok()?;
-        mod_api::__private::with_tag_name(tag.untyped(), |tag| {
-            native_worldgen_parts::block_id_in_tag(block, tag?)
-        })
+        mod_api::__private::with_tag_name(tag.untyped(), |tag| Some(tags.contains(block, tag?)))
     }
     fn fluid_in_tag(&self, fluid: FluidKey, tag: TagKey<FluidKey>) -> Option<bool> {
         let fluid = engine_fluid_kind(fluid)?;

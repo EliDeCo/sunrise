@@ -43,19 +43,49 @@ pub enum SurvivalAnswer {
     Inert,
 }
 
-/// Asks the Parts of one block about a plant `state` over `ground` at `ground_pos`.
+/// Which survival hooks at least one published Part subscribes to in the active generation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SurvivalHookMask(u8);
+
+impl SurvivalHookMask {
+    pub const NONE: Self = Self(0);
+    pub const CAN_SURVIVE: Self = Self(1 << 0);
+    pub const CAN_SUSTAIN_PLANT: Self = Self(1 << 1);
+    pub const MAY_PLACE_ON: Self = Self(1 << 2);
+    pub const ALL: Self =
+        Self(Self::CAN_SURVIVE.0 | Self::CAN_SUSTAIN_PLANT.0 | Self::MAY_PLACE_ON.0);
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+/// Asks the Parts of a soil block about a plant `state` on `ground`'s `facing` side at `ground_pos`.
+pub type SoilQuestion =
+    fn(&dyn SurvivalRead, BlockStateId, BlockStateId, [i32; 3], Direction) -> SurvivalAnswer;
+
+/// Asks the Parts of a plant block about standing on `ground` at `ground_pos`.
 pub type GroundQuestion =
     fn(&dyn SurvivalRead, BlockStateId, BlockStateId, [i32; 3]) -> SurvivalAnswer;
 
 /// Survival questions of world generation, installed before any world opens.
 #[derive(Clone, Copy)]
 pub struct NativeSurvivalHooks {
-    /// Whether any Part of the active generation answers one of the questions below.
-    pub listened: fn() -> bool,
+    /// Which survival hooks at least one Part of the active generation answers.
+    pub listened: fn() -> SurvivalHookMask,
     /// `can_survive`: the candidate state, which need not be in the region yet, at a position.
     pub can_survive: fn(&dyn SurvivalRead, BlockStateId, [i32; 3]) -> SurvivalAnswer,
     /// `can_sustain_plant`: the soil's answer.
-    pub can_sustain_plant: GroundQuestion,
+    pub can_sustain_plant: SoilQuestion,
     /// `may_place_on`: the plant's answer, after the soil left the decision to it.
     pub may_place_on: GroundQuestion,
 }
@@ -87,12 +117,15 @@ pub fn with_test_hooks<T>(hooks: NativeSurvivalHooks, with: impl FnOnce() -> T) 
     with()
 }
 
-/// The hooks to ask, or None while no Part answers a survival question.
+/// The hooks and subscribed mask to ask, or None while no Part answers a survival question.
 #[inline]
-pub(crate) fn listening() -> Option<NativeSurvivalHooks> {
+pub(crate) fn listening() -> Option<(NativeSurvivalHooks, SurvivalHookMask)> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(hooks) = TEST_HOOKS.get() {
-        return (hooks.listened)().then_some(hooks);
+        let mask = (hooks.listened)();
+        return (!mask.is_empty()).then_some((hooks, mask));
     }
-    HOOKS.get().filter(|hooks| (hooks.listened)()).copied()
+    let hooks = *HOOKS.get()?;
+    let mask = (hooks.listened)();
+    (!mask.is_empty()).then_some((hooks, mask))
 }

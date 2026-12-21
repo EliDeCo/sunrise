@@ -150,16 +150,22 @@ pub trait SurvivalWorld: DynamicCollisionWorld {
     fn asks_parts(&mut self) -> bool {
         false
     }
+    /// Whether a mod's Part may answer `can_sustain_plant` here; when false, soil-only ground reads are skipped.
+    #[inline]
+    fn asks_can_sustain_plant(&mut self) -> bool {
+        self.asks_parts()
+    }
     /// `BlockState.canSurvive` of the candidate `state` at `position`, before its own rule.
     fn part_can_survive(&mut self, _state: BlockStateId, _position: [i32; 3]) -> SurvivalAnswer {
         SurvivalAnswer::Unanswered
     }
-    /// `IBlockExtension.canSustainPlant` of the soil `ground` for the plant `state` over it.
+    /// `IBlockExtension.canSustainPlant` of `ground` at `ground_position` for `state` on `ground`'s `facing` side.
     fn part_can_sustain_plant(
         &mut self,
         _state: BlockStateId,
         _ground: BlockStateId,
         _ground_position: [i32; 3],
+        _facing: Direction,
     ) -> SurvivalAnswer {
         SurvivalAnswer::Unanswered
     }
@@ -721,43 +727,6 @@ impl<'r> BlockSurvivalRegistry<'r> {
     fn fluid_matches(&self, tag: usize, fluid: FluidState) -> bool {
         self.fluid_tags[tag].contains(fluid.kind())
     }
-    /// Whether `state`'s block is already at `position`: all a disabled mod's rule allows.
-    fn retains_block<W: SurvivalWorld>(
-        &self,
-        world: &mut W,
-        state: BlockStateId,
-        position: [i32; 3],
-    ) -> Result<bool, SurvivalError<W::Error>> {
-        Ok(self.same_block(self.read(world, position)?, state))
-    }
-    /// `VegetationBlock.mayPlaceOn`: the soil's Part, the plant's, then `rule`, in the order `level::survive` asks them.
-    fn may_place_on<W: SurvivalWorld>(
-        &self,
-        world: &mut W,
-        state: BlockStateId,
-        ground: BlockStateId,
-        ground_position: [i32; 3],
-        rule: impl FnOnce(&mut W) -> Result<bool, SurvivalError<W::Error>>,
-    ) -> Result<bool, SurvivalError<W::Error>> {
-        if world.asks_parts() {
-            let mut answer = world.part_can_sustain_plant(state, ground, ground_position);
-            if answer == SurvivalAnswer::Unanswered {
-                answer = world.part_may_place_on(state, ground, ground_position);
-            }
-            match answer {
-                SurvivalAnswer::Unanswered => {}
-                SurvivalAnswer::Answer(may) => return Ok(may),
-                SurvivalAnswer::Inert => {
-                    return self.retains_block(
-                        world,
-                        state,
-                        relative(ground_position, Direction::Up),
-                    );
-                }
-            }
-        }
-        rule(world)
-    }
     /// `BlockState.canSurvive`: the block's Part first (even for a state with no rule here), then the rule.
     pub fn can_survive<W: SurvivalWorld>(
         &self,
@@ -812,7 +781,11 @@ impl<'r> BlockSurvivalRegistry<'r> {
                         return Ok(false);
                     }
                 }
-                let neighbor = self.read(world, relative(position, Direction::Down))?;
+                let below_pos = relative(position, Direction::Down);
+                let neighbor = self.read(world, below_pos)?;
+                if let Some(s) = self.soil_below(world, state, position, neighbor, below_pos)? {
+                    return Ok(s);
+                }
                 if !self.same_block(neighbor, state) && !self.cactus_support.contains(&neighbor) {
                     return Ok(false);
                 }
@@ -826,14 +799,18 @@ impl<'r> BlockSurvivalRegistry<'r> {
             Rule::Mushroom => {
                 let at = relative(position, Direction::Down);
                 let below = self.read(world, at)?;
+                let sustains = self.soil_below(world, state, position, below, at)?;
                 if self.mushroom_light_override.contains(&below) {
                     return Ok(true);
+                }
+                if let Some(sustains) = sustains {
+                    return Ok(sustains);
                 }
                 Ok(world
                     .raw_brightness(position, 0)
                     .map_err(SurvivalError::World)?
                     < 13
-                    && self.may_place_on(world, state, below, at, |_| {
+                    && self.plant_may_place_on(world, state, below, at, |_| {
                         Ok(self.solid_render.contains(below))
                     })?)
             }
@@ -925,7 +902,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
             Rule::SeaPickle => {
                 let at = relative(position, Direction::Down);
                 let neighbor = self.read(world, at)?;
-                self.may_place_on(world, state, neighbor, at, |world| {
+                self.plant_may_place_on(world, state, neighbor, at, |world| {
                     let shape = self
                         .collision
                         .collision_shape(world, neighbor, at)
@@ -958,19 +935,14 @@ impl<'r> BlockSurvivalRegistry<'r> {
                         .is_face_sturdy(world, neighbor, at, direction, SupportType::Full)
                         .map_err(SurvivalError::Support)?)
             }
-            Rule::MangrovePropagule(hanging) => {
-                let at = relative(
-                    position,
-                    if hanging {
-                        Direction::Up
-                    } else {
-                        Direction::Down
-                    },
-                );
+            Rule::MangrovePropagule(true) => {
+                self.soil_or(world, state, position, Direction::Up, |above| {
+                    self.hanging_mangrove.contains(&above)
+                })
+            }
+            Rule::MangrovePropagule(false) => {
+                let at = relative(position, Direction::Down);
                 let neighbor = self.read(world, at)?;
-                if hanging {
-                    return Ok(self.hanging_mangrove.contains(&neighbor));
-                }
                 self.may_place_on(world, state, neighbor, at, |_| {
                     Ok(self.mangrove.contains(&neighbor))
                 })
@@ -1051,7 +1023,8 @@ impl<'r> BlockSurvivalRegistry<'r> {
                         == self.registry.state(state).unwrap().properties.get("facing"))
             }
             Rule::ChorusPlant => {
-                let below = self.read(world, relative(position, Direction::Down))?;
+                let below_pos = relative(position, Direction::Down);
+                let below = self.read(world, below_pos)?;
                 let above = self.read(world, relative(position, Direction::Up))?;
                 let crowded = !self.is_air(above) && !self.is_air(below);
                 for direction in [
@@ -1072,10 +1045,18 @@ impl<'r> BlockSurvivalRegistry<'r> {
                         }
                     }
                 }
-                Ok(self.same_block(below, state) || self.chorus_plant.contains(&below))
+                Ok(self
+                    .soil_below(world, state, position, below, below_pos)?
+                    .unwrap_or_else(|| {
+                        self.same_block(below, state) || self.chorus_plant.contains(&below)
+                    }))
             }
             Rule::ChorusFlower => {
-                let below = self.read(world, relative(position, Direction::Down))?;
+                let below_pos = relative(position, Direction::Down);
+                let below = self.read(world, below_pos)?;
+                if let Some(s) = self.soil_below(world, state, position, below, below_pos)? {
+                    return Ok(s);
+                }
                 if self.is_named(below, "minecraft:chorus_plant")
                     || self.chorus_flower.contains(&below)
                 {
@@ -1104,13 +1085,14 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 Ok(found)
             }
             Rule::PitcherCrop(upper) => {
+                let sustains = self.crop_soil_decision(world, state, position)?;
                 if !upper
                     && world
                         .raw_brightness(position, 0)
                         .map_err(SurvivalError::World)?
                         < 8
                 {
-                    return Ok(false);
+                    return Ok(sustains == Some(true));
                 }
                 let at = relative(position, Direction::Down);
                 let below = self.read(world, at)?;
@@ -1122,10 +1104,11 @@ impl<'r> BlockSurvivalRegistry<'r> {
             Rule::SugarCane => {
                 let below = relative(position, Direction::Down);
                 let neighbor = self.read(world, below)?;
-                if self.registry.state(neighbor).unwrap().name
-                    == self.registry.state(state).unwrap().name
-                {
+                if self.same_block(neighbor, state) {
                     return Ok(true);
+                }
+                if let Some(s) = self.soil_below(world, state, position, neighbor, below)? {
+                    return Ok(s);
                 }
                 if !self.sugar_cane.contains(&neighbor) {
                     return Ok(false);
@@ -1204,13 +1187,12 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 })? && self.fluid_matches(0, fluid)
                     && fluid.is_full())
             }
-            Rule::BigDripleaf => {
-                let below = self.read(world, relative(position, Direction::Down))?;
-                Ok(matches!(
+            Rule::BigDripleaf => self.soil_or(world, state, position, Direction::Down, |below| {
+                matches!(
                     self.registry.state(below).unwrap().name.as_str(),
                     "minecraft:big_dripleaf" | "minecraft:big_dripleaf_stem"
-                ) || self.dripleaf.contains(&below))
-            }
+                ) || self.dripleaf.contains(&below)
+            }),
             Rule::BigDripleafStem => {
                 let below = self.read(world, relative(position, Direction::Down))?;
                 let above = self.read(world, relative(position, Direction::Up))?;
@@ -1228,10 +1210,13 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 Ok(!self.solid.contains(self.read(world, above)?)
                     || self.maintains_farmland.contains(&self.read(world, above)?))
             }
-            Rule::Cocoa(direction) => Ok(self
-                .cocoa
-                .contains(&self.read(world, relative(position, direction))?)),
+            Rule::Cocoa(direction) => self.soil_or(world, state, position, direction, |log| {
+                self.cocoa.contains(&log)
+            }),
             Rule::Crop => {
+                if let Some(sustains) = self.crop_soil_decision(world, state, position)? {
+                    return Ok(sustains);
+                }
                 if world
                     .raw_brightness(position, 0)
                     .map_err(SurvivalError::World)?
@@ -1353,9 +1338,11 @@ impl<'r> BlockSurvivalRegistry<'r> {
                         || self.support(world, below, Direction::Up, SupportType::Center, true)?,
                 )
             }
-            Rule::SupportsBamboo => Ok(self
-                .supports_bamboo
-                .contains(&self.read(world, relative(position, Direction::Down))?)),
+            Rule::SupportsBamboo => {
+                self.soil_or(world, state, position, Direction::Down, |below| {
+                    self.supports_bamboo.contains(&below)
+                })
+            }
         }
     }
 }
@@ -1375,8 +1362,12 @@ fn direction_name(direction: Direction) -> &'static str {
     }
 }
 
+mod soil;
+
 #[cfg(test)]
 pub(crate) mod part_tests;
+#[cfg(test)]
+mod soil_part_tests;
 
 #[cfg(test)]
 mod rule_or_skip_tests {

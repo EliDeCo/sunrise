@@ -95,10 +95,8 @@ pub struct NativeWorldgenHooks {
     /// `rotate`: the state a template places at `pos` for `state`, already mirrored, turned
     /// by `rotation`, starting from `table`, the game's own turned state.
     pub rotate: fn(BlockStateId, [i32; 3], Rotation, BlockStateId) -> BlockStateId,
-    /// Runs one feature, whose Part lookups read the tables the server published
-    /// when it started: a feature that started before a `/reload` finishes with
-    /// the tables it started with.
-    pub feature: fn(&mut dyn FnMut()),
+    /// Runs one feature with the tables for `session`, or the published tables when `session` is None.
+    pub feature: fn(Option<u64>, &mut dyn FnMut()),
 }
 
 static HOOKS: OnceLock<NativeWorldgenHooks> = OnceLock::new();
@@ -114,6 +112,14 @@ pub fn install(hooks: NativeWorldgenHooks) -> Result<(), NativeWorldgenHooks> {
 /// resources.
 pub fn publish_context(context: Arc<WorldgenContext>) {
     *CONTEXT.write().unwrap_or_else(PoisonError::into_inner) = Some(context);
+}
+
+/// Replace the published context and return the previous one.
+pub fn replace_context(context: Option<Arc<WorldgenContext>>) -> Option<Arc<WorldgenContext>> {
+    std::mem::replace(
+        &mut *CONTEXT.write().unwrap_or_else(PoisonError::into_inner),
+        context,
+    )
 }
 
 /// The context the server published last; None before a server published one.
@@ -173,14 +179,14 @@ pub(crate) fn rotate(
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    static TEST_FEATURE: std::cell::Cell<Option<fn(&mut dyn FnMut())>> =
+    static TEST_FEATURE: std::cell::Cell<Option<fn(Option<u64>, &mut dyn FnMut())>> =
         const { std::cell::Cell::new(None) };
 }
 
 /// Run `with` while this thread's features run through a test's own feature callback.
 #[cfg(any(test, feature = "test-support"))]
-pub fn with_test_feature<T>(run: fn(&mut dyn FnMut()), with: impl FnOnce() -> T) -> T {
-    struct Restore(Option<fn(&mut dyn FnMut())>);
+pub fn with_test_feature<T>(run: fn(Option<u64>, &mut dyn FnMut()), with: impl FnOnce() -> T) -> T {
+    struct Restore(Option<fn(Option<u64>, &mut dyn FnMut())>);
     impl Drop for Restore {
         fn drop(&mut self) {
             TEST_FEATURE.set(self.0);
@@ -190,7 +196,7 @@ pub fn with_test_feature<T>(run: fn(&mut dyn FnMut()), with: impl FnOnce() -> T)
     with()
 }
 
-fn callback() -> Option<fn(&mut dyn FnMut())> {
+fn callback() -> Option<fn(Option<u64>, &mut dyn FnMut())> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(run) = TEST_FEATURE.get() {
         return Some(run);
@@ -198,18 +204,23 @@ fn callback() -> Option<fn(&mut dyn FnMut())> {
     HOOKS.get().map(|hooks| hooks.feature)
 }
 
-/// Run one feature with the Part tables published when it started.
-pub(crate) fn feature<T>(place: impl FnOnce() -> T) -> T {
+/// Run one feature with the Part tables for `session`, or the published tables when None.
+pub(crate) fn feature_for<T>(session: Option<u64>, place: impl FnOnce() -> T) -> T {
     let Some(run) = callback() else {
         return place();
     };
     let mut place = Some(place);
     let mut placed = None;
-    run(&mut || placed = place.take().map(|place| place()));
+    run(session, &mut || placed = place.take().map(|place| place()));
     match (placed, place) {
         (Some(placed), _) => placed,
         // The callback did not run it: run it here, with the tables at hand.
         (None, Some(place)) => place(),
         (None, None) => unreachable!("a feature that ran has a result"),
     }
+}
+
+/// Run one feature with the Part tables published when it started.
+pub(crate) fn feature<T>(place: impl FnOnce() -> T) -> T {
+    feature_for(None, place)
 }
