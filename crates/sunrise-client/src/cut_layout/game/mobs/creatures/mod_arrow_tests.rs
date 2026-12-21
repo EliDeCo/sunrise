@@ -339,9 +339,7 @@ fn list_the_shaft_as_an_arrow(game: &mut ServerGame<'_>, lp: &mut ServerTurn) ->
         r#"{"enabled":["file/arrows"],"disabled":[]}"#,
     )
     .unwrap();
-    game.server
-        .session
-        .install_fixture_root(dir.path().to_owned());
+    game.server.session.install_fixture_root(dir.path());
     let stack = game.reload_datapacks(lp, false, &[]).unwrap();
     let root = game.options.resources.clone();
     game.server.world_tables.0 = game
