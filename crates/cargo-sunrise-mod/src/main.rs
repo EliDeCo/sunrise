@@ -148,6 +148,10 @@ fn main() -> ExitCode {
             if lock.as_ref().is_some_and(|lock| lock.is_symlink()) {
                 return Err("Cargo.lock is a link; pin follows it with the project's own file".into());
             }
+            let fetched = sdk_fetch::fetch_build(project, &sunrise)
+                .map_err(|e| sdk_fetch::named(requested, &sunrise, e))?;
+            sdk_fetch::check_requested_game(requested, &fetched.index.build.game)
+                .map_err(|e| sdk_fetch::named(requested, &sunrise, e))?;
             sdk_cmds::pin_report(entry, project, &sunrise)?;
             repin(project, &sdk_fetch::fetch_build, requested, &sunrise)?;
             if lock.is_some() {
@@ -318,6 +322,14 @@ const PAGE_TEMPLATE: [(&str, &str); 2] = [
 
 /// Makes the mod `args` asks for, fetching its SDK with `fetch` if it has native code.
 fn new(args: &[String], fetch: FetchSdk) -> Result<(), String> {
+    new_with(args, &resolve_build, fetch)
+}
+
+fn new_with(
+    args: &[String],
+    resolve: &dyn Fn(&str) -> Result<String, String>,
+    fetch: FetchSdk,
+) -> Result<(), String> {
     let usage = || help::of("new").expect("new has help");
     let unexpected = |arg: &str| {
         let reason = match arg {
@@ -387,7 +399,7 @@ fn new(args: &[String], fetch: FetchSdk) -> Result<(), String> {
             return Err("--sunrise needs --template native".into());
         }
         None | Some("content") => {}
-        Some("native") => return new_native(dir, &id, sunrise, fetch, fill),
+        Some("native") => return new_native(dir, &id, sunrise, resolve, fetch, fill),
         Some(_) => return Err("--template is content or native".into()),
     }
     let manifest_text = fill(
@@ -492,6 +504,8 @@ fn repin(dir: &Path, fetch: FetchSdk, requested: &str, sunrise: &str) -> Result<
     // The new build's SDK must exist and verify before anything is written; the mixins revision
     // is the SDK's own unless the manifest pins one.
     let sdk = fetch(dir, sunrise).map_err(|e| sdk_fetch::named(requested, sunrise, e))?;
+    sdk_fetch::check_requested_game(requested, &sdk.index.build.game)
+        .map_err(|e| sdk_fetch::named(requested, sunrise, e))?;
     let game = sdk.index.build.game.as_str();
     let mut doc: toml_edit::DocumentMut = text
         .parse()
@@ -550,6 +564,7 @@ fn new_native(
     dir: &Path,
     id: &str,
     sunrise: Option<&str>,
+    resolve: &dyn Fn(&str) -> Result<String, String>,
     fetch: FetchSdk,
     fill: impl Fn(&str, &str) -> String,
 ) -> Result<(), String> {
@@ -557,7 +572,7 @@ fn new_native(
         return Err(format!("mod id {id}: 64 characters at most"));
     }
     let requested = sunrise.unwrap_or(sunrise_release_sign::NIGHTLY);
-    let sunrise = resolve_build(requested)?;
+    let sunrise = resolve(requested)?;
     let sunrise = sunrise.as_str();
     // The folder is made exclusively, so anything already at the path (a dangling link included)
     // is refused untouched, and a failed fetch removes only what this run made.
@@ -570,6 +585,11 @@ fn new_native(
     })?;
     // The SDK is fetched now, so a failed pin leaves no folder; the mixins revision is its own.
     let sdk = fetch(dir, sunrise)
+        .inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(dir);
+        })
+        .map_err(|e| sdk_fetch::named(requested, sunrise, e))?;
+    sdk_fetch::check_requested_game(requested, &sdk.index.build.game)
         .inspect_err(|_| {
             let _ = std::fs::remove_dir_all(dir);
         })
