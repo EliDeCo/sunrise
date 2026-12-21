@@ -1578,7 +1578,7 @@ fn content_root_is_reused_until_a_mod_changes() {
 #[test]
 fn additions_append_by_priority_then_order_and_skip_unknown_targets() {
     let pools = "worldgen/template_pools.json";
-    let mut additions: Vec<Addition> = [
+    let additions: Vec<Addition> = [
         r#"{"sunrise:add_to": ["mod:pool", "mod:missing"], "elements": ["a"]}"#,
         r#"{"sunrise:add_to": "mod:pool", "sunrise:priority": 5, "elements": ["b"]}"#,
         r#"{"sunrise:add_to": "mod:pool", "elements": ["c"]}"#,
@@ -1586,13 +1586,13 @@ fn additions_append_by_priority_then_order_and_skip_unknown_targets() {
         r#"{"sunrise:add_to": "mod:pool", "sunrise:priority": 1000, "elements": ["e"]}"#,
     ]
     .iter()
-    .map(|text| Addition::read(pools, text).unwrap().unwrap())
+    .map(|text| addition(pools, text).unwrap().unwrap())
     .collect();
     let mut doc: J = serde_json::from_str(
         &serde_json::json!({"mod:pool": r#"{"elements": ["own"]}"#}).to_string(),
     )
     .unwrap();
-    apply_additions(&mut doc, &mut additions).unwrap();
+    apply_additions(&mut doc, &additions).unwrap();
     let Some(J::Str(text)) = doc.get("mod:pool") else {
         panic!("the pool is kept");
     };
@@ -1604,7 +1604,7 @@ fn additions_append_by_priority_then_order_and_skip_unknown_targets() {
     assert!(doc.get("mod:missing").is_none());
     let feature = r#"{"sunrise:add_to": "mod:pool", "elements": ["a"]}"#;
     assert!(
-        Addition::read("worldgen/features.json", feature)
+        addition("worldgen/features.json", feature)
             .unwrap()
             .is_none()
     );

@@ -50,6 +50,7 @@ use sunrise_world::{
     block_collision::ScaffoldingCollision,
     block_properties::BlockDefinitionProperties,
     fluid::{FluidKind, FluidState},
+    worldgen::additions::{self, Addition},
 };
 
 /// A content mod to put in the root: its id, its content, and the Java jars
@@ -264,94 +265,41 @@ fn tag_file(file: &str) -> Option<(&str, &str)> {
     Some((ns, rest.strip_prefix("tags/")?.strip_suffix(".json")?))
 }
 
-/// The key of a mod's structure set, template pool or processor list file
-/// that adds its entries to other sets, pools or lists (vanilla's, another
-/// mod's) instead of being one of its own. Vanilla data never has it.
-const ADD_TO: &str = "sunrise:add_to";
-/// An addition's place among the others (lower first; 1000 by default), as
-/// Lithostitched's modifiers' `priority`.
-const PRIORITY: &str = "sunrise:priority";
-/// The bundles a mod may add to, and the list each entry goes into.
-const ADDABLE: [(&str, &str); 3] = [
-    ("worldgen/structure_sets.json", "structures"),
-    ("worldgen/template_pools.json", "elements"),
-    ("worldgen/processor_lists.json", "processors"),
-];
-
-/// A mod file's additions (`sunrise:add_to`): its entries appended to the
-/// list of each set, pool or processor list it names, as Lithostitched's
-/// `add_structure_set_entries`, `add_template_pool_elements` and
-/// `add_processor_list_processors` do for NeoForge and Fabric packs.
-struct Addition {
-    targets: Vec<String>,
-    list: &'static str,
-    entries: Vec<J>,
-    priority: i64,
+/// The mod file's additions (`sunrise:add_to`) when `bundle` takes them.
+fn addition(bundle: &str, text: &str) -> Result<Option<Addition>> {
+    let Some(list) = bundle
+        .strip_prefix("worldgen/")
+        .and_then(|b| b.strip_suffix(".json"))
+        .and_then(additions::list_of)
+    else {
+        return Ok(None);
+    };
+    Ok(Addition::read(list, text)?)
 }
-impl Addition {
-    /// What a mod file of `bundle` adds, if it is an addition file.
-    fn read(bundle: &str, text: &str) -> Result<Option<Self>> {
-        let Some((_, list)) = ADDABLE.iter().find(|(b, _)| *b == bundle) else {
-            return Ok(None);
-        };
-        if !text.contains(ADD_TO) {
-            return Ok(None);
-        }
-        let doc: J = serde_json::from_str(text)?;
-        let Some(targets) = doc.get(ADD_TO) else {
-            return Ok(None);
-        };
-        let targets = match targets {
-            J::Str(s) => vec![s.clone()],
-            J::Arr(a) => a
-                .iter()
-                .map(|v| match v {
-                    J::Str(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect::<Option<_>>()
-                .ok_or(format!("{ADD_TO}: not a list of ids"))?,
-            _ => return Err(format!("{ADD_TO}: not an id or a list of ids").into()),
-        };
-        let Some(J::Arr(entries)) = doc.get(list) else {
-            return Err(format!("{ADD_TO} without a {list} list").into());
-        };
-        let priority = match doc.get(PRIORITY) {
-            None => 1000,
-            Some(J::Num(n)) => n.as_i64().ok_or(format!("{PRIORITY}: not an integer"))?,
-            Some(_) => return Err(format!("{PRIORITY}: not an integer").into()),
-        };
-        Ok(Some(Self {
-            targets,
-            list,
-            entries: entries.clone(),
-            priority,
-        }))
-    }
-    /// Appends the entries to each target in the bundle `doc` (id → the
-    /// file's text). A target nobody defines is skipped, as a tag entry
-    /// naming an unknown id is.
-    fn apply(&self, doc: &mut J) -> Result<()> {
-        for target in &self.targets {
+
+/// Applies `additions` to the bundle `doc` (id → the file's text) by priority (lower first);
+/// equal priorities keep the order given, which is mod order, then file order. A target nobody
+/// defines is skipped, as a tag entry naming an unknown id is.
+fn apply_additions(doc: &mut J, additions: &[Addition]) -> Result<()> {
+    for addition in additions::sort_by_priority(additions) {
+        let entries: Vec<J> = addition
+            .entries()
+            .iter()
+            .map(|e| serde_json::from_value(e.clone()))
+            .collect::<std::result::Result<_, _>>()?;
+        for target in addition.targets() {
             let Some(J::Str(text)) = doc.get(target) else {
                 continue;
             };
             let mut v: J = serde_json::from_str(text).map_err(|e| format!("{target}: {e}"))?;
-            let Some(J::Arr(list)) = v.get_mut(self.list) else {
+            let Some(J::Arr(list)) = v.get_mut(addition.list()) else {
                 continue;
             };
-            list.extend(self.entries.iter().cloned());
+            list.extend(entries.iter().cloned());
             doc.set(target, J::Str(serde_json::to_string(&v)?));
         }
-        Ok(())
     }
-}
-
-/// Applies `additions` to the bundle `doc` by priority (lower first); equal priorities keep the
-/// order given, which is mod order, then file order.
-fn apply_additions(doc: &mut J, additions: &mut [Addition]) -> Result<()> {
-    additions.sort_by_key(|a| a.priority);
-    additions.iter().try_for_each(|a| a.apply(doc))
+    Ok(())
 }
 
 /// The worldgen loader's bundles of biomes and of placed feature tags.

@@ -3024,6 +3024,181 @@ mod tests {
         assert_eq!(read("worldgen/biome/p.json").unwrap(), b"{\"b\":2}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A mod's contributed pools and processor lists join the worldgen overrides below a world
+    /// pack's, and its `sunrise:add_to` files append to the base's entries instead of replacing them.
+    #[test]
+    fn contributed_template_pools_and_processor_lists_reach_the_worldgen_overrides() {
+        let dir =
+            std::env::temp_dir().join(format!("sunrise-contributed-pools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pack = dir.join("datapacks").join("pack");
+        std::fs::create_dir_all(pack.join("data/pkg/worldgen/template_pool/village")).unwrap();
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            r#"{"pack":{"description":"fixture"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pack.join("data/pkg/worldgen/template_pool/village/shared.json"),
+            r#"{"fallback":"minecraft:empty","elements":[],"from":"pack"}"#,
+        )
+        .unwrap();
+        let settings = serde_json::json!({"enabled": ["file/pack"], "disabled": []});
+        std::fs::write(dir.join("datapacks.json"), settings.to_string()).unwrap();
+        let stack = pack_stack(
+            &dir,
+            std::path::Path::new(""),
+            &Default::default(),
+            &Default::default(),
+            true,
+            &[],
+            &[],
+        );
+        let json = |from: &str| {
+            format!(r#"{{"fallback":"minecraft:empty","elements":[],"from":"{from}"}}"#)
+        };
+        let processors = |from: &str| format!(r#"{{"processors":[],"from":"{from}"}}"#);
+        let add_to = |target: &str, list: &str, priority: i64, entry: &str| {
+            format!(r#"{{"sunrise:add_to":["{target}"],"sunrise:priority":{priority},"{list}":["{entry}"]}}"#)
+                .into_bytes()
+        };
+        let data = stack.data_packs(vec![
+            (
+                "worldgen/template_pool/pkg:village/houses".to_owned(),
+                json("mod").into_bytes(),
+            ),
+            (
+                "worldgen/template_pool/pkg:village/shared".to_owned(),
+                json("mod").into_bytes(),
+            ),
+            (
+                "worldgen/template_pool/minecraft:village/plains/houses".to_owned(),
+                json("mod").into_bytes(),
+            ),
+            (
+                "worldgen/template_pool/pkg:village/broken".to_owned(),
+                b"{not json".to_vec(),
+            ),
+            (
+                "worldgen/processor_list/pkg:weathered".to_owned(),
+                processors("mod").into_bytes(),
+            ),
+            (
+                "worldgen/template_pool/pkg:village/later_desert".to_owned(),
+                add_to("minecraft:village/desert/houses", "elements", 1000, "later"),
+            ),
+            (
+                "worldgen/template_pool/pkg:village/earlier_desert".to_owned(),
+                add_to("minecraft:village/desert/houses", "elements", 5, "earlier"),
+            ),
+            (
+                "worldgen/template_pool/pkg:village/other_mod".to_owned(),
+                add_to("othermod:houses", "elements", 1000, "ours"),
+            ),
+            (
+                "worldgen/template_pool/pkg:village/over_pack".to_owned(),
+                add_to("pkg:village/shared", "elements", 1000, "extra"),
+            ),
+            (
+                "worldgen/processor_list/pkg:mossy".to_owned(),
+                add_to("minecraft:mossify_10_percent", "processors", 1000, "moss"),
+            ),
+            (
+                "worldgen/template_pool/pkg:village/malformed".to_owned(),
+                br#"{"sunrise:add_to":5,"elements":[]}"#.to_vec(),
+            ),
+        ]);
+        let (overrides, warnings) = sunrise_level::datapack::worldgen_overrides(
+            &data,
+            &sunrise_world::conditions::LoadConditions::vanilla(),
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("village/malformed") && warnings[0].contains("sunrise:add_to"),
+            "{warnings:?}"
+        );
+        let entry = |bundle: &str, id: &str| {
+            overrides
+                .entries(bundle)
+                .find(|(entry, _)| *entry == id)
+                .map(|(_, text)| {
+                    serde_json::from_str::<serde_json::Value>(text).unwrap()["from"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+        };
+        assert_eq!(
+            entry("template_pools", "pkg:village/houses").as_deref(),
+            Some("mod")
+        );
+        assert_eq!(
+            entry("template_pools", "minecraft:village/plains/houses").as_deref(),
+            Some("mod")
+        );
+        assert_eq!(
+            entry("template_pools", "pkg:village/shared").as_deref(),
+            Some("pack")
+        );
+        assert_eq!(entry("template_pools", "pkg:village/broken"), None);
+        assert_eq!(
+            entry("processor_lists", "pkg:weathered").as_deref(),
+            Some("mod")
+        );
+        // The additions leave no entry of their own and reach the base's: vanilla's pool, another
+        // mod's, a pack's override and a processor list, lower priority first.
+        for id in ["later_desert", "over_pack", "other_mod"] {
+            assert_eq!(entry("template_pools", &format!("pkg:village/{id}")), None);
+        }
+        let base = |entries: &[(&str, &str)]| {
+            entries
+                .iter()
+                .map(|(id, text)| ((*id).to_owned(), (*text).to_owned()))
+                .collect()
+        };
+        let list = |merged: &std::collections::BTreeMap<String, String>, id: &str, key: &str| {
+            serde_json::from_str::<serde_json::Value>(&merged[id]).unwrap()[key].clone()
+        };
+        let pools = overrides.apply(
+            "template_pools",
+            base(&[
+                (
+                    "minecraft:village/desert/houses",
+                    r#"{"elements":["vanilla"]}"#,
+                ),
+                ("othermod:houses", r#"{"elements":["theirs"]}"#),
+            ]),
+        );
+        assert_eq!(
+            list(&pools, "minecraft:village/desert/houses", "elements"),
+            serde_json::json!(["vanilla", "earlier", "later"])
+        );
+        assert_eq!(
+            list(&pools, "othermod:houses", "elements"),
+            serde_json::json!(["theirs", "ours"])
+        );
+        assert_eq!(
+            list(&pools, "pkg:village/shared", "elements"),
+            serde_json::json!(["extra"])
+        );
+        assert_eq!(
+            list(&pools, "pkg:village/shared", "from"),
+            serde_json::json!("pack")
+        );
+        let lists = overrides.apply(
+            "processor_lists",
+            base(&[(
+                "minecraft:mossify_10_percent",
+                r#"{"processors":["vanilla"]}"#,
+            )]),
+        );
+        assert_eq!(
+            list(&lists, "minecraft:mossify_10_percent", "processors"),
+            serde_json::json!(["vanilla", "moss"])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
