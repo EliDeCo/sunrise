@@ -348,4 +348,201 @@ fn denied_ice_does_not_melt_above_solid_ground() {
     });
 }
 
+/// Like `breaking_player`, using a held console body so `with_turn`'s rest check passes.
+fn breaking_double_plant_player(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) -> PathBuf {
+    game.options.dedicated = Some(Vec::new());
+    let scratch = std::env::temp_dir().join(format!(
+        "sunrise-destroyed-part-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&scratch).unwrap();
+    game.server.session.install_fixture_root(scratch.clone());
+    game.hold_console_body(
+        lp,
+        Box::new(PlayerMotion::new(game.motion, Vec3::new(4.5, 62.0, 4.5))),
+    );
+    lp.common.pl.player.as_mut().unwrap().ground.on_ground = true;
+    lp.common.pl.creative = false;
+    game.build_registries();
+    game.set_allow_commands(true);
+    assert!(game.run_command(lp, "gamemode survival"));
+    lp.common
+        .lv
+        .world
+        .chunks
+        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+    lp.common
+        .lv
+        .block_ticks
+        .add_empty_chunk(ChunkPos::new(0, 0))
+        .unwrap();
+    scratch
+}
+
+/// Both halves of the double plant `block` standing at `POS` and the block above it.
+fn place_double_plant(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    block: &str,
+) {
+    for (half, y) in [("lower", POS[1]), ("upper", POS[1] + 1)] {
+        let state = game
+            .pack
+            .assets
+            .registry
+            .resolve(&sunrise_world::chunk::BlockState {
+                name: block.into(),
+                properties: [("half".to_string(), half.to_string())].into(),
+            })
+            .unwrap();
+        lp.common.lv.world.set(POS[0], y, POS[2], state).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_survival_break_of_a_double_plant_drops_its_loot_from_either_half() {
+    // DoublePlantBlock.playerWillDestroy rolls the loot while both halves stand: the tables of
+    // tall grass and large ferns check the other half, and playerDestroy drops nothing more.
+    with_game(|game| {
+        game.with_turn(|game, lp| {
+            let scratch = breaking_double_plant_player(game, lp);
+            let air = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:air")
+                .unwrap();
+            // (block, tool, drop, count): shears take two of the plant itself, a bare hand
+            // takes one sunflower.
+            for (block, tool, item, count) in [
+                (
+                    "minecraft:large_fern",
+                    Some("minecraft:shears"),
+                    "minecraft:fern",
+                    2,
+                ),
+                (
+                    "minecraft:tall_grass",
+                    Some("minecraft:shears"),
+                    "minecraft:short_grass",
+                    2,
+                ),
+                ("minecraft:sunflower", None, "minecraft:sunflower", 1),
+            ] {
+                for broken in [POS[1], POS[1] + 1] {
+                    place_double_plant(game, lp, block);
+                    *game.held_mut(&mut lp.common) = tool.map(|tool| ItemStack::new(tool, 1));
+                    lp.common.lv.bodies.items = Default::default();
+                    game.break_block(lp, [POS[0], broken, POS[2]]).unwrap();
+                    let label = format!("{block}, half at y={broken}");
+                    assert_eq!(at(game, lp), air, "{label}: removed");
+                    assert_eq!(
+                        lp.common.lv.world.block(POS[0], POS[1] + 1, POS[2]),
+                        air,
+                        "{label}: the other half goes too"
+                    );
+                    assert_eq!(dropped(game, lp, item), count, "{label}: drops");
+                    assert_eq!(
+                        lp.common.lv.bodies.items.iter().count(),
+                        1,
+                        "{label}: stacks"
+                    );
+                }
+            }
+            std::fs::remove_dir_all(scratch).unwrap();
+        });
+    });
+}
+
+/// Break the large fern at `POS` with `shears` from the level random's `seed`, and return where
+/// its one stack popped and the random's state afterwards.
+fn break_large_fern_from_seed(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    shears: ItemStack,
+    seed: i64,
+) -> ([f64; 3], u64) {
+    use sunrise_core::random::RandomSource as _;
+    place_double_plant(game, lp, "minecraft:large_fern");
+    *game.held_mut(&mut lp.common) = Some(shears);
+    lp.common.lv.bodies.items = Default::default();
+    lp.common.lv.world.random.get_mut().set_seed(seed);
+    game.break_block(lp, POS).unwrap();
+    assert_eq!(dropped(game, lp, "minecraft:fern"), 2, "the fern drops");
+    let (key, _) = lp.common.lv.bodies.items.iter().next().unwrap();
+    let at = lp.common.lv.store.base(key).unwrap().position();
+    ([at.x, at.y, at.z], lp.common.lv.world.random.get().state())
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_double_plants_drops_pop_before_the_tool_wears() {
+    // DoublePlantBlock.playerWillDestroy drops (popResource's offsets come from the level random)
+    // before ServerPlayerGameMode runs mineBlock, where Unbreaking draws from the same random: the
+    // stack pops where it does with a plain tool, and the draws of the wear follow it.
+    with_game(|game| {
+        game.with_turn(|game, lp| {
+            let scratch = breaking_double_plant_player(game, lp);
+            let mut unbreaking = ItemStack::new("minecraft:shears", 1);
+            unbreaking.set_crafting_enchantments(vec![("minecraft:unbreaking".into(), 3)]);
+            let (plain_at, plain_after) =
+                break_large_fern_from_seed(game, lp, ItemStack::new("minecraft:shears", 1), 4242);
+            let (worn_at, worn_after) = break_large_fern_from_seed(game, lp, unbreaking, 4242);
+            assert_eq!(
+                worn_at, plain_at,
+                "Unbreaking's draw comes after the stack's offsets"
+            );
+            assert_ne!(
+                worn_after, plain_after,
+                "Unbreaking still draws from the level random after the drop"
+            );
+            std::fs::remove_dir_all(scratch).unwrap();
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_creative_break_of_a_double_plant_drops_nothing_from_either_half() {
+    with_game(|game| {
+        game.with_turn(|game, lp| {
+            let scratch = breaking_double_plant_player(game, lp);
+            assert!(game.run_command(lp, "gamemode creative"));
+            lp.common.pl.creative = true;
+            let air = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:air")
+                .unwrap();
+            for block in ["minecraft:large_fern", "minecraft:sunflower"] {
+                for broken in [POS[1], POS[1] + 1] {
+                    place_double_plant(game, lp, block);
+                    *game.held_mut(&mut lp.common) = Some(ItemStack::new("minecraft:shears", 1));
+                    lp.common.lv.bodies.items = Default::default();
+                    game.break_block(lp, [POS[0], broken, POS[2]]).unwrap();
+                    let label = format!("{block}, half at y={broken}");
+                    assert_eq!(at(game, lp), air, "{label}: removed");
+                    assert_eq!(
+                        lp.common.lv.world.block(POS[0], POS[1] + 1, POS[2]),
+                        air,
+                        "{label}: the other half goes too"
+                    );
+                    assert_eq!(
+                        lp.common.lv.bodies.items.iter().count(),
+                        0,
+                        "{label}: drops"
+                    );
+                }
+            }
+            std::fs::remove_dir_all(scratch).unwrap();
+        });
+    });
+}
+
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
