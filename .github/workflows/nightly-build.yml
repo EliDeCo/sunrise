@@ -154,6 +154,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FORCE: ${{ (inputs.force || steps.mode.outputs.publish != 'true') && 'yes' || '' }}
+          EXPLICIT_FORCE: ${{ inputs.force && 'yes' || '' }}
           DRY_RUN: ${{ steps.mode.outputs.publish == 'true' && 'false' || 'true' }}
           NIGHTLY_DAILY_RUN: ${{ inputs.daily_run }}
           # A real run (a hand `-f base=<sha>` too) runs its commit's gate again if the next push cancelled it.
@@ -519,9 +520,15 @@ jobs:
           SHORT: ${{ needs.pick.outputs.short }}
           DATE: ${{ needs.pick.outputs.date }}
           SOURCE_TAG: ${{ needs.pick.outputs.source_tag }}
+          RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
+          FORCE: ${{ inputs.force && 'yes' || '' }}
           SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
         run: |
           set -euo pipefail
+          if [[ "${RELEASES_PAUSED:-}" == "1" && "${FORCE:-}" != "yes" ]]; then
+            echo "::error::refused: RELEASES_PAUSED=1 — cannot publish nightly while releases are paused (pass force=true to override)"
+            exit 1
+          fi
           # Never a Nightly without its SDK (sdk-<sha>, published first): refused here before anything rotates.
           python3 tools/ci/nightly.py require-sdk "$SHA"
           python3 tools/ci/nightly.py rotate
@@ -606,9 +613,14 @@ jobs:
           TAG: ${{ needs.pick.outputs.tag }}
           PARENT_SHA: ${{ needs.pick.outputs.parent_sha }}
           PARENT_TAG: ${{ needs.pick.outputs.parent_tag }}
+          RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
           SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
         run: |
           set -euo pipefail
+          if [[ "${RELEASES_PAUSED:-}" == "1" ]]; then
+            echo "::error::refused: RELEASES_PAUSED=1 — cannot publish stable release while releases are paused"
+            exit 1
+          fi
           python3 tools/ci/nightly.py require-sdk "$SHA"
           [[ "${SHA:0:7}" == "$SHORT" ]] || { echo "::error::the build's commit isn't the one signed"; exit 1; }
           # The approved head, its daily run and the version again, then the tag at that commit in one write.

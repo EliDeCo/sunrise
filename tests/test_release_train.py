@@ -608,6 +608,95 @@ class NightlyTrainTests(unittest.TestCase):
         self.assertEqual(values["release"], "true")
         self.assertTrue(values["tag"].startswith("dev-") and values["tag"].endswith("-aaaaaaa"))
 
+    def test_push_gate_run_url_encodes_dev_branch_and_filters_head_branch(self):
+        sha = "a" * 40
+        pages = [{"workflow_runs": [
+            {"id": 1, "head_sha": sha, "head_branch": "main", "event": "push"},
+            {"id": 2, "head_sha": sha, "head_branch": "dev/26.3", "event": "push"},
+        ]}]
+        with mock.patch.object(train, "REPO", "sunrise-org/sunrise"), \
+                mock.patch.object(train, "gh_json", return_value=pages) as api:
+            found = train.push_gate_run(sha, "dev/26.3")
+        self.assertEqual(found["id"], 2)
+        self.assertIn("branch=dev%2F26.3&event=push", api.call_args.args[-1])
+
+    def test_dev_branch_channel_head_checks_same_ref_and_gate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            git = git_in(folder)
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            release = Path(folder, "crates/sunrise-core/src/release.rs")
+            release.parent.mkdir(parents=True)
+            release.write_text('const PREFIX: &str = "dev-";')
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            git("commit", "-q", "--allow-empty", "-m", "main-only")
+            main_only = git("rev-parse", "HEAD")
+            git("checkout", "-q", "-b", "dev/26.3", base)
+            git("commit", "-q", "--allow-empty", "-m", "dev-only")
+            dev_only = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", main_only)
+
+            with mock.patch.object(train, "ROOT", Path(folder)):
+                # Missing origin/dev/26.3 tracking ref is refused.
+                with mock.patch.object(train, "fork_gate_passed", side_effect=AssertionError("no lookup")):
+                    with self.assertRaisesRegex(SystemExit, "origin/dev/26.3 is not available locally"):
+                        train.channel_head("dev", dev_only, branch="dev/26.3")
+
+                git("update-ref", "refs/remotes/origin/dev/26.3", dev_only)
+
+                def gate_for(sha, branch="main"):
+                    return sha == dev_only and branch == "dev/26.3"
+
+                with mock.patch.object(train, "fork_gate_passed", side_effect=gate_for) as gate:
+                    self.assertEqual(train.channel_head("dev", "", branch="dev/26.3"), dev_only)
+                    gate.assert_called_with(dev_only, "dev/26.3")
+                with mock.patch.object(train, "fork_gate_passed", side_effect=AssertionError("no lookup")):
+                    with self.assertRaisesRegex(SystemExit, "is not on dev/26.3"):
+                        train.channel_head("dev", main_only, branch="dev/26.3")
+                # A green main gate does not satisfy a failed dev/26.3 push gate.
+                with mock.patch.object(train, "fork_gate_passed",
+                                       side_effect=lambda sha, branch="main": branch == "main") as gate:
+                    with self.assertRaisesRegex(SystemExit, "on a dev/26.3 push"):
+                        train.channel_head("dev", dev_only, branch="dev/26.3")
+                    gate.assert_called_once_with(dev_only, "dev/26.3")
+
+    def test_gate_again_reruns_cancelled_dev_branch_gate_once(self):
+        sha = "b" * 40
+        cancelled = dict(id=11, status="completed", conclusion="cancelled")
+        running = dict(id=11, status="in_progress", conclusion=None)
+        passed = dict(id=11, status="completed", conclusion="success")
+        reruns = []
+
+        def run(*command, check=True):
+            if command[:3] == ("gh", "run", "rerun"):
+                reruns.append(command)
+                return ""
+            return ""
+
+        with mock.patch.object(train, "push_gate_run", side_effect=[cancelled, running, passed]) as lookup, \
+                mock.patch.object(train, "gate_jobs_passed", side_effect=[False, True]), \
+                mock.patch.object(train, "run", side_effect=run), \
+                mock.patch.object(train.time, "sleep"):
+            self.assertTrue(train.gate_again(sha, branch="dev/26.3"))
+        self.assertEqual(lookup.call_args_list, [mock.call(sha, "dev/26.3")] * 3)
+        self.assertEqual(reruns, [("gh", "run", "rerun", "11", "--failed", "--repo", train.REPO)])
+
+    def test_decide_dev_on_dev_branch_passes_branch_and_outputs_it(self):
+        sha = "c" * 40
+        argv = ["release_train.py", "decide", "--kind", "game", "--channel", "dev", "--ref", "refs/heads/dev/26.3"]
+        with mock.patch("sys.argv", argv), \
+                mock.patch.object(train, "channel_head", return_value=sha) as head, \
+                mock.patch.object(train, "write_outputs") as outputs, mock.patch("sys.stdout"):
+            self.assertEqual(train.main(), 0)
+        head.assert_called_once_with("dev", None, "", "", branch="dev/26.3")
+        values = outputs.call_args.args[0]
+        self.assertEqual(values["release"], "true")
+        self.assertEqual(values["branch"], "dev/26.3")
+        self.assertEqual(values["head"], sha)
+
     def test_the_cap_is_the_nightly_sets(self):
         from tools.ci import nightly_set
         self.assertEqual(train.NIGHTLY_CAP, nightly_set.MAX_BUILDS_PER_DAY)

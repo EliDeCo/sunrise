@@ -11,20 +11,20 @@ The game ships only the Nightly since 2026-10-28 (Ludovic): when `decide --kind 
 `nightly build` on the commit it decided (tools/ci/nightly.py), and "the last release" is the published Nightly.
 On the fork (CI tiers, owner 2026-11-13) `--channel` names the kind of build: `nightly` takes `daily-green` and
 refuses any other --head (an older commit had no daily run of its own, and no SDK) unless --exception names the
-owner's one-time grant for it (owner, 2026-11-17: an exception never changes the rule); `dev` takes main's head (or
-a --head on main) and refuses a commit whose gate jobs (dyna-checks' main-push lint, verify, verify-static)
-did not all pass (pending is not passed). The next push cancels a main push run (dyna-ci.yml), so a publishing run
-(GATE_RERUN=1: release.yml's decide and nightly-build.yml's pick, real runs) waits for the commit's run and starts it again once when it was cancelled, in a
-group no push cancels (gate_again); otherwise it always builds, as dev-<date>-<short> (no batch rules,
-cap, pause or release-blocker: a Dev build is for testing main, never for players).
+owner's one-time grant for it (owner, 2026-11-17: an exception never changes the rule); `dev` takes the branch's head
+(main or `dev/<target>`, or a --head on it) and refuses a commit whose gate jobs (dyna-checks' push lint, verify,
+verify-static on that branch) did not all pass (pending is not passed). The next push cancels a branch push run
+(dyna-ci.yml), so a publishing run (GATE_RERUN=1: release.yml's decide and nightly-build.yml's pick, real runs) waits
+for the commit's run and starts it again once when it was cancelled, in a group no push cancels (gate_again); otherwise
+it always builds, as dev-<date>-<short> (no batch rules, cap, pause or release-blocker: a Dev build is for testing
+main or `dev/<target>`, never for players).
 
 Release branches (docs/release-flow.md "Release branches"): once an owner creates `nightly/<target>`, the daily
 fast-forwards it to each fully green commit and a Nightly builds its head instead of `daily-green`. A stable release,
 `<target>-<semver>` (26.3-0.1.0 first), builds the approved head of `release/<target>`, which must have a completed
 real daily run that passed every leg on exactly that commit, on main or the branch (daily_passed). Only main and
-those two branches publish (PUBLISHES): `authorize` decides it exactly for a workflow, and `--ref` (a real run's
-GITHUB_REF) refuses a kind its ref may not publish. A break-glass patch release takes the daily legs its changes select
-instead (break_glass_problems) and two people's approvals (`break-glass-approvals`).
+those branches (`dev/<target>`, `nightly/<target>`, `release/<target>`) publish (PUBLISHES): `authorize` decides it
+exactly for a workflow, and `--ref` (a real run's GITHUB_REF) refuses a kind its ref may not publish.
 
 A kind releases when a pull request merged into main since its last published release changed one of its
 player-facing paths (GAME_PATHS), once BATCH of them are waiting and the newest merged at least
@@ -52,13 +52,12 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
-import posixpath
 import re
 import subprocess
 import sys
 import time
-import tomllib
 import typing
+import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = os.environ.get("GITHUB_REPOSITORY", "sunrise-org/sunrise")
@@ -560,11 +559,13 @@ def daily_green_commit():
 
 # The release branches, named for the game version they target (docs/release-flow.md "Release branches").
 TARGET = "26.3"
+DEV_BRANCH = f"dev/{TARGET}"
 NIGHTLY_BRANCH = f"nightly/{TARGET}"
 RELEASE_BRANCH = f"release/{TARGET}"
 # What a real run on each ref may publish. Any other ref is a dry run: it signs with a throwaway key.
 PUBLISHES = {
     "refs/heads/main": {"daily", "nightly", "dev", "sdk"},
+    f"refs/heads/{DEV_BRANCH}": {"dev", "sdk"},
     f"refs/heads/{NIGHTLY_BRANCH}": {"nightly"},
     f"refs/heads/{RELEASE_BRANCH}": {"daily", "stable", "sdk"},
 }
@@ -577,6 +578,15 @@ def publishes(ref, kind):
     """Whether a real run on `ref` (GITHUB_REF, compared exactly: Actions' own comparisons ignore case) may publish
     `kind` (PUBLISHES)."""
     return kind in PUBLISHES.get(ref, ())
+
+
+def dev_branch(ref=""):
+    """The branch whose history and dyna-checks push gate a Dev build checks.
+    A ref authorized to publish Dev (main or dev/<target>) checks itself; any other ref
+    (a dry run on a topic branch, or an empty ref) checks main."""
+    if ref and publishes(ref, "dev") and ref.startswith("refs/heads/"):
+        return ref.removeprefix("refs/heads/")
+    return "main"
 
 
 def require_ref(ref, kind):
@@ -627,8 +637,7 @@ def daily_workflow_source(entry):
         if not isinstance(repo, dict) or repo.get("full_name") != PUBLISHING_REPOSITORY:
             return ""
 
-    # head_branch is only a short name. The SDK is a local reusable workflow in every full daily and
-    # every break-glass daily that can prove the required SDK legs, so its ref and SHA witness the caller's.
+    # head_branch is only a short name; the local SDK workflow's ref and SHA witness the caller's.
     workflows = entry.get("referenced_workflows")
     if not isinstance(workflows, list):
         return ""
@@ -663,7 +672,7 @@ def full_daily_verdict(sha, source, jobs):
     """Job evidence for `sha` from one attempt of a trusted workflow source: None without a full verdict.
 
     The exact summary job names the tested commit, which the immutable workflow source must contain.
-    Dry runs and break-glass runs have suffixed summary names.
+    Dry runs (and historical suffixed runs) have suffixed summary names.
     """
     summary = jobs.get(f"summary {sha}")
     if summary not in ("success", "failure") or not is_ancestor(sha, source):
@@ -745,12 +754,13 @@ def next_stable_tag(tags, target=TARGET, version="", own=""):
     return f"{target}-{major}.{minor}.{patch}"
 
 
-def release_head(head="", dry_run=False, daily=True):
+def release_head(head="", dry_run=False, daily=True, break_glass=False):
     """The commit a stable release builds, or exits naming the check it failed. A real release takes the full SHA
     approved in the release-candidate check, which must be the head of the release branch (refused while the branch
     is missing) and have a real daily run that passed every leg on exactly it (daily_passed). A dry run takes the
-    branch's head or any `head`, and only warns when that run is missing, so the build can be tried first.
-    `daily=False` is a break-glass release's, which checks its own evidence instead (break_glass_problems)."""
+    branch's head or any `head`, and only warns when that run is missing, so the build can be tried first."""
+    if not daily or break_glass or "BREAK_GLASS" in os.environ:
+        raise SystemExit("::error::refused: break-glass releases are disabled; a stable release requires a full daily run")
     if not dry_run and not re.fullmatch(r"[0-9a-f]{40}", head or ""):
         raise SystemExit("::error::refused: a real stable release names the full 40-character commit approved in the "
                          f"release-candidate check (`base`), not {head or 'nothing'}")
@@ -764,8 +774,6 @@ def release_head(head="", dry_run=False, daily=True):
     if branch and sha != branch:
         raise SystemExit(f"::error::refused: {sha} is not the head of {RELEASE_BRANCH} ({branch}); a release builds "
                          "only that head")
-    if not daily:
-        return sha
     evidence = daily_passed(sha)
     if not evidence:
         problem = (f"{sha} has no completed real daily run that passed every leg on it (main or {RELEASE_BRANCH}); "
@@ -776,31 +784,6 @@ def release_head(head="", dry_run=False, daily=True):
     else:
         print(f"{sha[:9]} passed its daily run: {evidence}", file=sys.stderr)
     return sha
-
-
-# Break-glass patch releases (docs/release-flow.md "Break-glass patch releases"): a stable patch whose cherry-picks
-# need only some daily legs, approved by two people through GitHub environments. The daily legs each changed path
-# selects (daily.yml's job names), the first row matching it deciding: a row ending in `/` is that folder (or a file
-# or link replacing it), any other an exact path. A path no row matches needs the full daily (fail closed), and so
-# does any change to the code that judges a release (judge_graph) or to what the root manifest sets for every
-# crate ([patch], [replace], profiles, [workspace.package], [workspace.lints], the resolver; changed_since). The SDK legs (BREAK_GLASS_ALWAYS) always run: sdk-publish waits for them
-# (daily_summary.SDK_LEGS), and a release ships only after its SDK. A game crate's change runs every leg that tests
-# the game (the ignored-test shards, the Windows rows and the parity harnesses) and is booted headless by the release
-# build's own smoke test, which publishing requires.
-BREAK_GLASS_ALWAYS = ("sdk", "machine-sample", "fn-replace-check")
-BREAK_GLASS_LEGS = (
-    ("docs/modding/", ("book-quickstart",)),
-    ("tools/book_quickstart.py", ("book-quickstart",)),
-    ("docs/", ()),
-    ("crates/", ("cargo-sunrise-mod", "parity", "shards", "windows-runtime-leases")),
-    ("Cargo.toml", ("cargo-sunrise-mod", "parity", "shards", "windows-runtime-leases")),
-    ("Cargo.lock", ("cargo-sunrise-mod", "parity", "shards", "windows-runtime-leases")),
-)
-# Who approves a break-glass release: each environment's one required reviewer, by GitHub's numeric user id (a login
-# can be renamed or taken over), UMCEKO and arismoko. nightly-build.yml binds one job to each environment: GitHub lets
-# any one of an environment's reviewers approve, so two people take two environments. On the release branch this
-# table changes only through a reviewed pull request, like the code that reads it.
-BREAK_GLASS_APPROVERS = {"break-glass-umceko": 11256132, "break-glass-aria": 19542195}
 
 
 class Release(typing.NamedTuple):
@@ -821,244 +804,6 @@ def github_time(text: str) -> dt.datetime:
     return found
 
 
-def break_glass_legs(paths):
-    """The daily legs a break-glass release changing `paths` needs, sorted, and the paths that need the full daily."""
-    legs, unmapped = set(BREAK_GLASS_ALWAYS), []
-    for path in paths:
-        row = next((selected for prefix, selected in BREAK_GLASS_LEGS
-                    if path == prefix or prefix.endswith("/") and (path.startswith(prefix) or path == prefix[:-1])),
-                   None)
-        if row is None:
-            unmapped.append(path)
-        else:
-            legs.update(row)
-    return sorted(legs), unmapped
-
-
-# The crates that judge a release: its mod API surface (sunrise-stage), its packages and its signature.
-JUDGES = ("crates/sunrise-stage", "crates/sunrise-mod-api-gen", "crates/sunrise-mod-surface", "crates/sunrise-mod-package",
-          "crates/sunrise-release-sign")
-DEPENDENCY_KINDS = ("dependencies", "build-dependencies")
-
-
-def manifest(sha, path):
-    """The TOML file `path` of commit `sha`, or {} where it has none."""
-    text = run("git", "show", f"{sha}:{path}", check=False)
-    return tomllib.loads(text) if text else {}
-
-
-def judge_graph(sha):
-    """What JUDGES build from at `sha`: (their folders and those of every local crate they build from, their package
-    names, the names they take from the root's [workspace.dependencies]). Local crates are path dependencies of every
-    kind but dev and every target, directly or through [workspace.dependencies], and every crate the root's [patch]
-    or [replace] puts in place of a registry one, followed through their own."""
-    root = manifest(sha, "Cargo.toml")
-    shared = root.get("workspace", {}).get("dependencies", {})
-    patched = [spec for table in root.get("patch", {}).values() for spec in table.values()]
-    patched += list(root.get("replace", {}).values())
-    todo = list(JUDGES) + [posixpath.normpath(spec["path"]) for spec in patched if isinstance(spec, dict) and "path" in spec]
-    folders, packages, inherited = set(), set(), set()
-    while todo:
-        folder = todo.pop()
-        if folder in folders:
-            continue
-        folders.add(folder)
-        crate = manifest(sha, f"{folder}/Cargo.toml")
-        if name := crate.get("package", {}).get("name"):
-            packages.add(name)
-        tables = [crate.get(kind, {}) for kind in DEPENDENCY_KINDS]
-        tables += [target.get(kind, {}) for target in crate.get("target", {}).values() for kind in DEPENDENCY_KINDS]
-        for name, spec in ((name, spec) for table in tables for name, spec in table.items()):
-            base = folder
-            if isinstance(spec, dict) and spec.get("workspace"):
-                inherited.add(name)
-                base, spec = "", shared.get(name)
-            if isinstance(spec, dict) and "path" in spec:
-                todo.append(posixpath.normpath(posixpath.join(base, spec["path"])))
-    return folders, packages, inherited
-
-
-def locked_closure(sha, packages):
-    """The Cargo.lock entries of the local `packages` at `sha` and of everything they depend on, as comparable
-    tuples with the packages each one links: a judge built from another version or source of a crate, or linking
-    another set of them, builds other code. None when a dependency does not name exactly one entry, which the caller
-    treats as a change (fail closed). A dependency is written as Cargo writes it: `name` when one entry has that
-    name, `name version` when one has that version or it is the local one (a path package has no source), and
-    `name version (source)` otherwise, the source without its `#<commit>` (a git package's [[package]] source has
-    it), so edges are compared by the package they resolve to, never by how the selector is spelled."""
-    by_name = {}
-    for entry in manifest(sha, "Cargo.lock").get("package", []):
-        by_name.setdefault(entry["name"], []).append(entry)
-
-    def resolve(selector):
-        name, _, rest = selector.partition(" ")
-        version, _, source = rest.partition(" ")
-        found = [entry for entry in by_name.get(name, []) if not version or entry["version"] == version]
-        if source:
-            source = source.removeprefix("(").removesuffix(")")
-            found = [entry for entry in found if (entry.get("source") or "").split("#", 1)[0] == source]
-        elif version and len(found) > 1:
-            found = [entry for entry in found if not entry.get("source")]
-        return found[0] if len(found) == 1 else None
-
-    def identity(entry):
-        return entry["name"], entry["version"], entry.get("source") or ""
-
-    found, seen = set(), set()
-    todo = [entry for name in packages for entry in by_name.get(name, []) if not entry.get("source")]
-    while todo:
-        entry = todo.pop()
-        if identity(entry) in seen:
-            continue
-        seen.add(identity(entry))
-        linked = [resolve(selector) for selector in entry.get("dependencies", [])]
-        if None in linked:
-            return None
-        found.add((*identity(entry), entry.get("checksum"), tuple(sorted({identity(link) for link in linked}))))
-        todo += linked
-    return found
-
-
-def changed_since(parent_sha, sha):
-    """The paths that differ between the two commits (a rename's old and new names both), and those no row may map:
-    a symbolic link or submodule on either side, a name holding a line break, anything in the code that judges a
-    release on either side (judge_graph), the root manifest when its [patch], [replace] or a [workspace.dependencies]
-    entry the judges take changed, or anything else of it that changes how every crate builds (its profiles,
-    [workspace.package], [workspace.lints] and the resolver), and Cargo.lock when it changed what the judges build
-    from or no longer says it unambiguously (locked_closure)."""
-    out = run("git", "-c", "core.quotePath=false", "diff", "-z", "--raw", "--no-renames", parent_sha, sha)
-    graphs = [judge_graph(commit) for commit in (parent_sha, sha)]
-    judged = graphs[0][0] | graphs[1][0]
-    packages, inherited = graphs[0][1] | graphs[1][1], graphs[0][2] | graphs[1][2]
-    pins, locks = [], []
-    for commit in (parent_sha, sha):
-        root = manifest(commit, "Cargo.toml")
-        shared = root.get("workspace", {}).get("dependencies", {})
-        workspace = root.get("workspace", {})
-        pins.append((root.get("patch"), root.get("replace"), {name: shared.get(name) for name in inherited},
-                     root.get("profile"), workspace.get("package"), workspace.get("lints"), workspace.get("resolver")))
-        locks.append(locked_closure(commit, packages))
-    fields, plain, special = out.split("\0"), [], []
-    for meta, path in zip(fields[0::2], fields[1::2]):
-        modes = meta.split()[:2]
-        odd = (any(mode.lstrip(":") in ("120000", "160000") for mode in modes) or "\n" in path or "\r" in path
-               or any(path == folder or path.startswith(folder + "/") for folder in judged)
-               or path == "Cargo.toml" and pins[0] != pins[1] or path == "Cargo.lock" and (None in locks or locks[0] != locks[1]))
-        (special if odd else plain).append(path)
-    return plain, special
-
-
-def break_glass_runs():
-    """[(run, {job name: conclusion} of its own attempt)] for completed daily dispatches with trusted sources,
-    newest first. Admit both successes and failures: the latter can give a red full-daily verdict."""
-    return [(entry, attempt_jobs(entry)) for entry in completed_dailies()
-            if entry["status"] == "completed" and entry["conclusion"] in ("success", "failure")
-            and daily_workflow_source(entry)]
-
-
-def legs_passed(sha, legs, runs):
-    """The URL of a successful admitted release-branch daily that passed at least `legs` on sha, else "".
-    `legs <sha> <leg>` names each passed leg; the tested sha must be contained in the run's workflow source.
-    """
-    if not FULL_SHA.fullmatch(sha or ""):
-        return ""
-    for entry, jobs in runs:
-        if (entry["head_branch"] == RELEASE_BRANCH and entry["conclusion"] == "success"
-                and all(jobs.get(f"legs {sha} {leg}") == "success" for leg in legs)
-                and is_ancestor(sha, entry["head_sha"])):
-            return entry["html_url"]
-    return ""
-
-
-def full_dailies(sha, runs):
-    """[(run, passed)] of the admitted full daily runs of sha, newest first, omitting runs with no full verdict.
-    A failed run is red even when its jobs give green evidence.
-    """
-    if not FULL_SHA.fullmatch(sha or ""):
-        return []
-    return [(entry, entry["conclusion"] == "success" and verdict)
-            for entry, jobs in runs if entry["conclusion"] in ("success", "failure")
-            and (verdict := full_daily_verdict(sha, entry["head_sha"], jobs)) is not None]
-
-
-def newest_full_daily(sha, runs, since=None):
-    """(URL, passed) of the newest real full daily run of sha, created after `since` (a datetime) when given, or
-    None. Strictly after: the timestamps have one-second resolution, so a run created in the publication's second
-    may have started first."""
-    return next(((entry["html_url"], passed) for entry, passed in full_dailies(sha, runs)
-                 if since is None or github_time(entry["created_at"]) > since), None)
-
-
-def break_glass_problems(sha, tag, parent):
-    """Why `sha` may not ship as the break-glass patch release `tag` (empty when it may), and the daily legs its
-    changes select. `parent` is the newest published stable release before it (Release), or None: the one parent
-    nightly.stable_parent resolves for every check, stable-mod-api's surface comparison included.
-    The rules never waived: a patch of that release, descending from it; dyna-checks' gate passed on a release-branch
-    push of exactly `sha`; a daily run of `sha` that passed every leg its changed paths select (break_glass_legs), the
-    SDK published, and no full daily of `sha` that failed; and the parent's newest full daily passed, run after its
-    publication (nightly-build.yml's full-daily dispatches it after every stable release), whatever kind of release
-    the parent was: a run created after the publication ran entirely after it. The surface (unchanged
-    `surface.json`, an `identical` diff, the content API) is stable-mod-api's, run at the pick and again before the
-    tag."""
-    if not parent:
-        return [f"there is no published stable release on {TARGET} to patch; a first release takes a full daily"], []
-    problems, legs, runs = [], [], break_glass_runs()
-    if stable_version(tag)[1][:2] != stable_version(parent.tag)[1][:2]:
-        problems.append(f"{tag} is not a patch release of {parent.tag}; a minor or major release takes a full daily")
-    if sha == parent.sha or not is_ancestor(parent.sha, sha):
-        problems.append(f"{sha} is not a new commit descending from {parent.tag} ({parent.sha})")
-    else:
-        plain, special = changed_since(parent.sha, sha)
-        legs, unmapped = break_glass_legs(plain)
-        if unmapped or special:
-            problems.append("these changes need the full daily: " + ", ".join(f"`{path!r}`" for path in unmapped + special))
-        elif not legs_passed(sha, legs, runs):
-            problems.append(f"{sha} has no real daily run that passed the legs its changes select ({', '.join(legs)}); "
-                            f"run `gh workflow run daily.yml --ref {RELEASE_BRANCH} -f dry_run=false -f break_glass=true`")
-    if (own := newest_full_daily(sha, runs)) and not own[1]:
-        problems.append(f"the newest full daily run of {sha} failed ({own[0]})")
-    found = newest_full_daily(parent.sha, runs, parent.published_at)
-    if not found or not found[1]:
-        problems.append(f"the newest full daily run of {parent.tag} ({parent.sha}) since its publication "
-                        f"({parent.published_at.astimezone(dt.timezone.utc):%Y-%m-%dT%H:%M:%SZ}) "
-                        + (f"failed ({found[0]})" if found else f"is missing in the last {DAILY_EVIDENCE_DAYS} days")
-                        + f"; run `gh workflow run daily.yml --ref {RELEASE_BRANCH} -f dry_run=false -f commit={parent.sha}`")
-    if not fork_gate_passed(sha, RELEASE_BRANCH):
-        problems.append(f"dyna-checks' gate jobs ({', '.join(sorted(GATE))}) did not all pass on a {RELEASE_BRANCH} "
-                        f"push of {sha}")
-    return problems, legs
-
-
-def break_glass_approvals(run_id, attempt):
-    """`@login (environment): comment` for each of BREAK_GLASS_APPROVERS' environments, or exits. Only a run's first
-    attempt counts: the approvals API returns every attempt's history with no attempt on a record, so a re-run could
-    reuse an earlier approval (a new dispatch is a new approval). Each environment has exactly one record, approved,
-    by its own approver, a user: a rejection, a second record or anyone else refuses, and an environment with no
-    reviewer configured records nothing, so it refuses too."""
-    if attempt != "1":
-        raise SystemExit(f"::error::refused: a break-glass release counts only its run's first attempt's approvals, "
-                         f"not attempt {attempt}'s: dispatch a new run")
-    pages = gh_json("api", "--paginate", f"repos/{REPO}/actions/runs/{run_id}/approvals?per_page=100")
-    by = {}
-    for record in (record for page in pages for record in page):
-        for name in (environment["name"] for environment in record["environments"]):
-            if name not in BREAK_GLASS_APPROVERS:
-                continue
-            if record["state"] != "approved" or name in by:
-                raise SystemExit(f"::error::refused: {name} was {record['state']} by @{record['user']['login']}"
-                                 + (" after another review" if name in by else ""))
-            by[name] = record
-    lines = []
-    for name, approver in BREAK_GLASS_APPROVERS.items():
-        user = by[name]["user"] if name in by else None
-        if not user or user["id"] != approver or user["type"] != "User":
-            who = f"@{user['login']} ({user['type']} {user['id']})" if user else "nobody"
-            raise SystemExit(f"::error::refused: {name} needs the approval of user {approver}, not {who}")
-        comment = " ".join((by[name]["comment"] or "").split()) or "no comment"
-        lines.append(f"@{user['login']} ({name}): {comment}")
-    return lines
-
-
 GATE_WAIT = 150 * 60  # seconds: a gate run's queue wait and its longest job, lint (about 25 min), with room
 GATE_POLL = 60
 
@@ -1066,25 +811,26 @@ GATE_POLL = 60
 def push_gate_run(sha, branch="main"):
     """The newest dyna-checks push run of `branch` on sha (its API record), or None."""
     pages = gh_json("api", "--paginate",
-                    f"repos/{REPO}/actions/workflows/dyna-ci.yml/runs?branch={branch}&event=push&head_sha={sha}&per_page=100")
+                    f"repos/{REPO}/actions/workflows/dyna-ci.yml/runs"
+                    f"?branch={urllib.parse.quote(branch, safe='')}&event=push&head_sha={sha}&per_page=100")
     runs = [entry for page in pages for entry in page["workflow_runs"]
             if entry["head_sha"] == sha and entry["head_branch"] == branch and entry["event"] == "push"]
     return runs[0] if runs else None
 
 
 def fork_gate_passed(sha, branch="main"):
-    """Whether the newest dyna-checks push run of `branch` (main for a Dev build) on sha passed every gate job."""
+    """Whether the newest dyna-checks push run of `branch` (main or dev/<target> for a Dev build) on sha passed every gate job."""
     found = push_gate_run(sha, branch)
     return found is not None and gate_jobs_passed(found["id"], GATE)
 
 
-def gate_again(sha):
-    """Whether sha's gate passes once its main push run ends, the run started again (its cancelled and failed jobs,
+def gate_again(sha, branch="main"):
+    """Whether sha's gate passes once its push run on `branch` ends, the run started again (its cancelled and failed jobs,
     `gh run rerun --failed`) when the next push cancelled it: that run's later attempt has a concurrency group of its
     own (dyna-ci.yml), so it finishes. A gate job that failed is a red gate, never run again. Waits GATE_WAIT at most."""
     deadline, again = time.monotonic() + GATE_WAIT, False
     while True:
-        found = push_gate_run(sha)
+        found = push_gate_run(sha, branch)
         if found is None:
             return False
         if found["status"] != "completed":
@@ -1096,14 +842,14 @@ def gate_again(sha):
             return True
         if again or found["conclusion"] != "cancelled":
             return False
-        print(f"dyna-checks' main push run {found['id']} on {sha[:9]} was cancelled by a later push: running its gate "
+        print(f"dyna-checks' {branch} push run {found['id']} on {sha[:9]} was cancelled by a later push: running its gate "
               "again", file=sys.stderr)
         run("gh", "run", "rerun", str(found["id"]), "--failed", "--repo", REPO)
         again = True
         time.sleep(GATE_POLL)
 
 
-def channel_head(channel, head, exception="", daily_run=""):
+def channel_head(channel, head, exception="", daily_run="", branch="main"):
     """The commit a fork channel builds, or exits naming the check it failed. A nightly builds only the nightly
     branch's head once it exists, before that the commit
     `daily-green` points to (its default), unless `exception` names the owner's one-time grant for another commit
@@ -1113,15 +859,18 @@ def channel_head(channel, head, exception="", daily_run=""):
         raise SystemExit("::error::refused: an exception names the full 40-character commit it grants, not "
                          + (head or "main's head"))
     # Once the nightly branch exists, the Nightly builds its head: the daily fast-forwards it to each green commit.
-    branch = nightly_branch_head() if channel == "nightly" and not exception else ""
-    green = (branch or daily_green_commit()) if channel == "nightly" and not exception else ""
+    nightly_head = nightly_branch_head() if channel == "nightly" and not exception else ""
+    green = (nightly_head or daily_green_commit()) if channel == "nightly" and not exception else ""
     head = head or green
-    sha = run("git", "rev-parse", "--verify", "--quiet", f"{head or 'refs/remotes/origin/main'}^{{commit}}",
-              check=False).strip()
+    tip = run("git", "show-ref", "--verify", "--hash", f"refs/remotes/origin/{branch}", check=False).strip()
+    if not tip:
+        raise SystemExit(f"::error::refused: origin/{branch} is not available locally; fetch refs/heads/{branch} first")
+    target = head or tip
+    sha = run("git", "rev-parse", "--verify", "--quiet", f"{target}^{{commit}}", check=False).strip()
     if not sha:
-        raise SystemExit(f"::error::refused: {head} is not a commit of this repository")
-    if not is_ancestor(sha, "refs/remotes/origin/main"):
-        raise SystemExit(f"::error::refused: {sha} is not on main; a {channel} builds only a commit of main")
+        raise SystemExit(f"::error::refused: {head or f'refs/remotes/origin/{branch}'} is not a commit of this repository")
+    if not is_ancestor(sha, tip):
+        raise SystemExit(f"::error::refused: {sha} is not on {branch}; a {channel} builds only a commit of {branch}")
     # Both release.yml (before building the SDK) and nightly.py pick use this commit check.
     if channel == "dev" and '"dev-"' not in run(
         "git", "show", f"{sha}:crates/sunrise-core/src/release.rs", check=False
@@ -1129,20 +878,20 @@ def channel_head(channel, head, exception="", daily_run=""):
         raise SystemExit(f"::error::refused: {sha} predates Dev build support. "
                          "Choose a commit that recognizes the dev- version prefix.")
     if channel == "nightly" and not exception and sha != green:
-        pointer = f"the head of {NIGHTLY_BRANCH}" if branch else f"the commit `{DAILY_GREEN}` points to"
+        pointer = f"the head of {NIGHTLY_BRANCH}" if nightly_head else f"the commit `{DAILY_GREEN}` points to"
         raise SystemExit(f"::error::refused: {sha} is not {pointer} ({green or 'none yet'}); "
                          "a Nightly ships only the commit of a fully green daily run, or one the owner granted a "
                          "one-time exception (the `exception` input)")
     # The branch is only a pointer: its head needs passed daily evidence, optionally from a named attempt.
-    if branch and sha == branch and not daily_passed(sha, this_run=daily_run):
+    if nightly_head and sha == nightly_head and not daily_passed(sha, this_run=daily_run):
         raise SystemExit(f"::error::refused: {sha}, the head of {NIGHTLY_BRANCH}, has no completed real daily run "
                          "that passed every leg on it")
     if exception and channel == "nightly":
         grant = f"{sha[:9]} is allowed by a one-time exception instead of a green daily run: {exception}"
         print("::warning::" + grant.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"), file=sys.stderr)
-    if not fork_gate_passed(sha) and not (os.environ.get("GATE_RERUN") == "1" and gate_again(sha)):
+    if not fork_gate_passed(sha, branch) and not (os.environ.get("GATE_RERUN") == "1" and gate_again(sha, branch)):
         raise SystemExit(f"::error::refused: dyna-checks' gate jobs ({', '.join(sorted(GATE))}) "
-                         f"did not all pass on a main push of {sha}; a {channel} needs the gate green on its commit")
+                         f"did not all pass on a {branch} push of {sha}; a {channel} needs the gate green on its commit")
     return sha
 
 
@@ -1189,7 +938,7 @@ def write_outputs(values):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["decide", "notes", "gate", "authorize", "break-glass-approvals"])
+    parser.add_argument("command", choices=["decide", "notes", "gate", "authorize"])
     parser.add_argument("--kind", choices=["game"], default="game")
     parser.add_argument("--head", help="the commit to release (default: the newest commit on main whose checks passed)")
     parser.add_argument("--daily", action="store_true",
@@ -1220,22 +969,6 @@ def main():
               f"ref {os.environ.get('GITHUB_REF', '')!r}, event {os.environ.get('GITHUB_EVENT_NAME', '')!r})")
         write_outputs({"publish": str(allowed).lower(), "dry_run": str(not allowed).lower()})
         return 0
-    if args.command == "break-glass-approvals":
-        # The break-glass job of nightly-build.yml, after both environments' jobs: why, and who approved. A dry run
-        # binds no environment, so it has nothing to report.
-        reason = " ".join(os.environ.get("BREAK_GLASS_REASON", "").split())
-        if os.environ.get("PUBLISH") == "true":
-            lines = break_glass_approvals(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
-            write_outputs({"note": "; ".join(lines)})
-        else:
-            lines = ["Dry run: no environment is bound and nothing is approved; a real run waits for "
-                     + " and ".join(BREAK_GLASS_APPROVERS) + "."]
-        text = f"### Break-glass release\nWhy: {reason}\n\n" + "".join(f"- {line}\n" for line in lines)
-        print(text)
-        if os.environ.get("GITHUB_STEP_SUMMARY"):
-            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-                summary.write(text)
-        return 0
     if args.ref and args.channel:
         require_ref(args.ref, args.channel)
     if args.command == "gate":
@@ -1252,8 +985,13 @@ def main():
     # The legacy, unchannelled game decision now uses the daily tag instead of a retired push workflow.
     needs_daily = args.kind == "game" and args.command == "decide" and not args.channel and not args.force
     daily_head = daily_green_commit() if needs_daily else ""
-    head = channel_head(args.channel, args.head, args.exception.strip(), args.daily_run.strip()) if args.channel else args.head or (
-        daily_head if needs_daily else green_main_head())
+    branch = dev_branch(args.ref or os.environ.get("GITHUB_REF", "")) if args.channel == "dev" else "main"
+    if args.channel == "dev":
+        head = channel_head("dev", args.head, args.exception.strip(), args.daily_run.strip(), branch=branch)
+    elif args.channel:
+        head = channel_head(args.channel, args.head, args.exception.strip(), args.daily_run.strip())
+    else:
+        head = args.head or (daily_head if needs_daily else green_main_head())
     if not head:
         result = {"release": False, "reason": "no fully green daily run yet" if needs_daily else "main's latest checks did not pass"}
         print(json.dumps(result, indent=1))
@@ -1264,9 +1002,10 @@ def main():
         # The Dev commit is eligible without Nightly's batch, cap, pause or release-blocker checks.
         tag = build_tag("dev", now.date().isoformat(), head)
         result = {"release": True, "reason": f"the gate passed on {head[:9]}: {tag}", "tag": tag,
-                  "head": head, "urgent": False}
+                  "head": head, "branch": branch, "urgent": False}
         print(json.dumps(result, indent=1))
-        write_outputs({"release": "true", "reason": result["reason"], "tag": tag, "head": head, "urgent": "false"})
+        write_outputs({"release": "true", "reason": result["reason"], "tag": tag, "head": head,
+                       "branch": branch, "urgent": "false"})
         return 0
     nightly = published_nightly() if args.kind == "game" else None
     if nightly:

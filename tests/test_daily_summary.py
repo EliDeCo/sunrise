@@ -1119,7 +1119,10 @@ class DailyWorkflowTests(unittest.TestCase):
         self.assertLess(order.index("The signature, checked as the launcher checks it"), order.index("Release sdk-<sha>"))
         self.assertLess(order.index("Exactly the assets a Nightly needs"), order.index("Release sdk-<sha>"))
         hand = yaml.load((ROOT / ".github/workflows/prebuilt-game.yml").read_text(), Loader=yaml.BaseLoader)
-        self.assertEqual(hand["jobs"]["publish"]["with"]["publish"], "${{ github.ref == 'refs/heads/main' }}")
+        self.assertEqual(
+            hand["jobs"]["publish"]["with"]["publish"],
+            "${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/26.3' }}",
+        )
 
     def test_the_windows_report_is_uploaded_even_on_failure_and_downloaded_by_the_summary(self):
         import fnmatch
