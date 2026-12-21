@@ -634,7 +634,7 @@ counts its statistic and angers piglins as vanilla's does. A block that a listen
 replaces opens nothing. A chest menu your own mod opens with `PlayerRef::open_chest_menu` is not
 asked, because the mod chose to open it. With no listener the game asks nothing.
 
-```rust
+```rust,ignore
 fn container_opened(
     &self,
     host: &mut dyn ServerHost,
