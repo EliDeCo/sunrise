@@ -487,29 +487,120 @@ fn report(frames: Vec<Frames>, ab: Option<Ab>) -> String {
 
 #[test]
 fn benchmark_diff_refuses_different_profiling_conditions() {
-    use sunrise_bench::{ProfileThreads, Profiling};
+    use sunrise_bench::{ProfileGpu, ProfileThreads, Profiling};
 
     let dir = TempDir::new("bench-profile");
-    let mut report = Report::parse(&report(frames("flight", &[2.0, 3.0], false), None)).unwrap();
+    let report = Report::parse(&report(frames("flight", &[2.0, 3.0], false), None)).unwrap();
     let a = dir.path().join("a.json");
     let b = dir.path().join("b.json");
+    let write_pair = |pa, pb| {
+        let mut first = report.clone();
+        first.conditions.profiling = Some(pa);
+        std::fs::write(&a, first.to_json()).unwrap();
+        let mut second = report.clone();
+        second.conditions.profiling = Some(pb);
+        std::fs::write(&b, second.to_json()).unwrap();
+        cli(&["diff", a.to_str().unwrap(), b.to_str().unwrap()])
+    };
     let config = Profiling {
         recording: true,
         threads: Some(ProfileThreads::Main),
+        gpu: Some(ProfileGpu::Off),
         startup: false,
         complete: true,
     };
-    report.conditions.profiling = Some(config);
-    std::fs::write(&a, report.to_json()).unwrap();
-    report.conditions.profiling = Some(Profiling {
-        threads: Some(ProfileThreads::All),
+    for (label, pa, pb) in [
+        (
+            "threads",
+            config,
+            Profiling {
+                threads: Some(ProfileThreads::All),
+                ..config
+            },
+        ),
+        (
+            "off vs passes",
+            config,
+            Profiling {
+                gpu: Some(ProfileGpu::Passes),
+                ..config
+            },
+        ),
+        (
+            "off vs detail",
+            config,
+            Profiling {
+                gpu: Some(ProfileGpu::Detail),
+                ..config
+            },
+        ),
+        (
+            "passes vs detail",
+            Profiling {
+                gpu: Some(ProfileGpu::Passes),
+                ..config
+            },
+            Profiling {
+                gpu: Some(ProfileGpu::Detail),
+                ..config
+            },
+        ),
+        (
+            "one incomplete",
+            config,
+            Profiling {
+                complete: false,
+                ..config
+            },
+        ),
+        (
+            "both incomplete",
+            Profiling {
+                complete: false,
+                ..config
+            },
+            Profiling {
+                complete: false,
+                ..config
+            },
+        ),
+        (
+            "missing gpu",
+            Profiling {
+                gpu: None,
+                ..config
+            },
+            Profiling {
+                gpu: None,
+                ..config
+            },
+        ),
+        (
+            "missing threads",
+            Profiling {
+                threads: None,
+                ..config
+            },
+            Profiling {
+                threads: None,
+                ..config
+            },
+        ),
+    ] {
+        assert!(
+            matches!(
+                write_pair(pa, pb),
+                Err(CliError::Failed(message)) if message.contains("profiling conditions")
+            ),
+            "{label}"
+        );
+    }
+    assert!(write_pair(config, config).is_ok());
+    let passes = Profiling {
+        gpu: Some(ProfileGpu::Passes),
         ..config
-    });
-    std::fs::write(&b, report.to_json()).unwrap();
-    assert!(matches!(
-        cli(&["diff", a.to_str().unwrap(), b.to_str().unwrap()]),
-        Err(CliError::Failed(message)) if message.contains("profiling conditions")
-    ));
+    };
+    assert!(write_pair(passes, passes).is_ok());
 }
 
 #[test]

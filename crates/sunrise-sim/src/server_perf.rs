@@ -156,6 +156,9 @@ pub struct Saved {
     pub path: PathBuf,
     pub deleted: Vec<PathBuf>,
     pub samples_missing: bool,
+    pub dropped_required: bool,
+    pub gpu: GpuMode,
+    pub reason: StopReason,
 }
 
 /// Where a running capture is, for `profile status`.
@@ -194,6 +197,7 @@ struct Session {
     strings: Interner,
     pending_strings: VecDeque<StringEntry>,
     writer_closed: bool,
+    dropped_required: bool,
     counters: CounterReporter,
     sampling: Option<Sampling>,
     block_names: Vec<String>,
@@ -480,6 +484,7 @@ impl ServerPerf {
             strings: Interner::default(),
             pending_strings: VecDeque::new(),
             writer_closed: false,
+            dropped_required: false,
             counters: CounterReporter::new(self.role.side),
             sampling,
             block_names: options.block_names,
@@ -528,14 +533,11 @@ impl ServerPerf {
         if sampled && let Some(build) = &mut start.build {
             build.symbols = Sampling::symbols() as i32;
         }
-        session.tx.send(Field::Start(start));
+        if !session.tx.send(Field::Start(start)) {
+            session.dropped_required = true;
+        }
         if rttime_wall_only {
-            session.tx.send(Field::Warning(Warning {
-                side: session.side as i32,
-                t: t - session.origin,
-                code: WarningCode::RttimeWallOnly as i32,
-                args: Vec::new(),
-            }));
+            session.warn(t - session.origin, WarningCode::RttimeWallOnly);
         }
         let mut world = world::snapshot("start", 0.0, &options.levels, None, &mut session.strings);
         world.side = self.role.side as i32;
@@ -553,12 +555,7 @@ impl ServerPerf {
             session.tx.send(Field::History(window));
         }
         if sampler_unavailable {
-            session.tx.send(Field::Warning(Warning {
-                side: self.role.side as i32,
-                t: 0.0,
-                code: WarningCode::SamplerUnavailable as i32,
-                args: Vec::new(),
-            }));
+            session.warn(0.0, WarningCode::SamplerUnavailable);
         }
         self.session = Some(session);
     }
@@ -571,7 +568,7 @@ impl ServerPerf {
         self.health.advance(t);
         session.pump(&self.health, t);
         let stop_t = t - session.origin;
-        let overhead = session.close(stop_t, end);
+        let (overhead, final_fields) = session.close(stop_t, end);
         let had_sampler = session.sampling.is_some();
         let stopped = session.sampling.take().and_then(Sampling::stop);
         let samples_missing = had_sampler && stopped.is_none();
@@ -580,14 +577,22 @@ impl ServerPerf {
             && session.writer.is_none()
             && session.pending_strings.is_empty()
             && !samples_missing
+            && final_fields.is_empty()
         {
-            Ending::Done(session.finish(None, stop_t, reason, overhead, false))
+            Ending::Done(session.finish(None, stop_t, reason, overhead, false, final_fields))
         } else {
             let worker = thread::Builder::new()
                 .name("sunrise-perf-finish".into())
                 .spawn(move || {
                     profiler_thread();
-                    session.finish(stopped, stop_t, reason, overhead, samples_missing)
+                    session.finish(
+                        stopped,
+                        stop_t,
+                        reason,
+                        overhead,
+                        samples_missing,
+                        final_fields,
+                    )
                 });
             match worker {
                 Ok(handle) => Ending::Running(handle),
@@ -627,11 +632,13 @@ impl ServerPerf {
         let Some(session) = &mut self.session else {
             return false;
         };
-        session.tx.send(Field::Mark(Mark {
+        if !session.tx.send(Field::Mark(Mark {
             side: session.side as i32,
             t: t - session.origin,
             name: name.to_owned(),
-        }));
+        })) {
+            session.dropped_required = true;
+        }
         true
     }
 
@@ -667,12 +674,7 @@ impl ServerPerf {
         let Some(session) = &mut self.session else {
             return false;
         };
-        session.tx.send(Field::Warning(Warning {
-            side: session.side as i32,
-            t: t - session.origin,
-            code: code as i32,
-            args: Vec::new(),
-        }));
+        session.warn(t - session.origin, code);
         true
     }
 
@@ -701,6 +703,15 @@ impl ServerPerf {
     }
 }
 
+fn warning(side: Side, t: f64, code: WarningCode) -> Field {
+    Field::Warning(Warning {
+        side: side as i32,
+        t,
+        code: code as i32,
+        args: Vec::new(),
+    })
+}
+
 /// What recording cost the tick, priced at the end of the capture: every span two clocks and two thread-CPU clocks, every sampled mob two clocks.
 fn overhead(spans: &SpanRecorder, end: &CaptureEnd) -> Overhead {
     let ticks = spans.count().max(1) as f64;
@@ -718,6 +729,10 @@ fn overhead(spans: &SpanRecorder, end: &CaptureEnd) -> Overhead {
 }
 
 impl Session {
+    fn warn(&self, t: f64, code: WarningCode) {
+        self.tx.send(warning(self.side, t, code));
+    }
+
     fn entries(&mut self) {
         if self.writer_closed {
             self.strings = Interner::default();
@@ -742,14 +757,15 @@ impl Session {
         }
     }
 
-    fn send_with_strings(&self, field: Field) {
+    fn send_with_strings(&self, field: Field) -> bool {
         if self.writer_closed {
-            return;
+            return false;
         }
         if self.pending_strings.is_empty() {
-            self.tx.send(field);
+            self.tx.send(field)
         } else {
             self.tx.record_drop(self.side);
+            false
         }
     }
 
@@ -763,12 +779,14 @@ impl Session {
         };
         if let Some(block) = self.spans.unit(tick, &mut self.strings) {
             self.entries();
-            self.send_with_strings(Field::SpanBlock(block));
+            if !self.send_with_strings(Field::SpanBlock(block)) {
+                self.dropped_required = true;
+            }
         }
     }
 
-    /// Writes the spans, workers, net and world as the capture ends; returns what recording cost.
-    fn close(&mut self, rel: f64, end: CaptureEnd) -> Overhead {
+    /// Collects the end-of-capture fields for lossless finishing and returns what recording cost.
+    fn close(&mut self, rel: f64, end: CaptureEnd) -> (Overhead, Vec<Field>) {
         let mut overhead = overhead(&self.spans, &end);
         overhead.memory_snapshot_ns = self.memory_cost.0.load(Ordering::Relaxed);
         if let Some(timeline) = self.timeline.take() {
@@ -790,43 +808,34 @@ impl Session {
             &mut self.strings,
         );
         world.side = self.side as i32;
-        self.entries();
-        if let Some(block) = last_block {
-            self.send_with_strings(Field::SpanBlock(block));
-        }
-        self.send_with_strings(Field::Spans(summary));
-        self.send_with_strings(Field::Workers(workers));
-        self.tx.send(Field::Net(traffic));
-        self.send_with_strings(Field::World(world));
-        self.gpu(rel, end.gpu.as_ref());
+        let mut final_fields: Vec<Field> = last_block.map(Field::SpanBlock).into_iter().collect();
+        final_fields.push(Field::Spans(summary));
+        final_fields.push(Field::Workers(workers));
+        final_fields.push(Field::Net(traffic));
+        final_fields.push(Field::World(world));
+        self.gpu(rel, end.gpu.as_ref(), &mut final_fields);
         for mut bench in end.bench {
             bench.side = self.side as i32;
-            self.tx.send(Field::Bench(bench));
+            final_fields.push(Field::Bench(bench));
         }
-        overhead
+        (overhead, final_fields)
     }
 
-    /// Writes the GPU timings the capture asked for, or a warning when there were none.
-    fn gpu(&mut self, rel: f64, readout: Option<&GpuPerfSnapshot>) {
+    /// Collects the GPU timings the capture asked for, or a warning when there were none.
+    fn gpu(&mut self, rel: f64, readout: Option<&GpuPerfSnapshot>, out: &mut Vec<Field>) {
         if matches!(self.gpu, GpuMode::Unspecified | GpuMode::Off) {
             return;
         }
-        self.gpu_block();
+        if let Some(block) = self.gpu_log.take_block(self.side) {
+            out.push(Field::GpuFrames(block));
+        }
         let sections = readout.map_or_else(Vec::new, |r| {
             perf_types::gpu_passes(r, &self.gpu_log, self.side, &mut self.strings)
         });
-        self.entries();
         if sections.is_empty() {
-            self.tx.send(Field::Warning(Warning {
-                side: self.side as i32,
-                t: rel,
-                code: WarningCode::GpuUnavailable as i32,
-                args: Vec::new(),
-            }));
+            out.push(warning(self.side, rel, WarningCode::GpuUnavailable));
         }
-        for gpu in sections {
-            self.send_with_strings(Field::Gpu(gpu));
-        }
+        out.extend(sections.into_iter().map(Field::Gpu));
     }
 
     fn gpu_block(&mut self) {
@@ -889,7 +898,7 @@ impl Session {
         self.send_with_strings(Field::Counters(report.sample));
     }
 
-    /// Writes the samples (when there are any) and `Stop`, closes the file and applies retention.
+    /// Writes final fields, samples (when any) and `Stop`, closes the file and applies retention.
     fn finish(
         mut self,
         stopped: Option<Stopped>,
@@ -897,6 +906,7 @@ impl Session {
         reason: StopReason,
         mut overhead: Overhead,
         samples_missing: bool,
+        final_fields: Vec<Field>,
     ) -> std::io::Result<Saved> {
         let sent = (|| {
             if self.writer_closed {
@@ -912,6 +922,9 @@ impl Session {
             {
                 self.tx.send_required(Field::String(entry))?;
             }
+            for field in final_fields {
+                self.tx.send_required(field)?;
+            }
             if let Some(done) = done {
                 self.tx.send_required(Field::Samples(done.samples))?;
                 overhead = Overhead {
@@ -925,12 +938,8 @@ impl Session {
                 };
             }
             if samples_missing {
-                self.tx.send_required(Field::Warning(Warning {
-                    side: self.side as i32,
-                    t: stop_t,
-                    code: WarningCode::SampleTableUnavailable as i32,
-                    args: Vec::new(),
-                }))?;
+                let msg = warning(self.side, stop_t, WarningCode::SampleTableUnavailable);
+                self.tx.send_required(msg)?;
             }
             self.tx.send_required(Field::Stop(Stop {
                 side: self.side as i32,
@@ -945,26 +954,32 @@ impl Session {
             tx,
             path,
             dir,
+            dropped_required,
+            gpu,
             ..
         } = self;
         drop(tx);
-        let Some(writer) = writer else {
-            sent?;
-            return Ok(Saved {
-                path,
-                deleted: Vec::new(),
-                samples_missing,
-            });
-        };
-        let (_, samples_missing) = writer.finish_with_sample_status(sent)?;
-        let deleted = match dir {
-            Some(dir) => files::retain(&dir, &path, files::KEEP_FILES, files::KEEP_BYTES)?,
-            None => Vec::new(),
+        let (deleted, samples_missing) = match writer {
+            Some(writer) => {
+                let (_, samples_missing) = writer.finish_with_sample_status(sent)?;
+                let deleted = match dir {
+                    Some(dir) => files::retain(&dir, &path, files::KEEP_FILES, files::KEEP_BYTES)?,
+                    None => Vec::new(),
+                };
+                (deleted, samples_missing)
+            }
+            None => {
+                sent?;
+                (Vec::new(), samples_missing)
+            }
         };
         Ok(Saved {
             path,
             deleted,
             samples_missing,
+            dropped_required,
+            gpu,
+            reason,
         })
     }
 }

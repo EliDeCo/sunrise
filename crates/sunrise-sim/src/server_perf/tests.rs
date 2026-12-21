@@ -2,6 +2,7 @@ use super::*;
 use std::fs;
 use sunrise_perf_format::v1::{Capture, Kind as K, Side as S, StopReason as R};
 
+mod capture_integrity;
 mod timeline_capture;
 
 struct Scratch(PathBuf);

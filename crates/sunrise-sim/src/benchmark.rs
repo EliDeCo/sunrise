@@ -6,7 +6,9 @@
 //! The scenes, the world (seed 1234, creative) and every step and figure match `tools/perf_bench.py`,
 //! so reports from the two can be compared.
 
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,6 +18,11 @@ use sunrise_bench::compare::Ab;
 use sunrise_bench::{App, Frames, Kind, Report};
 
 use crate::control::Request;
+use crate::perf_types::{GpuSwitch, Started, Status, Stopped, Threads};
+
+const STOP_CAPTURE: &str = "profile client stop";
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const SEED: i64 = 1234;
 /// The world the benchmark creates under `saves/`, replaced on every run.
@@ -194,6 +201,37 @@ pub fn start(requests: Sender<Request>, setup: Setup, keep_benchmark: fn(&Path, 
 
 struct Control(Sender<Request>, bool);
 
+trait ControlCall {
+    fn call(&mut self, line: &str) -> Result<Value, String>;
+}
+
+impl ControlCall for &Control {
+    fn call(&mut self, line: &str) -> Result<Value, String> {
+        Control::call(self, line)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StartedCapture {
+    path: String,
+    gpu: Option<GpuSwitch>,
+}
+
+fn profile_threads(threads: Threads) -> sunrise_bench::ProfileThreads {
+    match threads {
+        Threads::Main => sunrise_bench::ProfileThreads::Main,
+        Threads::All => sunrise_bench::ProfileThreads::All,
+    }
+}
+
+fn profile_gpu(gpu: GpuSwitch) -> sunrise_bench::ProfileGpu {
+    match gpu {
+        GpuSwitch::Off => sunrise_bench::ProfileGpu::Off,
+        GpuSwitch::Passes => sunrise_bench::ProfileGpu::Passes,
+        GpuSwitch::Detail => sunrise_bench::ProfileGpu::Detail,
+    }
+}
+
 impl Control {
     fn call(&self, line: &str) -> Result<Value, String> {
         let (reply, response) = mpsc::channel();
@@ -304,7 +342,7 @@ fn run(
     report.hardware.display = serde_json::from_value(title["display"].clone()).ok();
 
     let mut steady = Vec::new();
-    let capture_path = match &scenario {
+    let started_capture = match &scenario {
         Scenario::Ab(switch) => keeping_switch(control, switch, || {
             measure(control, &setup, &scenario, &mut report, &mut steady)
         })?,
@@ -354,80 +392,212 @@ fn run(
     if let Ok(meta) = std::env::current_exe().and_then(std::fs::metadata) {
         report.metric("game.binary_bytes", &[meta.len() as f64]);
     }
-    report.conditions.profiling = Some(match setup.profile {
-        Some(profile) => sunrise_bench::Profiling {
-            recording: true,
-            threads: Some(match profile.threads {
-                crate::perf_types::Threads::Main => sunrise_bench::ProfileThreads::Main,
-                crate::perf_types::Threads::All => sunrise_bench::ProfileThreads::All,
-            }),
-            startup: profile.startup,
-            complete: control
-                .call("profile client status")
-                .ok()
-                .is_some_and(|status| status["capturing"].as_bool() == Some(true)),
-        },
-        None => sunrise_bench::Profiling {
+    let home = sunrise_level::logging::game_home();
+    let mut ctrl = control;
+    finish_benchmark(
+        &mut ctrl,
+        &setup.game_dir,
+        &home,
+        setup.profile,
+        started_capture.as_ref(),
+        &mut report,
+        keep_benchmark,
+    )
+}
+
+fn finish_benchmark<C, F>(
+    control: &mut C,
+    game_dir: &Path,
+    home: &Path,
+    profile: Option<Profile>,
+    started_capture: Option<&StartedCapture>,
+    report: &mut Report,
+    keep_benchmark: F,
+) -> Result<PathBuf, String>
+where
+    C: ControlCall,
+    F: FnOnce(&Path, &Report),
+{
+    let benchmarks_dir = game_dir.join("benchmarks");
+    let Some(profile) = profile else {
+        report.conditions.profiling = Some(sunrise_bench::Profiling {
             recording: false,
             threads: None,
+            gpu: None,
             startup: false,
             complete: false,
-        },
-    });
-    keep_benchmark(&sunrise_level::logging::game_home(), &report);
-    let written = report
-        .write_to(&setup.game_dir.join("benchmarks"))
-        .map_err(|e| e.to_string())?;
-    if setup.profile.is_some() {
-        let home = sunrise_level::logging::game_home();
-        let source = match control.call(&stop_capture(&written)) {
-            Ok(done) => Some(home.join(text(&done["path"]))),
-            Err(error) => {
-                eprintln!(
-                    "Sunrise: the benchmark could not embed its report in the capture: {error}"
-                );
-                capture_path
-                    .map(|path| home.join(path))
-                    .filter(|path| sunrise_perf_format::files::is_complete(path).unwrap_or(false))
+        });
+        let written = report
+            .write_to(&benchmarks_dir)
+            .map_err(|e| e.to_string())?;
+        keep_benchmark(home, report);
+        return Ok(written);
+    };
+
+    let written_target = report.file_path(&benchmarks_dir);
+    let sibling = written_target.with_extension("hzperf");
+    let stopped = control
+        .call(STOP_CAPTURE)
+        .and_then(|value| {
+            if let Some(error) = value.get("error").and_then(Value::as_str) {
+                return Err(format!("{STOP_CAPTURE}: {error}"));
             }
-        };
-        if let Some(source) = source {
-            let sibling = written.with_extension("hzperf");
-            match std::fs::hard_link(&source, &sibling).or_else(|_| copy_capture(&source, &sibling))
-            {
-                Ok(()) => println!("Sunrise: benchmark capture {}", sibling.display()),
-                Err(error) => eprintln!(
-                    "Sunrise: benchmark capture {} could not be placed beside the report: {error}",
-                    source.display()
-                ),
+            serde_json::from_value::<Stopped>(value).map_err(|e| e.to_string())
+        })
+        .and_then(|stopped| {
+            if stopped.ok {
+                Ok(stopped)
+            } else {
+                Err(format!("{STOP_CAPTURE}: stop returned ok=false"))
+            }
+        });
+
+    let mut placed_source: Option<PathBuf> = None;
+    match stopped {
+        Ok(stopped)
+            if !stopped.path.is_empty()
+                && started_capture.is_some_and(|s| s.path == stopped.path) =>
+        {
+            let capture_ok =
+                stopped.complete && !stopped.samples_missing && !stopped.dropped_required;
+            report.conditions.profiling = Some(sunrise_bench::Profiling {
+                recording: true,
+                threads: Some(profile_threads(profile.threads)),
+                gpu: Some(profile_gpu(stopped.gpu)),
+                startup: profile.startup,
+                complete: capture_ok,
+            });
+            report.captures.clear();
+            let source = home.join(&stopped.path);
+            match place_capture_with_report(&source, &sibling, report) {
+                Ok(()) => {
+                    if let Some(name) = sibling.file_name().and_then(|n| n.to_str()) {
+                        report.captures = vec![name.to_owned()];
+                    }
+                    placed_source = Some(source);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "Sunrise: benchmark capture {} could not be placed beside the report: {error}",
+                        source.display()
+                    );
+                    if let Some(profiling) = report.conditions.profiling.as_mut() {
+                        profiling.complete = false;
+                    }
+                    report.captures.clear();
+                }
             }
         }
+        Ok(stopped) => {
+            eprintln!(
+                "Sunrise: benchmark capture path mismatch on stop (expected {:?}, got {:?})",
+                started_capture.map(|s| s.path.as_str()),
+                stopped.path
+            );
+            report.conditions.profiling = Some(sunrise_bench::Profiling {
+                recording: true,
+                threads: Some(profile_threads(profile.threads)),
+                gpu: started_capture.and_then(|s| s.gpu).map(profile_gpu),
+                startup: profile.startup,
+                complete: false,
+            });
+            report.captures.clear();
+        }
+        Err(error) => {
+            eprintln!("Sunrise: the benchmark could not stop its capture cleanly: {error}");
+            report.conditions.profiling = Some(sunrise_bench::Profiling {
+                recording: true,
+                threads: Some(profile_threads(profile.threads)),
+                gpu: started_capture.and_then(|s| s.gpu).map(profile_gpu),
+                startup: profile.startup,
+                complete: false,
+            });
+            report.captures.clear();
+        }
     }
+
+    let written = match report.write_to(&benchmarks_dir) {
+        Ok(written) => written,
+        Err(error) => {
+            if placed_source.is_some() {
+                let _ = std::fs::remove_file(&sibling);
+            }
+            return Err(error.to_string());
+        }
+    };
+    if let Some(source) = placed_source {
+        if source != sibling {
+            let _ = std::fs::remove_file(&source);
+        }
+        eprintln!("Sunrise: benchmark capture {}", sibling.display());
+    }
+    keep_benchmark(home, report);
     Ok(written)
 }
 
-fn copy_capture(source: &Path, sibling: &Path) -> std::io::Result<()> {
-    let mut from = std::fs::File::open(source)?;
-    let mut to = std::fs::File::create_new(sibling)?;
-    if let Err(error) = std::io::copy(&mut from, &mut to) {
-        drop(to);
-        let _ = std::fs::remove_file(sibling);
-        return Err(error);
+fn place_capture_with_report(
+    source: &Path,
+    sibling: &Path,
+    report: &Report,
+) -> std::io::Result<()> {
+    let benchmarks_dir = sibling
+        .parent()
+        .ok_or_else(|| std::io::Error::other("sibling path has no parent"))?;
+    std::fs::create_dir_all(benchmarks_dir)?;
+    let from = std::fs::File::open(source)?;
+    let stem = sibling
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("capture");
+    let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = benchmarks_dir.join(format!(".{stem}.{}.{id}.hzperf.tmp", std::process::id()));
+    let to = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let result = (|| -> std::io::Result<()> {
+        let field =
+            sunrise_perf_format::Field::Bench(crate::perf_types::bench_result_from_report(report));
+        let mut writer =
+            sunrise_perf_format::copy_with_field(BufReader::new(from), BufWriter::new(to), field)?;
+        writer.flush()?;
+        let file = writer
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, sibling)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    Ok(())
+    result
 }
 
 /// Starts the capture the run's frames feed; its trigger is the benchmark's.
-fn start_capture(threads: crate::perf_types::Threads) -> &'static str {
+fn start_capture(threads: Threads) -> &'static str {
     match threads {
-        crate::perf_types::Threads::Main => "profile client start",
-        crate::perf_types::Threads::All => "profile client start --threads all",
+        Threads::Main => "profile client start",
+        Threads::All => "profile client start --threads all",
     }
 }
 
-/// Ends the capture with the written report embedded in it.
-fn stop_capture(report: &Path) -> String {
-    format!("profile client stop --bench {}", report.display())
+fn parse_started_capture(reply: &Value) -> Option<StartedCapture> {
+    if let Ok(started) = serde_json::from_value::<Started>(reply.clone()) {
+        return (started.ok && !started.path.is_empty()).then_some(StartedCapture {
+            path: started.path,
+            gpu: Some(started.gpu),
+        });
+    }
+    if reply.get("ok").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let path = reply["path"].as_str().filter(|p| !p.is_empty())?.to_owned();
+    let gpu = reply
+        .get("gpu")
+        .and_then(|v| serde_json::from_value::<GpuSwitch>(v.clone()).ok())
+        .or(Some(GpuSwitch::Off));
+    Some(StartedCapture { path, gpu })
 }
 
 /// Opens the benchmark world and flies the scenario in it.
@@ -437,8 +607,8 @@ fn measure(
     scenario: &Scenario,
     report: &mut Report,
     steady: &mut Vec<(Instant, Instant)>,
-) -> Result<Option<String>, String> {
-    let mut capture_path = None;
+) -> Result<Option<StartedCapture>, String> {
+    let mut started_capture = None;
     match (scenario, &setup.set) {
         (Scenario::Ab(switch), _) => apply_set(control, switch.name, switch.b)?,
         (_, Some((name, value))) => apply_set(control, name, value)?,
@@ -446,10 +616,17 @@ fn measure(
     }
     replace_world(&setup.game_dir)?;
     if setup.profile.is_some_and(|p| p.startup) {
-        capture_path = control
+        started_capture = control
             .call("profile client status")
             .ok()
-            .and_then(|reply| reply["path"].as_str().map(str::to_owned));
+            .and_then(|reply| serde_json::from_value::<Status>(reply).ok())
+            .filter(|status| status.ok && status.capturing)
+            .and_then(|status| {
+                status.path.map(|path| StartedCapture {
+                    path,
+                    gpu: status.gpu,
+                })
+            });
         control.mark("world", "begin");
     }
     control.call(&format!("open {WORLD} {SEED} creative"))?;
@@ -466,7 +643,7 @@ fn measure(
     if let Some(profile) = setup.profile {
         if !profile.startup {
             let reply = control.call(start_capture(profile.threads))?;
-            capture_path = reply["path"].as_str().map(str::to_owned);
+            started_capture = parse_started_capture(&reply);
         }
         control.mark("world", "loaded");
     }
@@ -494,7 +671,7 @@ fn measure(
             ab_blocks(control, switch, &plan, report, steady)?;
         }
     }
-    Ok(capture_path)
+    Ok(started_capture)
 }
 
 /// Reads a switch before the run and puts it back after, whatever the run did and however it ended.
@@ -921,6 +1098,10 @@ impl RssSampler {
 }
 
 #[cfg(test)]
+#[path = "benchmark_capture_tests.rs"]
+mod capture_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -939,15 +1120,9 @@ mod tests {
                 })
             );
         }
-        let path = Path::new("/home/a b/game/benchmarks/game-20261108-travel.json");
-        let stop = words(&stop_capture(path)).unwrap();
+        let stop = words(STOP_CAPTURE).unwrap();
         assert_eq!(stop.side, Some(ProfileSide::Client));
-        assert_eq!(
-            stop.request,
-            Request::Stop {
-                bench: Some(path.display().to_string())
-            }
-        );
+        assert_eq!(stop.request, Request::Stop { bench: None });
     }
 
     #[test]

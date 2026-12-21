@@ -284,6 +284,7 @@ impl Profile {
                 .as_ref()
                 .map(|s| s.bytes)
                 .or_else(|| alone.and_then(|s| Some(std::fs::metadata(&s.path).ok()?.len()))),
+            gpu: client.as_ref().map(|_| self.gpu),
         }
     }
 
@@ -1147,11 +1148,12 @@ impl ClientGame<'_> {
             + b.general.len()
     }
 
-    /// A redraw interval starting at `started` on the capture clock, with independently measured wall and CPU time.
+    /// A redraw interval from `started` to `ended` on the capture clock, with independently measured wall and CPU time.
     pub(in crate::game::client_side) fn record_perf_frame(
         &mut self,
         lp: &mut crate::game::ClientTurn,
         started: f64,
+        ended: f64,
         wall_ms: f32,
         cpu_ms: Option<f32>,
         gpu_ms: Option<f32>,
@@ -1162,14 +1164,13 @@ impl ClientGame<'_> {
             cpu_ms,
             spans: frame_spans.to_vec(),
         });
-        let t = self.client.profile.perf.now();
         if self.client.profile.gpu != GpuSwitch::Off
             && let Some(renderer) = self.client.renderer.0.as_mut()
         {
             let frames = renderer.take_timed_frames();
             let perf = &mut self.client.profile.perf;
             let cpu_ms = cpu_ms.filter(|_| perf.includes_frame(started));
-            perf.gpu_frames(t, cpu_ms, &frames);
+            perf.gpu_frames(ended, cpu_ms, &frames);
         }
         let connection = self
             .client
@@ -1181,7 +1182,7 @@ impl ClientGame<'_> {
         let entities = self.client_perf_entity_count(lp) as u32;
         let memory = &mut self.client.profile.memory;
         self.client.profile.perf.frame_with_gpu(
-            t,
+            ended,
             started,
             wall_ms,
             cpu_ms,
@@ -1292,6 +1293,9 @@ impl ClientGame<'_> {
         match saved {
             Ok(saved) => {
                 let samples_missing = saved.samples_missing || remote_samples_missing;
+                let complete = !samples_missing
+                    && !saved.dropped_required
+                    && saved.reason == StopReason::Normal;
                 for path in &saved.deleted {
                     log::info!("Sunrise: removed the oldest capture {}", path.display());
                 }
@@ -1299,22 +1303,23 @@ impl ClientGame<'_> {
                 self.client.profile.last_capture =
                     Some(sunrise_level::logging::game_home().join(shown(&saved.path)));
                 if let Some(reply) = reply {
-                    let _ = reply.send(stopped_reply(
-                        Stopped {
-                            ok: true,
-                            sides: [
-                                self.client.profile.served().then_some(ProfileSide::Server),
-                                Some(ProfileSide::Client),
-                            ]
-                            .into_iter()
-                            .flatten()
-                            .collect(),
-                            path: shown(&saved.path),
-                            open_at: sunrise_client::client_perf::request::viewer(),
-                            removed: saved.deleted.iter().map(|p| shown(p)).collect(),
-                        },
+                    let _ = reply.send(stopped_reply(Stopped {
+                        ok: true,
+                        sides: [
+                            self.client.profile.served().then_some(ProfileSide::Server),
+                            Some(ProfileSide::Client),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                        path: shown(&saved.path),
+                        open_at: sunrise_client::client_perf::request::viewer(),
+                        removed: saved.deleted.iter().map(|p| shown(p)).collect(),
                         samples_missing,
-                    ));
+                        dropped_required: saved.dropped_required,
+                        gpu: GpuSwitch::from_mode(saved.gpu),
+                        complete,
+                    }));
                 }
                 if in_chat {
                     self.profiler_done(Working::Saving);

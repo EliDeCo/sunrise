@@ -623,6 +623,7 @@ pub(crate) fn run_with(
                     .spikes
                     .unwrap_or(sunrise_client::client_perf::SLOW_FRAME_MS),
                 profile.threads,
+                sunrise_sim::perf_types::GpuSwitch::Off,
             )?;
             capture.mark("startup.resources.begin");
             Ok::<_, std::io::Error>(capture)

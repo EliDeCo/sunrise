@@ -4,6 +4,8 @@ use std::fs;
 use sunrise_perf_format::files;
 use sunrise_perf_format::v1::{Capture, GpuMode, Kind, Side, StopReason as R, Unit, WarningCode};
 
+mod gpu_env;
+
 struct Scratch(PathBuf);
 
 impl Scratch {

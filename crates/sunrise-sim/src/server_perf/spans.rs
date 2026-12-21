@@ -186,7 +186,7 @@ pub struct SpanRecorder {
     cpu_total_unmeasured: bool,
     timing: sunrise_perf_format::TimingRecorder,
     between_tick_chunk_streaming: Sum,
-    laps: BTreeSet<Key>,
+    laps: BTreeSet<Key>, // LOOKUP
     histogram: [u64; HISTOGRAM_EDGES_MS.len() + 1],
     worst: Vec<Worst>,
     recorded: u64,
@@ -282,6 +282,7 @@ impl SpanRecorder {
         self.cpu_total += f64::from(cpu_ms.unwrap_or_default());
         self.cpu_total_unmeasured |= cpu_ms.is_none();
         self.histogram[HISTOGRAM_EDGES_MS.partition_point(|&edge| edge <= wall_ms)] += 1;
+        // ORDER-FREE: inserts into laps only, iterates returned Vec
         for (key, sum) in merge_by_parent(spans, &mut self.laps) {
             // ORDER-FREE: entry access only, no map iteration
             for rows in [&mut self.rows, &mut self.totals] {

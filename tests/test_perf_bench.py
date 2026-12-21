@@ -19,7 +19,7 @@ class ComparisonConditionsTests(unittest.TestCase):
                       "profiling": {"recording": False, "startup": False, "complete": False}}
         differences = {"scenario": "other", "seed": "5678", "simulation_distance": 8, "window": [1280, 720],
                        "vsync": True, "offscreen": True, "fps_cap": 60,
-                       "profiling": {"recording": True, "startup": False, "complete": True, "threads": "main"}}
+                       "profiling": {"recording": True, "startup": False, "complete": True, "threads": "main", "gpu": "off"}}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             reports = root / "benchmarks/perf"
@@ -86,33 +86,78 @@ class ProfileCaptureTests(unittest.TestCase):
         from tempfile import TemporaryDirectory
         from tools.perf_bench import start_profile, finish_profile
 
-        commands = []
+        for gpu_mode in ("off", "passes", "detail"):
+            with self.subTest(gpu=gpu_mode), TemporaryDirectory() as tmp:
+                commands = []
 
-        def control(line):
-            commands.append(line)
-            return {"ok": True, "path": "reports/profile-game.hzperf"}
+                def control(line):
+                    commands.append(line)
+                    return {"ok": True, "path": "reports/profile-game.hzperf", "complete": True, "gpu": gpu_mode}
 
-        with TemporaryDirectory() as tmp:
-            home, out = Path(tmp) / "home", Path(tmp) / "reports"
-            capture = home / "reports/profile-game.hzperf"
-            capture.parent.mkdir(parents=True)
-            capture.write_bytes(b"capture")
-            start_profile(control)
-            file = finish_profile(control, home, out)
-            self.assertEqual((out / file).read_bytes(), b"capture")
-            self.assertFalse(capture.exists())
-            self.assertEqual(commands, ["profile client start", "profile client stop"])
+                home, out = Path(tmp) / "home", Path(tmp) / "reports"
+                capture = home / "reports/profile-game.hzperf"
+                capture.parent.mkdir(parents=True)
+                capture.write_bytes(b"capture")
+                started_path = start_profile(control)
+                file, gpu = finish_profile(control, home, out, expected_path=started_path)
+                self.assertEqual(started_path, "reports/profile-game.hzperf")
+                self.assertEqual(gpu, gpu_mode)
+                self.assertEqual((out / file).read_bytes(), b"capture")
+                self.assertFalse(capture.exists())
+                self.assertEqual(commands, ["profile client start", "profile client stop"])
+
+    def test_finish_profile_rejects_mismatched_incomplete_or_unknown_gpu_captures(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from tools.perf_bench import finish_profile
+
+        cases = [
+            ("mismatch", {"ok": True, "path": "reports/other.hzperf", "complete": True, "gpu": "off"},
+             "reports/started.hzperf", "mismatch"),
+            ("incomplete", {"ok": True, "path": "reports/started.hzperf", "complete": False, "gpu": "off"},
+             "reports/started.hzperf", "incomplete"),
+            ("samples_missing", {"ok": True, "path": "reports/started.hzperf", "complete": True,
+                                 "samples_missing": True, "gpu": "off"},
+             "reports/started.hzperf", "incomplete"),
+            ("dropped_required", {"ok": True, "path": "reports/started.hzperf", "complete": True,
+                                  "dropped_required": True, "gpu": "off"},
+             "reports/started.hzperf", "incomplete"),
+            ("unknown_gpu", {"ok": True, "path": "reports/started.hzperf", "complete": True, "gpu": "ultra"},
+             "reports/started.hzperf", "GPU tracing"),
+            ("null_gpu", {"ok": True, "path": "reports/started.hzperf", "complete": True, "gpu": None},
+             "reports/started.hzperf", "GPU tracing"),
+        ]
+        for label, reply, expected, pattern in cases:
+            with self.subTest(label=label), TemporaryDirectory() as tmp:
+                home, out = Path(tmp) / "home", Path(tmp) / "reports"
+                capture = home / reply["path"]
+                capture.parent.mkdir(parents=True)
+                capture.write_bytes(b"capture")
+                with self.assertRaisesRegex(RuntimeError, pattern):
+                    finish_profile(lambda _: reply, home, out, expected_path=expected)
+                self.assertTrue(capture.exists())
 
     def test_comparisons_refuse_mixed_or_incomplete_capture_coverage(self):
         from tools.perf_bench import profiling_condition, start_profile
 
-        enabled = {"recording": True, "threads": "main", "startup": False, "complete": True}
+        enabled = {"recording": True, "threads": "main", "gpu": "off", "startup": False, "complete": True}
         disabled = {"recording": False, "startup": False, "complete": False}
         self.assertEqual(profiling_condition([{"profiling": enabled}]), enabled)
         with self.assertRaisesRegex(ValueError, "differs"):
             profiling_condition([{"profiling": enabled}, {"profiling": disabled}])
+        for first, second in (("off", "passes"), ("off", "detail"), ("passes", "detail")):
+            with self.subTest(pair=(first, second)), self.assertRaisesRegex(ValueError, "differs"):
+                profiling_condition([
+                    {"profiling": dict(enabled, gpu=first)},
+                    {"profiling": dict(enabled, gpu=second)},
+                ])
         with self.assertRaisesRegex(ValueError, "incomplete"):
             profiling_condition([{"profiling": dict(enabled, complete=False)}])
+        missing_gpu = {k: v for k, v in enabled.items() if k != "gpu"}
+        with self.assertRaisesRegex(ValueError, "GPU tracing"):
+            profiling_condition([{"profiling": missing_gpu}])
+        with self.assertRaisesRegex(ValueError, "GPU tracing"):
+            profiling_condition([{"profiling": dict(enabled, gpu="ultra")}])
         with self.assertRaisesRegex(ValueError, "unknown"):
             profiling_condition([{}])
         with self.assertRaisesRegex(RuntimeError, "--no-profile"):
@@ -129,7 +174,7 @@ class ProfileCaptureTests(unittest.TestCase):
         args = SimpleNamespace(compare=["before", "after"], seconds=12, settle=2, offscreen=True,
                                graphics=None, resource_pack=None, shader_pack=None, label="test",
                                sizes="1280x720", distances="8", repeats=6)
-        recorded = {"profiling": {"recording": True, "threads": "main", "complete": True}}
+        recorded = {"profiling": {"recording": True, "threads": "main", "gpu": "off", "complete": True}}
         unrecorded = {"profiling": {"recording": False, "complete": False}}
         with mock.patch.object(pb, "scene_list", return_value=[("village",)]), \
                 mock.patch.object(pb, "run_sunrise", side_effect=[recorded, unrecorded]), \
@@ -295,7 +340,7 @@ class PortabilityTests(unittest.TestCase):
         run = {"startup": {"title_s": 1.0, "world_s": 5.0}, "memory": {}, "load_before": None,
                "scenes": {"village": {"load_s": 2.0, "frame_ms": [5.0] * 100, "meshes_load": 10}}}
         args = argparse.Namespace(offscreen=False, settle=2.0, label="x")
-        run["profiling"] = {"recording": True, "threads": "main", "startup": False, "complete": True}
+        run["profiling"] = {"recording": True, "threads": "main", "gpu": "off", "startup": False, "complete": True}
         run["capture"] = "one.hzperf"
         r = pb.report(args, 8, [run], {"name": "sunrise-client"})
         self.assertEqual(r["captures"], ["one.hzperf"])

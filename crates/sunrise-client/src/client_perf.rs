@@ -19,9 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use sunrise_level::spans::{self, RecordingMode};
-use sunrise_perf_format::v1::{
-    BenchResult, Machine, Side, Start, StopReason, Trigger, WarningCode,
-};
+use sunrise_perf_format::v1::{BenchResult, Machine, Start, StopReason, Trigger, WarningCode};
 use sunrise_protocol::connection::Counters;
 
 pub mod request;
@@ -57,12 +55,13 @@ pub struct StartupCapture {
 }
 
 impl StartupCapture {
-    pub fn start(dir: &Path, slow_ms: f32, threads: Threads) -> std::io::Result<Self> {
+    pub fn start(
+        dir: &Path,
+        slow_ms: f32,
+        threads: Threads,
+        gpu: GpuSwitch,
+    ) -> std::io::Result<Self> {
         let mut perf = ClientPerf::new(slow_ms);
-        let gpu = env_gpu(
-            std::env::var_os(ENV_PASS_TIMING).as_deref(),
-            std::env::var_os(ENV_PASS_DETAIL).as_deref(),
-        );
         let options = StartOptions {
             threads,
             gpu,
@@ -366,19 +365,7 @@ impl ClientPerf {
     }
 }
 
-/// A benchmark report as the capture embeds it, minus its local-only label and paths; anything but a `sunrise-benchmark-report` is refused.
-pub fn bench_result(report_json: String) -> Result<BenchResult, String> {
-    let mut report = sunrise_bench::Report::parse(&report_json)?;
-    report.label = None;
-    report.local.clear();
-    report.captures.clear();
-    Ok(BenchResult {
-        side: Side::Client as i32,
-        format: sunrise_bench::FORMAT.to_owned(),
-        report_json: report.to_json(),
-        corpus_id: String::new(),
-    })
-}
+pub use sunrise_sim::perf_types::bench_result;
 
 /// The median of the values, which are cleared; None when there were none.
 fn median(values: &mut Vec<f32>) -> Option<f32> {

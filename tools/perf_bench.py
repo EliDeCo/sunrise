@@ -691,14 +691,22 @@ def start_profile(control):
         reply = control("profile client start")
         if reply.get("ok") is not True or not reply.get("path"):
             raise RuntimeError("the game did not start a client capture")
+        return reply["path"]
     except (OSError, ValueError, RuntimeError) as error:
         raise RuntimeError(f"cannot record the client benchmark: {error}; use --no-profile for an unrecorded run") from error
 
 
-def finish_profile(control, home, output):
+def finish_profile(control, home, output, expected_path=None):
     reply = control("profile client stop")
     if reply.get("ok") is not True or not reply.get("path"):
         raise RuntimeError("the game did not finish its client capture")
+    if expected_path is not None and reply["path"] != expected_path:
+        raise RuntimeError(f"client capture path mismatch: started {expected_path}, stopped {reply['path']}")
+    if reply.get("complete") is False or reply.get("samples_missing") or reply.get("dropped_required"):
+        raise RuntimeError("the client capture is incomplete")
+    gpu = reply.get("gpu", "off")
+    if gpu not in ("off", "passes", "detail"):
+        raise RuntimeError(f"unknown GPU tracing mode: {gpu!r}")
     saved = Path(reply["path"])
     source = home / saved
     if source.suffix != ".hzperf" or not source.is_file():
@@ -706,7 +714,7 @@ def finish_profile(control, home, output):
     output.mkdir(parents=True, exist_ok=True)
     destination = output / f"client-{uuid.uuid4().hex}.hzperf"
     shutil.move(source, destination)
-    return destination.name
+    return destination.name, gpu
 
 
 def profiling_condition(runs):
@@ -720,6 +728,8 @@ def profiling_condition(runs):
             raise ValueError("profiling was incomplete")
         if conditions[0].get("threads") not in ("main", "all"):
             raise ValueError("profiling thread choice is unknown")
+        if conditions[0].get("gpu") not in ("off", "passes", "detail"):
+            raise ValueError("profiling GPU tracing choice is unknown")
     return conditions[0]
 
 
@@ -766,7 +776,7 @@ def run_sunrise(args, distance):
     control = Control(sock)
     recording = not getattr(args, "no_profile", False)
     result = {"options_txt": options, "scenes": {},
-              "profiling": {"recording": recording, "startup": False, "complete": recording}}
+              "profiling": {"recording": recording, "startup": False, "complete": False}}
     if recording:
         result["profiling"]["threads"] = "main"
     windows, scene_windows = [], {}
@@ -783,8 +793,7 @@ def run_sunrise(args, distance):
         result["startup"]["world_s"] = loaded - started
         if args.server:
             result["startup"]["join_s"] = loaded - joined
-        if recording:
-            start_profile(control)
+        started_path = start_profile(control) if recording else None
         for name, start, end, pitch in scene_list(args):
             meshed = control("status")["meshed_sections"]
             scene_commands(args, control, start, pitch)
@@ -835,7 +844,12 @@ def run_sunrise(args, distance):
             result["scenes"][name] = scene
             print_scene(args.game, distance, name, scene)
         if recording:
-            result["capture"] = finish_profile(control, Path(env["SUNRISE_HOME"]), ROOT / "benchmarks/perf")
+            capture_name, gpu = finish_profile(
+                control, Path(env["SUNRISE_HOME"]), ROOT / "benchmarks/perf", expected_path=started_path
+            )
+            result["capture"] = capture_name
+            result["profiling"]["gpu"] = gpu
+            result["profiling"]["complete"] = True
     finally:
         try:
             control("quit", timeout=60)

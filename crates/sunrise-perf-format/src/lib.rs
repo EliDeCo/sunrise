@@ -34,5 +34,5 @@ pub use timing::TimingRecorder;
 
 pub use writer::{
     CHANNEL_CAPACITY, CaptureWriter, FORMAT, Field, FieldSender, RawSend, StringSend,
-    WRITER_THREAD_NAME, WriterThread,
+    WRITER_THREAD_NAME, WriterThread, copy_with_field,
 };

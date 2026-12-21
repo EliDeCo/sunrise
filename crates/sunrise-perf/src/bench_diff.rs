@@ -131,7 +131,10 @@ fn phases(report: &BenchReport) -> BTreeMap<String, BTreeMap<BenchMetric, Vec<f6
 pub fn diff(a: &BenchReport, b: &BenchReport, options: &DiffOptions) -> Result<BenchDiff, String> {
     let pa = a.conditions.profiling;
     let pb = b.conditions.profiling;
-    if pa != pb || pa.is_some_and(|p| p.recording && !p.complete) {
+    if pa != pb
+        || pa
+            .is_some_and(|p| p.recording && (!p.complete || p.threads.is_none() || p.gpu.is_none()))
+    {
         return Err(
             "cannot compare benchmark reports with different or incomplete profiling conditions"
                 .into(),

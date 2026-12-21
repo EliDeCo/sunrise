@@ -96,10 +96,20 @@ pub enum ProfileThreads {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfileGpu {
+    Off,
+    Passes,
+    Detail,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profiling {
     pub recording: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<ProfileThreads>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<ProfileGpu>,
     #[serde(default)]
     pub startup: bool,
     #[serde(default)]
@@ -345,9 +355,8 @@ impl Report {
         serde_json::to_string_pretty(self).expect("a report always serializes")
     }
 
-    /// Writes `<dir>/<kind>-<created>-<scenario>.json` and returns its path.
-    pub fn write_to(&self, dir: &Path) -> io::Result<PathBuf> {
-        std::fs::create_dir_all(dir)?;
+    /// Returns `<dir>/<kind>-<created>-<scenario>.json`.
+    pub fn file_path(&self, dir: &Path) -> PathBuf {
         let kind = match self.kind {
             Kind::Game => "game",
             Kind::Launcher => "launcher",
@@ -367,7 +376,13 @@ impl Report {
                 }
             })
             .collect();
-        let path = dir.join(format!("{kind}-{stamp}-{scenario}.json"));
+        dir.join(format!("{kind}-{stamp}-{scenario}.json"))
+    }
+
+    /// Writes `<dir>/<kind>-<created>-<scenario>.json` and returns its path.
+    pub fn write_to(&self, dir: &Path) -> io::Result<PathBuf> {
+        std::fs::create_dir_all(dir)?;
+        let path = self.file_path(dir);
         std::fs::write(&path, self.to_json() + "\n")?;
         Ok(path)
     }
