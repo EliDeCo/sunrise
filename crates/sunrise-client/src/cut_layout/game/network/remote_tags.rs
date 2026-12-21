@@ -86,7 +86,7 @@ pub(crate) mod tests {
         }
     }
     /// The damage types a server syncs in configuration, which a session over an idle pipe never receives.
-    fn sync_damage_types(game: &mut sunrise_client_gameplay::game::ClientGame<'_>) {
+    pub(crate) fn sync_damage_types(game: &mut sunrise_client_gameplay::game::ClientGame<'_>) {
         let remote = game.client.remote.as_mut().unwrap();
         Arc::make_mut(&mut remote.registries)
             .add(sunrise_client_gameplay::game::client_side::remote_tags::built_in_damage_types());

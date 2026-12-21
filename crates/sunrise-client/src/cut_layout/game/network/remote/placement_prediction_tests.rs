@@ -108,7 +108,7 @@ pub(crate) fn on_a_client(
     mods: mod_api::Mods,
     test: impl FnOnce(&mut sunrise_client_gameplay::game::ClientGame<'_>),
 ) {
-    let root = std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap());
+    let root = crate::prepared_test_root::prepared_root(&[]);
     sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
         with_game_role_client(
@@ -171,6 +171,142 @@ fn client_placement_prediction_asks_placement_and_survival_parts() {
                     "{held} on {ground}"
                 );
             }
+        })
+    });
+}
+
+/// What a placement part reads: (in the vanilla tag, in the mod's tag, every tag of dirt).
+#[cfg(feature = "client")]
+type TagRead = (Option<bool>, Option<bool>, Option<Vec<String>>);
+
+#[cfg(feature = "client")]
+static TAG_READS: std::sync::Mutex<Vec<TagRead>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(feature = "client")]
+struct TagGate {
+    dirt: mod_api::BlockKey,
+    vanilla: mod_api::TagKey<mod_api::BlockKey>,
+    own: mod_api::TagKey<mod_api::BlockKey>,
+}
+#[cfg(feature = "client")]
+#[mod_api::sunrise_part]
+impl BlockPart for TagGate {
+    fn state_for_placement(
+        &self,
+        level: LevelSide<'_>,
+        _: &mut StateForPlacementEvent<'_>,
+    ) -> Option<Option<BlockState>> {
+        let LevelSide::Client(level) = level else {
+            panic!("a prediction asks the client's level");
+        };
+        let tags = level.tags();
+        let own = self.dirt.is_in_tag(tags, self.own);
+        let mut all = tags.block_tags(self.dirt).map(|all| {
+            all.iter()
+                .map(|tag| tag.as_str().to_owned())
+                .collect::<Vec<_>>()
+        });
+        if let Some(all) = &mut all {
+            all.sort();
+        }
+        TAG_READS
+            .lock()
+            .unwrap()
+            .push((self.dirt.is_in_tag(tags, self.vanilla), own, all));
+        (own == Some(false)).then_some(None)
+    }
+}
+
+#[cfg(feature = "client")]
+struct TagGateMod;
+#[cfg(feature = "client")]
+#[mod_api::__subscriptions]
+impl Hooks for TagGateMod {
+    fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+        let dirt = r.block_key("minecraft:dirt");
+        let gate = TagGate {
+            dirt,
+            vanilla: r.tag_key("minecraft:dirt").typed(),
+            own: r.tag_key("place_tags:allowed").typed(),
+        };
+        r.block_part(dirt, gate);
+    }
+}
+
+#[cfg(feature = "client")]
+#[test]
+#[ignore = "daily"]
+fn client_placement_prediction_reads_the_synced_block_tags() {
+    use crate::game::client_side::remote_tags::tests::{sync_damage_types, update};
+    let mods: mod_api::Mods =
+        vec![mod_api::ModEntry::new("place_tags", Box::new(TagGateMod))].into();
+    on_a_client(mods, |game| {
+        game.with_here(|game, lp| {
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            lp.common.lv.world.set(0, 64, 0, stone).unwrap();
+            sync_damage_types(game);
+            let builtin = game.client.remote.as_ref().unwrap().builtin.clone();
+            let predict =
+                |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                 lp: &mut sunrise_client_gameplay::game::ClientTurn| {
+                    TAG_READS.lock().unwrap().clear();
+                    let placed = game
+                        .remote_can_place(lp, &top_of(0, 0), &ItemStack::new("minecraft:dirt", 1))
+                        .is_some();
+                    (placed, TAG_READS.lock().unwrap().last().unwrap().clone())
+                };
+            assert_eq!(predict(game, lp), (true, (None, None, None)), "no tags yet");
+
+            type Rows<'a> = &'a [(&'a str, &'a str, &'a [&'a str])];
+            let sync = |game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+                        lp: &mut sunrise_client_gameplay::game::ClientTurn,
+                        rows: Rows<'_>| {
+                game.handle_packet(lp, C::UpdateTags(update(&builtin, rows)))
+                    .unwrap();
+            };
+            sync(
+                game,
+                lp,
+                &[
+                    ("minecraft:block", "minecraft:dirt", &["minecraft:dirt"]),
+                    (
+                        "minecraft:block",
+                        "place_tags:allowed",
+                        &["minecraft:stone"],
+                    ),
+                ],
+            );
+            assert_eq!(
+                predict(game, lp),
+                (
+                    false,
+                    (Some(true), Some(false), Some(vec!["minecraft:dirt".into()]))
+                ),
+                "the synced tags"
+            );
+
+            sync(
+                game,
+                lp,
+                &[("minecraft:block", "place_tags:allowed", &["minecraft:dirt"])],
+            );
+            assert_eq!(
+                predict(game, lp),
+                (
+                    true,
+                    (
+                        Some(false),
+                        Some(true),
+                        Some(vec!["place_tags:allowed".into()])
+                    )
+                ),
+                "after a reload's tags"
+            );
         })
     });
 }
