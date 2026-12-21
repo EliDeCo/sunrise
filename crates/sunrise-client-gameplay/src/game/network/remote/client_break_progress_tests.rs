@@ -183,7 +183,7 @@ fn the_local_dig_tells_its_stage_every_tick_and_its_stop() {
     );
 }
 
-pub(super) fn connect_menu_test(
+fn connect_menu_test(
     game: &mut ClientGame<'_>,
     lp: &mut crate::game::ClientTurn,
 ) -> (
@@ -193,7 +193,7 @@ pub(super) fn connect_menu_test(
     connect_play_test(game, lp, |_, _| {})
 }
 
-fn connect_play_test(
+pub(super) fn connect_play_test(
     game: &mut ClientGame<'_>,
     lp: &mut crate::game::ClientTurn,
     configure: impl FnOnce(
