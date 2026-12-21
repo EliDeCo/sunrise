@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+use sunrise_level::spans::{self, RecordingMode};
 use sunrise_perf_format::v1::{
     BenchResult, Machine, Side, Start, StopReason, Trigger, WarningCode,
 };
@@ -47,6 +48,77 @@ pub fn env_gpu(timing: Option<&OsStr>, detail: Option<&OsStr>) -> GpuSwitch {
 }
 
 pub use sunrise_sim::perf_types::{Join, reports_dir};
+
+/// A capture opened before the client game exists.
+pub struct StartupCapture {
+    perf: Option<ClientPerf>,
+    gpu: GpuSwitch,
+    spans_were_on: RecordingMode,
+}
+
+impl StartupCapture {
+    pub fn start(dir: &Path, slow_ms: f32, threads: Threads) -> std::io::Result<Self> {
+        let mut perf = ClientPerf::new(slow_ms);
+        let gpu = env_gpu(
+            std::env::var_os(ENV_PASS_TIMING).as_deref(),
+            std::env::var_os(ENV_PASS_DETAIL).as_deref(),
+        );
+        let options = StartOptions {
+            threads,
+            gpu,
+            ..StartOptions::default()
+        };
+        let start = start_message(false, None);
+        sunrise_threads::prepare_thread_cpu_clock();
+        let path = perf.start(
+            perf.now(),
+            dir,
+            Trigger::Benchmark,
+            &options,
+            start,
+            Vec::new(),
+        )?;
+        log::info!("Sunrise: profiling the client to {}", path.display());
+        let spans_were_on = spans::record_here_with_cpu();
+        Ok(Self {
+            perf: Some(perf),
+            gpu,
+            spans_were_on,
+        })
+    }
+
+    pub fn mark(&mut self, name: &str) {
+        if let Some(perf) = &mut self.perf {
+            perf.mark(perf.now(), name);
+        }
+    }
+
+    pub fn handoff(mut self) -> (ClientPerf, GpuSwitch, RecordingMode) {
+        (
+            self.perf.take().expect("startup capture"),
+            self.gpu,
+            self.spans_were_on,
+        )
+    }
+}
+
+impl Drop for StartupCapture {
+    fn drop(&mut self) {
+        if let Some(perf) = &mut self.perf {
+            spans::restore_here(self.spans_were_on);
+            perf.stop(perf.now(), StopReason::Shutdown);
+            for saved in perf.take_saved(true) {
+                match saved {
+                    Ok(saved) => log::info!(
+                        "Sunrise: {}",
+                        sunrise_perf_format::files::saved_line(&saved.path)
+                    ),
+                    Err(e) => log::error!("Sunrise: could not write the performance capture: {e}"),
+                }
+            }
+        }
+    }
+}
 
 /// The client's health history, always on, and the capture running from it, if any.
 pub struct ClientPerf {
@@ -299,6 +371,7 @@ pub fn bench_result(report_json: String) -> Result<BenchResult, String> {
     let mut report = sunrise_bench::Report::parse(&report_json)?;
     report.label = None;
     report.local.clear();
+    report.captures.clear();
     Ok(BenchResult {
         side: Side::Client as i32,
         format: sunrise_bench::FORMAT.to_owned(),

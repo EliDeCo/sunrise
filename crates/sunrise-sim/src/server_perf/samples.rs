@@ -44,6 +44,7 @@ mod linux {
             window_s: f64,
             over_ms: f32,
             options: &SamplerOptions,
+            benchmark: bool,
         ) -> Option<Self> {
             if !sampler::sampled_thread(thread) {
                 log::warn!(
@@ -51,6 +52,7 @@ mod linux {
                 );
                 return None;
             }
+            let block_s = if benchmark { 1.0 } else { block_s(window_s) };
             let config = profile::Config {
                 sampler: sampler::Config {
                     hz: Sampling::hz(options),
@@ -63,13 +65,13 @@ mod linux {
                     vec![thread.into()]
                 },
                 ticks_over_ms: f64::from(over_ms),
-                block_s: block_s(window_s),
+                block_s,
                 ..profile::Config::default()
             };
             match profile::start(config) {
                 Ok(session) => Some(Self(
                     session,
-                    heap_sample::start(heap_sample::Config::from_env(block_s(window_s))),
+                    heap_sample::start(heap_sample::Config::from_env(block_s)),
                 )),
                 Err(e) => {
                     log::warn!(
@@ -142,9 +144,14 @@ mod other {
     pub enum Stopped {}
 
     impl Sampling {
-        /// No sampler backend on this platform: the capture records why it has no samples
-        /// (`WARNING_CODE_SAMPLER_UNAVAILABLE`).
-        pub fn start(thread: &'static str, _: f64, _: f32, _: &SamplerOptions) -> Option<Self> {
+        /// An unavailable backend leaves a sampler warning in the capture.
+        pub fn start(
+            thread: &'static str,
+            _: f64,
+            _: f32,
+            _: &SamplerOptions,
+            _: bool,
+        ) -> Option<Self> {
             log::warn!(
                 "Sunrise: this platform has no stack sampler for the {thread} thread; capturing without samples"
             );
