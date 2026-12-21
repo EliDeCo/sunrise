@@ -80,13 +80,14 @@ Set `properties.vegetation` to `true` in block JSON or in a code declaration's
 stairs template. Placement refuses unsupported ground and a neighbour update
 removes an unsupported plant. The default support is `minecraft:supports_vegetation`
 on both sides. Templates that already inherit `VegetationBlock` keep their own
-checks, such as crop light requirements.
+checks, such as crop light requirements, unless the soil answers.
 
-On the server, the soil's `can_sustain_plant` answer decides first. If it returns
-`None`, the plant's `may_place_on` Part can override the ground rule. Neither
-registering a Part for a block nor registering one on a tag changes what kind
-of block it is. The client predicts using the default rule without running these
-server Parts.
+The soil's `can_sustain_plant` answer decides first, in every plant rule NeoForge
+asks it from, crop light checks included. If it returns `None`, the plant's
+`may_place_on` Part can override the ground rule. Neither registering a Part for a
+block nor registering one on a tag changes what kind of block it is. Both hooks run
+on both sides: a client asks them from its placement prediction and its own shape
+updates over its loaded copy of the level, and the server still decides.
 
 ## Declare content in code
 

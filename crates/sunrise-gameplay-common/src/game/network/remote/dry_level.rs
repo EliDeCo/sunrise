@@ -571,20 +571,20 @@ impl sunrise_world::level::LevelAccess for DryLevel<'_> {
         &self,
         ticks: &sunrise_world::level::Ticks,
         _: Option<&sunrise_world::level::PreviewBlocks>,
-        state: BlockStateId,
-        ground: BlockStateId,
-        ground_pos: sunrise_core::position::BlockPos,
+        query: sunrise_world::level::SoilQuery,
         sustains: &mut Option<bool>,
     ) -> bool {
         self.asks_mods
             && self.base.before_can_sustain_plant(
                 self.reads.unwrap_or(ticks),
                 Some(&self.changed),
-                state,
-                ground,
-                ground_pos,
+                query,
                 sustains,
             )
+    }
+    #[inline]
+    fn asks_can_sustain_plant(&self) -> bool {
+        self.asks_mods && self.base.asks_can_sustain_plant()
     }
     #[inline]
     fn before_may_place_on(

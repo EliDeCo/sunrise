@@ -35,9 +35,14 @@ level.place_block(host, pos, fitted, true)?;
 
 `can_survive` evaluates the supplied state even when it is not placed yet. Block parts answer in
 dispatch order: the first explicit `Some(true)` or `Some(false)` wins, and `None` defers to the next
-part. The block's survival rule runs only when every part defers. Vegetation also asks the soil's
-`can_sustain_plant` hook before the plant's `may_place_on` hook. It answers only survival: it does
-not run `must_survive`, placement-context, obstruction, or permission checks. A client reads its
+part. The block's survival rule runs only when every part defers. Each plant rule NeoForge asks it
+from asks the soil's `can_sustain_plant` hook first (vegetation before the plant's `may_place_on`
+hook); its `facing` is the soil's face the plant is on, `Up` except for cocoa and hanging mangrove
+propagules. The soil's `Some` decides, except that a mushroom's light override tag wins and a
+pitcher crop's lower half in low light needs `Some(true)`. A lit crop whose soil answered `None`,
+and any lit lower pitcher crop, ask again from their inherited vegetation rule, where the second answer
+decides. `can_survive` answers only survival: it does not run `must_survive`,
+placement-context, obstruction, or permission checks. A client reads its
 loaded copy as a prediction. The destination must be in bounds and loaded. `Ok(false)` means the
 read succeeded and the state failed the survival check; an unavailable read returns
 `Err(LevelReadError)` instead.

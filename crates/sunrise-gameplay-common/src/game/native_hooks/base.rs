@@ -1201,12 +1201,7 @@ impl LevelView<'_> {
         inert: &mut bool,
     ) {
         let pos = BlockPos::new(ground_pos.x, ground_pos.y.saturating_add(1), ground_pos.z);
-        let Some(_active) = super::survival_query_guard::enter_part(
-            self.world,
-            pos,
-            state,
-            super::survival_query_guard::PartHook::MayPlaceOn,
-        ) else {
+        let Some(_active) = super::survival_query_guard::enter_part(self.world, pos, state) else {
             return;
         };
         self.fire_may_place_on(dimension, state, ground, ground_pos, may, inert);
@@ -1231,12 +1226,7 @@ impl LevelView<'_> {
         survives: &mut Option<bool>,
         inert: &mut bool,
     ) {
-        let Some(_active) = super::survival_query_guard::enter_part(
-            self.world,
-            pos,
-            state,
-            super::survival_query_guard::PartHook::CanSurvive,
-        ) else {
+        let Some(_active) = super::survival_query_guard::enter_part(self.world, pos, state) else {
             return;
         };
         self.fire_can_survive(dimension, pos, state, survives, inert);
