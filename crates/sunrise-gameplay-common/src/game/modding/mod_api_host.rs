@@ -1682,10 +1682,11 @@ impl<'a: 'b, 'b, T: std::ops::DerefMut<Target = Ticks>> mod_api::LevelWriteHost
     }
 }
 
+// Each side binds its own loaded tags, so a predicting client's level answers from the synced ones.
 super::native_tags::impl_tags!(
     super::GameLevel<'_>,
     level,
-    level.native_authoritative.then_some(level.items),
+    level.tables.tag_items(),
     level
         .native_authoritative
         .then_some(level.biome_keys)
