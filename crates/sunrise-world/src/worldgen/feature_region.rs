@@ -209,6 +209,10 @@ impl<'r, B: TerrainBlockStates> TerrainRegion<'r, B> {
         self.world_seed = Some(seed);
         self
     }
+    /// The level the region was built for, if its generator knows it.
+    pub(super) fn known_level_key(&self) -> Option<sunrise_core::level_key::LevelKey> {
+        self.level_key
+    }
     /// Supply the level being decorated (`WorldGenLevel.getLevel().dimension()`).
     pub fn with_level_key(mut self, level: Option<sunrise_core::level_key::LevelKey>) -> Self {
         self.level_key = level;

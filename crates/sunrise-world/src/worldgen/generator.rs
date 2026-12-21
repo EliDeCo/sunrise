@@ -1977,6 +1977,8 @@ pub(super) struct WorkerState {
     pub(super) monster_room_mobs: super::cave::MonsterRoomMobs,
     /// The level the generator generates, for mod features.
     pub(super) level_key: Option<sunrise_core::level_key::LevelKey>,
+    /// Shared generating-world session ID (`0` when unbound / standalone), read at feature entry.
+    pub(crate) worldgen_session: WorldgenSession,
     /// The world's surface rule compiled once for this worker's chunks: a
     /// `CompiledSurfaceRule` of the pipeline's random.
     surface_rule: Option<Box<dyn Any + Send>>,
@@ -3140,6 +3142,22 @@ pub use queries::{
     BiomeSearch, DecorateStats, JigsawPieces, JigsawQuery, out_from_origin, spiral_around,
 };
 
+/// Shared generating-world session ID (`0` when unbound / standalone), read at feature entry.
+#[derive(Clone, Default)]
+pub struct WorldgenSession(Arc<std::sync::atomic::AtomicU64>);
+
+impl WorldgenSession {
+    /// Bind this generator to the server worldgen publication session `session`.
+    pub fn bind(&self, session: u64) {
+        self.0.store(session, std::sync::atomic::Ordering::Release);
+    }
+    /// Current session ID (`0` when unbound).
+    #[inline]
+    pub fn current(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// A seed-bound generator for one dimension, shareable across worker threads.
 #[derive(Clone)]
 pub struct OverworldGenerator {
@@ -3154,8 +3172,19 @@ pub struct OverworldGenerator {
     /// The level it generates (`WorldGenLevel.getLevel().dimension()`), for its mod features;
     /// `None` for an id that is not a valid level key.
     level_key: Option<sunrise_core::level_key::LevelKey>,
+    /// Shared generating-world session ID (`0` when unbound / standalone).
+    pub(crate) worldgen_session: WorldgenSession,
 }
 impl OverworldGenerator {
+    /// Bind this generator to worldgen publication session `session`.
+    pub fn with_worldgen_session(self, session: u64) -> Self {
+        self.worldgen_session.bind(session);
+        self
+    }
+    /// Shared worldgen session handle for this generator.
+    pub fn worldgen_session(&self) -> &WorldgenSession {
+        &self.worldgen_session
+    }
     /// The level it generates, which its workers' mod features answer `dimension` with.
     pub fn level_key(&self) -> Option<sunrise_core::level_key::LevelKey> {
         self.level_key
@@ -3350,6 +3379,7 @@ impl OverworldGenerator {
             mod_biome_keys: Default::default(),
             monster_room_mobs: Default::default(),
             level_key: None,
+            worldgen_session: WorldgenSession::default(),
         })
     }
     pub fn data(&self) -> &Arc<GeneratorData> {
@@ -3423,6 +3453,7 @@ impl OverworldGenerator {
                 mod_biome_keys: self.mod_biome_keys.clone(),
                 monster_room_mobs: self.monster_room_mobs.clone(),
                 level_key: self.level_key,
+                worldgen_session: self.worldgen_session.clone(),
                 heights: FxHashMap::default(),
                 surface_rule: None,
                 fill_densities: Vec::new(),
@@ -4940,6 +4971,7 @@ mod tests {
             mod_biome_keys: Default::default(),
             monster_room_mobs: Default::default(),
             level_key: None,
+            worldgen_session: WorldgenSession::default(),
         };
         let contents = |chunk: &ProtoChunk| {
             let (x0, z0) = (chunk.position().x * 16, chunk.position().z * 16);
@@ -5011,6 +5043,7 @@ mod tests {
             mod_biome_keys: Default::default(),
             monster_room_mobs: Default::default(),
             level_key: None,
+            worldgen_session: WorldgenSession::default(),
         };
         let barrier = std::sync::Barrier::new(6);
         let pos = ChunkPos::new(11, -11); // ancient city for this seed
@@ -5513,6 +5546,7 @@ mod tests {
             mod_biome_keys: Default::default(),
             monster_room_mobs: Default::default(),
             level_key: None,
+            worldgen_session: WorldgenSession::default(),
             heights: FxHashMap::default(),
             surface_rule: None,
             fill_densities: Vec::new(),

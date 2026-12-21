@@ -264,6 +264,7 @@ impl crate::game::ServerGame<'_> {
         self.sync_timeline_registries();
         self.share_mob_maps(lp);
         self.share_biome_keys(lp);
+        self.bind_opening_worldgen_session(lp);
         self.sync_test_registry_ids();
         // Publish wire snapshots only after every fallible open step succeeded.
         sunrise_sim::datapack_net::serve(self.common.mods.datapack_registries.clone());
@@ -276,6 +277,16 @@ impl crate::game::ServerGame<'_> {
                 .map(|t| Arc::new(t.data_maps.synced_snapshot())),
         );
         Ok(())
+    }
+
+    /// Bind the opening level's terrain generator to the active server worldgen session ID.
+    pub(in crate::game) fn bind_opening_worldgen_session(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+    ) {
+        if let Some(locator) = lp.common.lv.end.locator() {
+            locator.set_worldgen_session(self.server.worldgen_publisher.id());
+        }
     }
 
     /// Publish what gameplay and drawing read of the open world's data-driven registries, from

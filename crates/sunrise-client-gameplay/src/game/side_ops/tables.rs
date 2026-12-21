@@ -37,6 +37,11 @@ impl SideOps for crate::game::client_side::ClientState {
         self.remote.as_ref().is_some_and(|r| r.do_limited_crafting)
     }
     fn side_publish_cauldron_registrations(&self, table: &cauldron_interactions::Table) {}
+    fn side_worldgen_publisher(
+        &self,
+    ) -> Option<&sunrise_gameplay_common::game::native_worldgen_parts::Publisher> {
+        None
+    }
     fn side_remote_enchantments(&self) -> Option<&Arc<Enchantments>> {
         self.remote.as_ref()?.enchantments.as_ref()
     }

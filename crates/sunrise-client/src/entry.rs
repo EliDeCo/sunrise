@@ -207,6 +207,13 @@ pub fn start(
     {
         log::warn!("Native worldgen hooks already installed; keeping the first callbacks");
     }
+    if sunrise_world::native_survival_hooks::install(
+        sunrise_gameplay_common::game::native_worldgen_survive::HOOKS,
+    )
+    .is_err()
+    {
+        log::warn!("Native survival hooks already installed; keeping the first callbacks");
+    }
     if sunrise_items::native_enchantment_hooks::install(
         sunrise_sim::enchantment_levels::get_enchantment_level,
     )

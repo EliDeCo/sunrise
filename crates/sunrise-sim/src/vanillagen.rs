@@ -590,6 +590,10 @@ impl VanillaTerrain {
     pub fn set_biome_keys(&self, keys: &Arc<mod_api::__private::BiomeKeys>) {
         self.generator.mod_biome_keys().publish(Arc::clone(keys));
     }
+    /// Bind this terrain generator to the active server worldgen publication session.
+    pub fn set_worldgen_session(&self, session: u64) {
+        self.generator.worldgen_session().bind(session);
+    }
     /// Reads what generated mobs are finalized with on a thread of its own
     /// (`StructureMobFinalizer::load_behind`).
     pub fn load_structure_mobs_behind(&self) {
