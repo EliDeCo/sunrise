@@ -877,6 +877,7 @@ impl crate::game::ClientGame<'_> {
                 mod_api::HookId::RenderLivingPost,
                 mod_api::HookId::RenderPlayerPre,
                 mod_api::HookId::RenderPlayerPost,
+                mod_api::HookId::RenderNameTagDoRender,
             ]
             .into_iter()
             .any(mod_api::__private::listened);

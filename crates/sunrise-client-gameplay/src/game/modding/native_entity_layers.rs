@@ -1187,9 +1187,10 @@ impl ClientGame<'_> {
             );
             if drew && !stock_out.is_empty() {
                 let base = out.len();
-                out.extend_from_slice(&stock_out);
+                self.admit_stock_redraw(out, &stock_out);
                 if let Some(range) = layer_wings {
-                    wings_range = Some((base + range.start)..(base + range.end));
+                    let cut = |at: usize| (base + at).min(out.len());
+                    wings_range = Some(cut(range.start)..cut(range.end)).filter(|r| !r.is_empty());
                 }
             }
         }

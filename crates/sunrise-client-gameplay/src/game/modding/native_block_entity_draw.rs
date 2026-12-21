@@ -41,6 +41,8 @@ thread_local! {
     /// and its copy in the additive stream), so later draws reserve them
     /// ([`Game::entity_batch_reserved_quads`]).
     static ADDITIVE_QUADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Entities left out whole for want of room on this thread; a draw it grew in is not kept.
+    static LEFT_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The world frame's entity pass is running on this thread ([`AdditivePassRouted`]) and its
     /// geometry stays in the frame's entities, whose [`ADDITIVE_PASS`] quads it moves.
     static ADDITIVE_ROUTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -158,6 +160,11 @@ pub(in crate::game) fn forget_nested_draws_from(len: usize) {
             *start < *end
         });
     });
+}
+
+/// Notes a draw on this thread that left an entity out whole though the batch may have room left.
+pub(in crate::game) fn note_left_out() {
+    LEFT_OUT.set(LEFT_OUT.get().wrapping_add(1));
 }
 
 /// One moved or hidden [`ADDITIVE_PASS`] quad's place among the frame's entities: a quad of no
@@ -2269,6 +2276,8 @@ impl KeptGeometry {
         draw.lit.clear();
         draw.records.clear();
         draw.items.clear();
+        // An entity left out whole leaves room behind, which `has_room` alone does not show.
+        let left_out = LEFT_OUT.get();
         submit(draw);
         let vertices_end = draw.vertices.len();
         // Offsets in the shared scratch draw become local to this block's vertices.
@@ -2300,7 +2309,7 @@ impl KeptGeometry {
         // The scope drops quads only once it is full, so a draw that leaves room dropped none:
         // only a complete extraction is retained. A full one may have been cut short, and a
         // later frame with more room must extract it again.
-        let complete = cpu_complete && items_complete;
+        let complete = cpu_complete && items_complete && LEFT_OUT.get() == left_out;
         let vertices = &mut draw.vertices[start..vertices_end];
         let (spins, lit, crumbled, cached) = if draw.kept && complete && !draw.additive {
             // Keep the intrinsic floors, not the sampled light written into the frame.
@@ -2571,6 +2580,21 @@ impl crate::game::ClientGame<'_> {
             },
             SubmitRules::now,
         )
+    }
+
+    /// Appends a layer's redrawn stock geometry as far as the budget its own quads drew by holds.
+    pub(in crate::game) fn admit_stock_redraw(&self, out: &mut Vec<Vertex>, redrawn: &[Vertex]) {
+        let rules = self.entity_draw_rules();
+        let start = out.len();
+        out.extend_from_slice(redrawn);
+        dropping_additive(out, start, |out| {
+            sunrise_client::gfx::EntityQuadScope::new(
+                out,
+                rules.quad_capacity,
+                rules.reserved_quads,
+            )
+            .truncate_to_budget_since(start);
+        });
     }
 
     /// Device-derived combined entity quad capacity for this frame's renderer.

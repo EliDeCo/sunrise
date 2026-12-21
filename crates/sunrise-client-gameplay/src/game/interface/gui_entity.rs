@@ -13,7 +13,8 @@
 use super::mob_blocks::MobView;
 use super::native_block_entity_draw::{
     ADDITIVE_PASS, BlockEntityDraw, additive_pass_routed, additive_quads_during,
-    count_tagged_quads, nested_draws_mark, record_nested_draw, release_additive, under_rules,
+    count_tagged_quads, nested_draws_mark, note_left_out, record_nested_draw, release_additive,
+    under_rules,
 };
 use super::stock_layer_mask::StockLayerMask;
 use crate::game::ClientGame;
@@ -500,6 +501,7 @@ impl ClientGame<'_> {
             if quads + present > room {
                 draw.vertices_mut().truncate(start);
                 present = 0;
+                note_left_out();
             }
             if present > 0 {
                 draw.begin_additive_pass(present);
@@ -663,6 +665,7 @@ impl ClientGame<'_> {
     ) -> usize {
         let (body, additive) = self.posed_dragon_quads(lp, &preview, existing, f64::from(partial));
         if body.saturating_add(additive.saturating_mul(2)) > room {
+            note_left_out();
             return 0;
         }
         DRAGON_ADDED.with_borrow_mut(|added| {
@@ -2379,6 +2382,25 @@ mod tests {
         }
     }
 
+    /// The snow golem's added layer: the dragon, then, while set, the hidden stock head redrawn.
+    struct DragonThenHead(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl mod_api::EntityRenderLayer for DragonThenHead {
+        fn submit(
+            &self,
+            _: &mod_api::EntityRenderState,
+            _: Option<&dyn mod_api::FrameModel>,
+            draw: &mut dyn mod_api::BlockEntityDrawContext,
+            stock: &mut dyn mod_api::StockLayerDraw,
+        ) -> Result<(), String> {
+            let _ = draw.entity(&GuiEntity::kind(DRAGON));
+            if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+                stock.draw_stock_layer(StockLayer::SnowGolemHead)?;
+            }
+            Ok(())
+        }
+    }
+
     /// The pig's registered renderer: the dragon alone, recording what each call returned.
     struct DragonRenderer(std::sync::Arc<std::sync::Mutex<Vec<Result<(), GuiEntityError>>>>);
 
@@ -2402,6 +2424,8 @@ mod tests {
             std::sync::Arc<dyn mod_api::EntityRenderer>,
             std::sync::Arc<dyn mod_api::EntityRenderLayer>,
         ),
+        /// The snow golem's added layer (`DragonThenHead`).
+        golem: std::sync::Arc<dyn mod_api::EntityRenderLayer>,
         /// The submits of the block entity keeping a dragon, and of the one keeping a zombie.
         kept: [std::sync::Arc<std::sync::atomic::AtomicUsize>; 2],
     }
@@ -2460,6 +2484,9 @@ mod tests {
                     self.pig.1.clone(),
                 )
                 .unwrap();
+            let golem = mod_api::LayerTarget::Entity("minecraft:snow_golem".into());
+            event.layers.add(golem.clone(), self.golem.clone()).unwrap();
+            event.layers.hide(golem, StockLayer::SnowGolemHead).unwrap();
         }
     }
 
@@ -2502,6 +2529,7 @@ mod tests {
         let kept = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
         let pig_dragons = Arc::new(Mutex::new(Vec::new()));
         let pig_layer_calls = Arc::new(AtomicUsize::new(0));
+        let redraw = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
             "nesting",
             Box::new(NestingMod {
@@ -2517,6 +2545,7 @@ mod tests {
                     Arc::new(DragonRenderer(pig_dragons.clone())),
                     Arc::new(MarkLayer(pig_layer_calls.clone())),
                 ),
+                golem: Arc::new(DragonThenHead(redraw.clone())),
                 kept: kept.clone(),
             }),
         )]
@@ -2532,6 +2561,38 @@ mod tests {
                             sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
                         );
                         game.resolve_entity_renderers(lp);
+                        // With room for all but a layer's stock redraw, only the redraw is cut.
+                        {
+                            let _routed =
+                                crate::game::native_block_entity_draw::AdditivePassRouted::enter();
+                            let mut pumpkin = Compound::new();
+                            pumpkin.insert("Pumpkin".into(), Tag::Byte(1));
+                            let golem = GuiEntity::with_data("minecraft:snow_golem", pumpkin);
+                            let tagged = |v: &[Vertex]| {
+                                v.iter().filter(|v| v.layer & ADDITIVE_PASS != 0).count()
+                            };
+                            let (_, bare) = drawn_in_world(game, lp, &golem, Mat4::IDENTITY);
+                            redraw.store(true, Ordering::Relaxed);
+                            let (_, headed) = drawn_in_world(game, lp, &golem, Mat4::IDENTITY);
+                            assert!(headed.len() > bare.len(), "the redrawn head draws");
+                            let room = (bare.len() + tagged(&bare)) / 4;
+                            let most = EntityQuadCapacity::default_device().max_quads();
+                            let mut snug =
+                                crate::game::client_side::native_block_entity_draw::tests::draw()
+                                    .with_quad_budget(
+                                        EntityQuadCapacity::default_device(),
+                                        most - room,
+                                    );
+                            let result = game
+                                .test_with_draw_context(lp, &mut snug, |ctx| ctx.entity(&golem));
+                            assert_eq!(result, Ok(()));
+                            assert!(snug.test_additive(), "the dragon's eyes are held");
+                            assert_eq!(snug.test_vertices().len(), bare.len());
+                            crate::game::native_block_entity_draw::route_additive_pass(
+                                &mut [],
+                                &mut Vec::new(),
+                            );
+                        }
                         // A live dynamic texture, as a mod makes one.
                         let mut render = sunrise_client_render::assets::RenderAssets::unpublished();
                         render.mod_pipelines = Pipelines::load(
@@ -2806,6 +2867,31 @@ mod tests {
                             "the dragon's draw not kept"
                         );
                         assert_eq!(kept[1].load(Ordering::Relaxed), 1, "the zombie's draw kept");
+                        // A dragon left out of a crowded frame is not kept: a roomy one draws it.
+                        {
+                            let _routed =
+                                crate::game::native_block_entity_draw::AdditivePassRouted::enter();
+                            let most = EntityQuadCapacity::default_device().max_quads();
+                            for (reserved, fits) in [(most - 1, false), (0, true)] {
+                                game.client.frame_batch_reserved_quads.set(reserved);
+                                let mut out = Vec::new();
+                                game.mod_block_entity_geometry_with_view(
+                                    lp,
+                                    blocks.iter().take(1).map(|b| (b, true)),
+                                    camera,
+                                    0.0,
+                                    None,
+                                    &mut out,
+                                );
+                                let eyes = out.iter().any(|v| v.layer & ADDITIVE_PASS != 0);
+                                assert_eq!(eyes, fits, "reserved {reserved}");
+                                crate::game::native_block_entity_draw::route_additive_pass(
+                                    &mut out,
+                                    &mut Vec::new(),
+                                );
+                            }
+                        }
+                        assert_eq!(kept[0].load(Ordering::Relaxed), 4, "submitted both frames");
                         mode.store(DRAWS_A_DRAGON, Ordering::Relaxed);
 
                         // The world frame's own entity pass (`entity_geometry`): a client zombie whose
