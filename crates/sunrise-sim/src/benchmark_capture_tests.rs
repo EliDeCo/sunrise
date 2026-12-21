@@ -140,7 +140,7 @@ fn complete_capture_places_sibling_with_matching_disk_and_embedded_reports() {
     assert_eq!(disk.conditions.profiling, expected);
     assert_eq!(embedded.conditions.profiling, expected);
     assert_eq!(outbox.conditions.profiling, expected);
-    assert_eq!(disk.captures, [sibling_name.clone()]);
+    assert_eq!(disk.captures, std::slice::from_ref(&sibling_name));
     assert!(embedded.captures.is_empty());
     assert_eq!(outbox.captures, [sibling_name]);
 }
