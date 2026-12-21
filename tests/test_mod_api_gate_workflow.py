@@ -452,7 +452,8 @@ class ModApiGateCliTests(unittest.TestCase):
                 return 404, [], b"{}"
             return self.start_http(handler)
 
-        env = {**os.environ, "GH_TOKEN": "tok"}
+        env = {k: v for k, v in os.environ.items() if k != "GITHUB_OUTPUT"}
+        env["GH_TOKEN"] = "tok"
         srv = make_srv(self.pr_obj())
         with mock.patch.object(cli, "os", ScopedOs(env)), contextlib.redirect_stdout(io.StringIO()) as out:
             code = cli.main(["resolve-pr", "--repository", REPO, "--pr", PR, "--api-url", srv.url,
@@ -789,7 +790,8 @@ class ModApiGateCliTests(unittest.TestCase):
             (root / "tampered.json").write_bytes(add_bytes + b" ")
             srv = self.start_http(lambda _m, _p, _h, _b, _u: self.json_resp(
                 [review(OWNER_1, "owner1", "APPROVED", head_sha)]))
-            env = {**os.environ, "GH_TOKEN": "tok", "GITHUB_STEP_SUMMARY": str(root / "summary.md")}
+            env = {k: v for k, v in os.environ.items() if k != "GITHUB_OUTPUT"}
+            env.update({"GH_TOKEN": "tok", "GITHUB_STEP_SUMMARY": str(root / "summary.md")})
             base_args = ["check", "--event", "workflow_run", "--base-ref", "dev/26.3", "--pr", PR,
                          "--repo-id", str(REPO_ID), "--base-sha", base_sha, "--head-sha", head_sha,
                          "--repository", REPO, "--api-url", srv.url]
