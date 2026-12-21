@@ -485,6 +485,8 @@ impl crate::game::ClientGame<'_> {
             matches!(entry, RemoteDimensionEntry::Login),
             same,
         );
+        // handleLogin / handleRespawn: the new player exists before any position packet.
+        self.client_publish_local_player();
         // handleLogin / handleRespawn: LocalPlayer.setPortalCooldown, so a
         // player who arrives standing in a portal gets no overlay from it.
         lp.common.pl.portal_player.cooldown = spawn.portal_cooldown;

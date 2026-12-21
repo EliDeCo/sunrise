@@ -206,6 +206,18 @@ fn game_bound_player_can_be_replaced_but_not_revived_after_close() {
 }
 
 #[test]
+fn reconfiguration_clears_the_client_player() {
+    let connection = connection();
+    connection.bind_player(mod_api::__private::game::player_ref(
+        mod_api::WorldEpoch::new(1),
+        mod_api::PlayerRecord::new(1).unwrap(),
+        1,
+    ));
+    connection.begin_configuration();
+    assert!(connection.player().is_none());
+}
+
+#[test]
 fn connection_type_survives_reconfiguration_until_replaced_and_survives_close() {
     let mut manifest = Manifest::builder();
     manifest

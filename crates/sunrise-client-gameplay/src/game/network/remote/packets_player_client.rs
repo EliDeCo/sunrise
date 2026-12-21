@@ -508,7 +508,9 @@ impl crate::game::ClientGame<'_> {
     }
     /// `C::PlayerInfoRemove`: its arms of `apply_packet`, guard and order kept.
     pub(in crate::game) fn apply_player_info_remove_packet(&mut self, p: play::PlayerInfoRemove) {
-        for u in &p.uuids {
+        // `Minecraft.player` outlives its own list entry; login and disconnect retire its record.
+        let own = self.client_own_profile_uuid();
+        for u in p.uuids.iter().filter(|u| Some(**u) != own) {
             self.client.replicas.retire_player_record(*u);
         }
         if let Some(r) = self.client.remote.as_mut() {
@@ -520,7 +522,9 @@ impl crate::game::ClientGame<'_> {
                 r.chat_validators.remove(&u);
                 r.skin_textures.remove(&u);
                 r.listed.remove(&u);
-                r.attachments.remove(&Holder::Player(u));
+                if Some(u) != own {
+                    r.attachments.remove(&Holder::Player(u));
+                }
             }
         }
     }
