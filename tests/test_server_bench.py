@@ -1,16 +1,23 @@
-import unittest
-
-import re
-
+import contextlib
+import io
 import json
+import os
+import re
 import subprocess
 import tempfile
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
-from tools.server_bench import (DONE, PERF, PUMPKIN_READY, RUN_RECORD, TICK_AVERAGE, TICK_PERCENTILES,
-                                apply_spawn_plan, finish_profile, parse_spawn_plan, plan_alternation,
-                                pumpkin_config, report_line, spawn_plan_equal, start_profile, work)
+import tools.server_bench as sb
+from tools.server_bench import (DONE, PERF, PUMPKIN_READY, REPORT_MAX_SECONDS, RUN_RECORD,
+                                STRIPPED_PROFILE_ENV, TICK_AVERAGE, TICK_PERCENTILES,
+                                ProfileSession, apply_spawn_plan, benchmark_server_env,
+                                build_profile_coverage, finish_profile, parse_spawn_plan,
+                                plan_alternation, pumpkin_config, report_line,
+                                sample_server_window, select_bot_window, spawn_plan_equal,
+                                start_profile, work)
 
 
 def run(server, bots, sent, new, waited=0.0, behaviour="mixed"):
@@ -115,36 +122,81 @@ class PumpkinConfigTests(unittest.TestCase):
         self.assertIn('address = "0.0.0.0:19132"\nonline_mode = true', text)
 
 
+class FakeClock:
+    def __init__(self, start=100.0):
+        self.now = float(start)
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += max(0.0, float(seconds))
+
+
 class FakeServer:
     """The console and the log of a server that prints what Sunrise prints."""
 
-    def __init__(self, lines=()):
+    def __init__(self, lines=(), *, directory=None, on_console=None, poll_lines=(), process=None):
         self.typed = []
         self.lines = list(lines)
+        self.directory = Path(directory) if directory is not None else Path('.')
+        self.on_console = on_console
+        self.poll_lines = list(poll_lines)
+        self.process = process
+
+    def count(self):
+        return len(self.lines)
 
     def console(self, line):
         self.typed.append(line)
+        if self.on_console is not None:
+            reply = self.on_console(line)
+            if isinstance(reply, str):
+                self.lines.append(reply)
+            elif reply:
+                self.lines.extend(reply)
 
     def since(self, n):
+        if self.poll_lines:
+            self.lines.append(self.poll_lines.pop(0))
         return self.lines[n:]
 
-    def wait_for(self, pattern, timeout):
-        if not any(re.search(pattern, l) for l in self.lines):
+    def wait_for(self, pattern, timeout, after=0):
+        if not any(re.search(pattern, l) for l in self.lines[after:]):
             raise RuntimeError(f'no {pattern!r} within {timeout} s')
 
 
-STARTED_LINE = '[Server thread/INFO]: Sunrise: capturing to reports/profile-20261108-100211Z.hzperf'
-SAVED_LINE = ('[10:02:11] [Server thread/INFO]: Sunrise: Saved reports/profile-20261108-100211Z.hzperf '
-              '(the file stays on your computer)')
+CAPTURE_PATH = 'reports/profile-20261108-100211Z.hzperf'
+STARTED_LINE = f'[Server thread/INFO]: Sunrise: capturing to {CAPTURE_PATH}'
+SAVED_LINE = f'[10:02:11] [Server thread/INFO]: Sunrise: Saved {CAPTURE_PATH} (the file stays on your computer)'
+STALE_PATH = 'reports/startup-20261108-100000Z.hzperf'
+STALE_STARTED_LINE = f'[Server thread/INFO]: Sunrise: capturing to {STALE_PATH}'
+STALE_SAVED_LINE = f'[10:00:05] [Server thread/INFO]: Sunrise: Saved {STALE_PATH} (the file stays on your computer)'
+
+
+def _bench_args(**overrides):
+    defaults = dict(
+        profile='', seconds=10, warmup=0, join_every=0.0, seed=12345,
+        view_distance=10, simulation_distance=10, ground=False, spread_bots=0,
+        water_stands=0, spawn_plan=None, out=None, nice=0, gamerule='',
+        farm=0, entities='', explore_speed=0, capture=None, connect='127.0.0.1',
+        bots_via='', bots_bin='', heap='4g', pumpkin=None, pumpkin_files=None,
+    )
+    defaults.update(overrides)
+    return SimpleNamespace(**defaults)
+
+
+def _session(capture_path=CAPTURE_PATH, after_start=0, requested_seconds=120,
+             ack_delay_seconds=0.0, capped=False, command='sunrise-report 120'):
+    return ProfileSession(
+        capture_path=capture_path, after_start=after_start,
+        requested_seconds=requested_seconds, ack_delay_seconds=ack_delay_seconds,
+        capped=capped, command=command,
+    )
 
 
 class ServerBenchProfileTests(unittest.TestCase):
     def test_cli_enables_profile_by_default_and_allows_opt_out(self):
-        import contextlib
-        import io
-        from unittest import mock
-        import tools.server_bench as sb
-
         with tempfile.TemporaryDirectory() as folder:
             for flags, expected in (([], ''), (['--no-profile'], None),
                                     (['--profile=--no-samples'], '--no-samples')):
@@ -159,25 +211,34 @@ class ServerBenchProfileTests(unittest.TestCase):
                 self.assertEqual(run.call_args.args[3].profile, expected)
 
     def test_the_report_is_asked_for_the_measure_window_with_the_given_flags(self):
-        for profile, seconds, line in [('', 300, 'sunrise-report 300'),
-                                       ('--no-samples', 120, 'sunrise-report 120 --no-samples'),
-                                       # The game ends a report at 600 s.
-                                       ('', 900, 'sunrise-report 600')]:
-            server = FakeServer([STARTED_LINE])
+        for profile, seconds, line, capped in [
+            ('', 300, 'sunrise-report 300', False),
+            ('--no-samples', 120, 'sunrise-report 120 --no-samples', False),
+            ('', 900, 'sunrise-report 600', True),
+        ]:
+            clock = FakeClock()
+            server = FakeServer(on_console=lambda cmd: STARTED_LINE if cmd.startswith('sunrise-report ') else None)
             args = SimpleNamespace(profile=profile, seconds=seconds)
-            self.assertTrue(start_profile(server, 'sunrise', args))
+            session = start_profile(server, 'sunrise', args, monotonic=clock.monotonic, sleep=clock.sleep)
+            self.assertIsNotNone(session)
             self.assertEqual(server.typed, [line])
             self.assertEqual(report_line(seconds, profile), line)
+            self.assertEqual(session.capture_path, CAPTURE_PATH)
+            self.assertEqual(session.after_start, 1)
+            self.assertEqual(session.requested_seconds, min(seconds, REPORT_MAX_SECONDS))
+            self.assertEqual(session.capped, capped)
+            self.assertEqual(session.command, line)
 
     def test_nothing_is_recorded_with_opt_out_or_on_another_server(self):
         server = FakeServer()
-        self.assertFalse(start_profile(server, 'sunrise', SimpleNamespace(profile=None, seconds=300)))
+        self.assertIsNone(start_profile(server, 'sunrise', SimpleNamespace(profile=None, seconds=300)))
         for kind in ('vanilla', 'paper', 'fabric', 'pumpkin'):
-            self.assertFalse(start_profile(server, kind, SimpleNamespace(profile='', seconds=300)))
+            self.assertIsNone(start_profile(server, kind, SimpleNamespace(profile='', seconds=300)))
         self.assertEqual(server.typed, [])
 
     def test_the_run_record_is_attached_to_the_capture_the_server_saved(self):
-        record = {'server': 'sunrise', 'bots': 25, 'mspt': {'average': 12.4, 'p95': 20.1}}
+        record = {'server': 'sunrise', 'bots': 25, 'mspt': {'average': 12.4, 'p95': 20.1},
+                  'measured_seconds': 120.0, 'measure_window': {'start_unix': 1000.0, 'end_unix': 1120.0, 'seconds': 120.0}}
         calls = []
 
         def attach(argv, **kwargs):
@@ -188,42 +249,281 @@ class ServerBenchProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
             result = dict(record, bots_failed=[{'error': 'connect to 10.0.0.5:25599 refused'}])
-            source = directory / 'reports/profile-20261108-100211Z.hzperf'
+            source = directory / CAPTURE_PATH
             source.parent.mkdir()
             source.write_bytes(b'capture')
             output = directory / 'benchmarks'
-            finish_profile(FakeServer(['starting', SAVED_LINE]), directory, output, result, run=attach)
-            capture = output / result['profile']
+            session = _session(after_start=1, requested_seconds=120)
+            clock = FakeClock()
+            finish_profile(FakeServer(['starting', SAVED_LINE], directory=directory),
+                           session, result, output, 'sunrise-idle-25',
+                           run=attach, monotonic=clock.monotonic, sleep=clock.sleep)
+            capture = output / 'sunrise-idle-25.hzperf'
             self.assertEqual(capture.read_bytes(), b'capture')
         [(argv, body, kwargs)] = calls
         self.assertEqual(argv[:3], [PERF, 'attach', capture])
         self.assertEqual(argv[3:5], ['--name', RUN_RECORD])
-        self.assertEqual(body, dict(record, profile=capture.name))
+        expected = {k: v for k, v in result.items() if k != 'bots_failed'}
+        self.assertEqual(body, expected)
+        self.assertTrue(body['profile_coverage']['complete'])
+        self.assertFalse(body['profile_coverage']['partial'])
+        self.assertTrue(body['profile_coverage']['saved'])
         self.assertTrue(kwargs['check'])
         self.assertEqual(result['profile'], capture.name)
 
     def test_a_server_that_never_saves_leaves_the_run_standing_with_the_reason(self):
         calls = []
-        result = {'server': 'sunrise'}
+        result = {'server': 'sunrise', 'measured_seconds': 60.0}
+        clock = FakeClock()
         with tempfile.TemporaryDirectory() as folder:
-            finish_profile(FakeServer(['starting']), Path(folder), Path(folder), result, run=lambda *a, **k: calls.append(a))
+            session = _session(after_start=1, requested_seconds=60)
+            finish_profile(FakeServer(['starting'], directory=folder), session, result, folder, 'sunrise-idle-1',
+                           run=lambda *a, **k: calls.append(a), timeout=5.0, poll_interval=1.0,
+                           monotonic=clock.monotonic, sleep=clock.sleep)
         self.assertEqual(calls, [])
         self.assertNotIn('profile', result)
-        self.assertIn('Saved', result['profile_error'])
+        self.assertIn(CAPTURE_PATH, result['profile_error'])
+        self.assertFalse(result['profile_coverage']['saved'])
+        self.assertFalse(result['profile_coverage']['complete'])
 
     def test_a_failing_attach_is_noted_and_the_run_stands(self):
         def fails(argv, **kwargs):
             raise subprocess.CalledProcessError(1, argv)
 
-        result = {'server': 'sunrise'}
+        result = {'server': 'sunrise', 'measured_seconds': 120.0}
+        clock = FakeClock()
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
-            source = directory / 'reports/profile-20261108-100211Z.hzperf'
+            source = directory / CAPTURE_PATH
             source.parent.mkdir()
             source.write_bytes(b'capture')
-            finish_profile(FakeServer([SAVED_LINE]), directory, directory, result, run=fails)
+            finish_profile(FakeServer([SAVED_LINE], directory=directory),
+                           _session(after_start=0, requested_seconds=120), result, directory, 'run-1',
+                           run=fails, monotonic=clock.monotonic, sleep=clock.sleep)
             self.assertEqual((directory / result['profile']).read_bytes(), b'capture')
         self.assertIn('profile_error', result)
+        self.assertTrue(result['profile_coverage']['saved'])
+
+    def test_stale_start_and_save_pairs_are_ignored(self):
+        clock = FakeClock()
+        stale_only = FakeServer([STALE_STARTED_LINE, STALE_SAVED_LINE])
+        with self.assertRaisesRegex(RuntimeError, 'no '):
+            start_profile(stale_only, 'sunrise', SimpleNamespace(profile='', seconds=60),
+                          timeout=3.0, poll_interval=1.0, monotonic=clock.monotonic, sleep=clock.sleep)
+
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            (directory / STALE_PATH).parent.mkdir(parents=True)
+            (directory / STALE_PATH).write_bytes(b'stale-capture')
+            (directory / CAPTURE_PATH).write_bytes(b'current-capture')
+            server = FakeServer(
+                [STALE_STARTED_LINE, STALE_SAVED_LINE],
+                directory=directory,
+                on_console=lambda cmd: STARTED_LINE if cmd.startswith('sunrise-report ') else None,
+                poll_lines=[STALE_SAVED_LINE, SAVED_LINE],
+            )
+            session = start_profile(server, 'sunrise', SimpleNamespace(profile='', seconds=60),
+                                    timeout=5.0, poll_interval=1.0, monotonic=clock.monotonic, sleep=clock.sleep)
+            self.assertEqual(session.capture_path, CAPTURE_PATH)
+            self.assertEqual(session.after_start, 3)
+            result = {'server': 'sunrise', 'measured_seconds': 60.0}
+            finish_profile(server, session, result, directory / 'out', 'current',
+                           run=lambda *a, **k: subprocess.CompletedProcess(a[0], 0),
+                           timeout=5.0, poll_interval=1.0, monotonic=clock.monotonic, sleep=clock.sleep)
+            self.assertEqual((directory / 'out' / 'current.hzperf').read_bytes(), b'current-capture')
+            self.assertEqual(result['profile_coverage']['capture_path'], CAPTURE_PATH)
+            self.assertTrue(result['profile_coverage']['complete'])
+
+    def test_start_refusals_and_crash_fail_immediately_past_stale_start(self):
+        cases = [
+            ('[Server thread/INFO]: A performance report is already being recorded', 'refused'),
+            ('[Server thread/INFO]: sunrise-report [SECONDS | stop | status]', 'refused'),
+            ('[Server thread/ERROR]: Sunrise: could not start the performance capture: disk full', 'refused'),
+            ('[Server thread/INFO]: System chat: sunrise-report bad<--[HERE]', 'refused'),
+            ('[Server thread/WARN]: console line refused: bad args', 'refused'),
+            ('[Supervisor/WARN]: The game stopped unexpectedly (exit status: 1); restarting in 2 s', 'crashed'),
+        ]
+        for failure_line, expected in cases:
+            clock = FakeClock()
+            server = FakeServer(
+                [STALE_STARTED_LINE],
+                on_console=lambda cmd, msg=failure_line: msg if cmd.startswith('sunrise-report ') else None,
+            )
+            with self.assertRaisesRegex(RuntimeError, expected):
+                start_profile(server, 'sunrise', SimpleNamespace(profile='', seconds=60),
+                              timeout=10.0, poll_interval=1.0, monotonic=clock.monotonic, sleep=clock.sleep)
+            self.assertEqual(clock.now, 100.0)
+
+    def test_save_failure_fails_immediately_and_omits_profile(self):
+        clock = FakeClock()
+        calls = []
+        result = {'server': 'sunrise', 'measured_seconds': 60.0}
+        with tempfile.TemporaryDirectory() as folder:
+            server = FakeServer(
+                [STARTED_LINE, '[Server thread/ERROR]: Sunrise: could not write the performance capture: no space'],
+                directory=folder,
+            )
+            finish_profile(server, _session(after_start=1, requested_seconds=60), result, folder, 'fail-run',
+                           run=lambda *a, **k: calls.append(a), timeout=30.0, poll_interval=1.0,
+                           monotonic=clock.monotonic, sleep=clock.sleep)
+        self.assertEqual(clock.now, 100.0)
+        self.assertEqual(calls, [])
+        self.assertNotIn('profile', result)
+        self.assertIn('no space', result['profile_error'])
+        self.assertFalse(result['profile_coverage']['saved'])
+        self.assertFalse(result['profile_coverage']['complete'])
+
+    def test_benchmark_server_env_and_run_once_strip_inherited_profile_vars(self):
+        dirty = {key: '1' for key in STRIPPED_PROFILE_ENV}
+        dirty['KEEP_ME'] = 'yes'
+        cleaned = benchmark_server_env(dirty)
+        for key in STRIPPED_PROFILE_ENV:
+            self.assertNotIn(key, cleaned)
+        self.assertEqual(cleaned['KEEP_ME'], 'yes')
+
+        for profile_flag in (None, ''):
+            seen_envs = []
+
+            class StubServer:
+                def __init__(self, command, directory, log_path, env=None):
+                    self.directory = Path(directory)
+                    self.process = SimpleNamespace(pid=42, poll=lambda: None)
+                    seen_envs.append(env)
+
+                def wait_for(self, pattern, timeout, after=0):
+                    return None
+
+                def console(self, line):
+                    return None
+
+                def since(self, n):
+                    return []
+
+                def stop(self):
+                    return None
+
+            with tempfile.TemporaryDirectory() as folder, \
+                    mock.patch.dict(os.environ, {'SUNRISE_TRACE': '1', 'SUNRISE_PROFILE': '1'}, clear=False), \
+                    mock.patch.object(sb, 'server_command', return_value=['true']), \
+                    mock.patch.object(sb, 'Server', StubServer), \
+                    mock.patch.object(sb.lab, 'free_port', return_value=25566), \
+                    mock.patch.object(sb, 'start_profile', return_value=None), \
+                    mock.patch.object(sb, 'sample_server_window', return_value=(10.0, 20.0, [1000], [5.0], [], [], 0)), \
+                    mock.patch.object(sb.time, 'sleep', return_value=None):
+                sb.run_once('sunrise', 0, 'idle', _bench_args(profile=profile_flag), Path(folder))
+            self.assertEqual(len(seen_envs), 1)
+            for key in STRIPPED_PROFILE_ENV:
+                self.assertNotIn(key, seen_envs[0])
+
+    def test_delayed_ack_samples_full_window_and_filters_bot_samples(self):
+        clock = FakeClock(start=50.0)
+        server = FakeServer(
+            poll_lines=['[Server thread/INFO]: loading'] * 25 + [STARTED_LINE],
+            process=SimpleNamespace(pid=99, poll=lambda: None),
+        )
+        session = start_profile(server, 'sunrise', SimpleNamespace(profile='', seconds=10),
+                                timeout=None, poll_interval=1.0, monotonic=clock.monotonic, sleep=clock.sleep)
+        self.assertEqual(session.ack_delay_seconds, 25.0)
+        start, end, rss, cpu, ticks, _, failures = sample_server_window(
+            server, 10, sample_usage=lambda _pid: (2048, clock.monotonic()),
+            query_tick=lambda _srv: {'average': 5.0, 'p50': 4.0, 'p95': 6.0, 'p99': 7.0},
+            interval=1.0, query_interval=5.0, monotonic=clock.monotonic, sleep=clock.sleep,
+        )
+        self.assertEqual(start, 75.0)
+        self.assertEqual(end, 85.0)
+        self.assertEqual(len(rss), 10)
+        self.assertEqual(len(cpu), 10)
+        self.assertEqual(len(ticks), 2)
+        self.assertEqual(failures, 0)
+        measured = [(74.9, {'t': 1}), (75.0, {'t': 2}), (80.0, {'t': 3}), (85.0, {'t': 4}), (85.1, {'t': 5})]
+        self.assertEqual([s['t'] for s in select_bot_window(measured, start, end)], [2, 3, 4])
+
+    def test_over_cap_run_marks_partial_coverage_and_matches_attachment(self):
+        clock = FakeClock(start=100.0)
+        calls = []
+
+        def attach(argv, **kwargs):
+            body = Path(argv[argv.index('--body') + 1])
+            calls.append(json.loads(body.read_text()))
+            return subprocess.CompletedProcess(argv, 0)
+
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            source = directory / CAPTURE_PATH
+            source.parent.mkdir()
+            source.write_bytes(b'capped-capture')
+            server = FakeServer(
+                directory=directory,
+                on_console=lambda cmd: STARTED_LINE if cmd.startswith('sunrise-report ') else None,
+            )
+            session = start_profile(server, 'sunrise', SimpleNamespace(profile='', seconds=900),
+                                    poll_interval=1.0, monotonic=clock.monotonic, sleep=clock.sleep)
+            self.assertEqual(server.typed, ['sunrise-report 600'])
+            self.assertTrue(session.capped)
+            result = {
+                'server': 'sunrise',
+                'profile_recording': True,
+                'profile_seconds': session.requested_seconds,
+                'measured_seconds': 900.0,
+                'profile_coverage': build_profile_coverage(session, 900.0, 2000.0, saved=False),
+            }
+            server.lines.append(SAVED_LINE)
+            finish_profile(server, session, result, directory / 'out', 'capped',
+                           run=attach, monotonic=clock.monotonic, sleep=clock.sleep)
+        cov = result['profile_coverage']
+        self.assertEqual(result['profile_seconds'], 600)
+        self.assertEqual(cov, {
+            'complete': False,
+            'partial': True,
+            'capped': True,
+            'cap_seconds': 600,
+            'requested_seconds': 600,
+            'measured_seconds': 900.0,
+            'start_offset_seconds': 0.0,
+            'end_offset_seconds': 600.0,
+            'covered_seconds': 600.0,
+            'start_unix': 2000.0,
+            'end_unix': 2600.0,
+            'ack_delay_seconds': 0.0,
+            'capture_path': CAPTURE_PATH,
+            'saved': True,
+        })
+        [attached] = calls
+        self.assertEqual(attached['profile_coverage'], cov)
+        self.assertEqual(attached['profile'], 'capped.hzperf')
+
+    def test_farm_does_not_shadow_server_kind(self):
+        typed = []
+        profile_kinds = []
+
+        class StubServer:
+            def __init__(self, command, directory, log_path, env=None):
+                self.directory = Path(directory)
+                self.process = SimpleNamespace(pid=42, poll=lambda: None)
+
+            def wait_for(self, pattern, timeout, after=0):
+                return None
+
+            def console(self, line):
+                typed.append(line)
+
+            def since(self, n):
+                return []
+
+            def stop(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(sb, 'server_command', return_value=['true']), \
+                mock.patch.object(sb, 'Server', StubServer), \
+                mock.patch.object(sb.lab, 'free_port', return_value=25567), \
+                mock.patch.object(sb, 'start_profile', side_effect=lambda _s, k, _a: (profile_kinds.append(k) or None)), \
+                mock.patch.object(sb, 'sample_server_window', return_value=(1.0, 11.0, [1000], [5.0], [], [], 0)), \
+                mock.patch.object(sb.time, 'sleep', return_value=None):
+            sb.run_once('sunrise', 0, 'idle', _bench_args(farm=2), Path(folder))
+        self.assertTrue(any('summon minecraft:cow ' in line for line in typed))
+        self.assertTrue(any('summon minecraft:villager ' in line for line in typed))
+        self.assertEqual(profile_kinds, ['sunrise'])
 
 
 class ScriptedServer:

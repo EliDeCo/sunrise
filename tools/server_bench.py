@@ -74,19 +74,30 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools import lab, runtime, test_rust_parity as base
-
-EXE = '.exe' if os.name == 'nt' else ''
-# Where sunrise-server and sunrise-bots are (the engine is found beside sunrise-server or on the PATH).
-BIN = Path(os.environ.get('SUNRISE_BENCH_BIN', ROOT / 'target/release'))
-
-PERF = BIN / f'sunrise-perf{EXE}'
-# The longest window sunrise-report records.
-REPORT_MAX_SECONDS = 600
-# What a run's record is called inside the capture it is attached to.
-RUN_RECORD = 'server-bench-run'
-# The line the server logs once the capture is on disk.
-PROFILE_STARTED = r"Sunrise: capturing to .*\.hzperf"
-SAVED = re.compile(r'Saved (.+?\.hzperf) \(the file stays')
+from tools.server_bench_profile import (
+    BIN,
+    EXE,
+    PERF,
+    PROFILE_STARTED,
+    PROFILE_SAVE_FAILED,
+    PROFILE_START_FAILED,
+    REPORT_MAX_SECONDS,
+    RUN_RECORD,
+    SAVED,
+    STRIPPED_PROFILE_ENV,
+    SUPERVISOR_CRASHED,
+    ProfileSession,
+    attach_run,
+    benchmark_server_env,
+    build_failed_profile_coverage,
+    build_profile_coverage,
+    finish_profile,
+    report_line,
+    sample_server_window,
+    saved_capture,
+    select_bot_window,
+    start_profile,
+)
 
 PROPERTIES = {
     'level-seed': '12345',
@@ -137,6 +148,7 @@ class Server:
     """A server with its console on stdin and its output collected."""
 
     def __init__(self, command, directory, log_path, env=None):
+        self.directory = Path(directory)
         self.lines = []
         self.lock = threading.Lock()
         self.log = log_path.open('w', encoding='utf-8')
@@ -161,11 +173,11 @@ class Server:
         with self.lock:
             return self.lines[n:]
 
-    def wait_for(self, pattern, timeout):
+    def wait_for(self, pattern, timeout, after=0):
         regex = re.compile(pattern)
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if any(regex.search(l) for l in self.since(0)):
+            if any(regex.search(l) for l in self.since(after)):
                 return
             if self.process.poll() is not None:
                 raise RuntimeError('the server exited:\n' + '\n'.join(self.since(0)[-20:]))
@@ -424,49 +436,6 @@ def server_command(kind, directory, args, properties=PROPERTIES):
     # The same settings, without the web panel.
     toml.write_text(re.sub(r'(?m)^bind = "127\.0\.0\.1:8130"', 'bind = ""', toml.read_text()))
     return [server, '--dir', directory, 'run']
-
-
-def report_line(seconds, extra=''):
-    """The console line that records the measure window; the game ends a report at REPORT_MAX_SECONDS."""
-    return ' '.join(['sunrise-report', str(min(seconds, REPORT_MAX_SECONDS)), *extra.split()])
-
-
-def saved_capture(lines, directory):
-    """The capture the server said it saved (it prints the path from its own folder), or None."""
-    for line in lines:
-        if found := SAVED.search(line):
-            return directory / found.group(1)
-    return None
-
-
-def attach_run(capture, record, directory, run=subprocess.run):
-    """Adds the run's record to the capture as an attachment, with sunrise-perf."""
-    body = directory / 'run-record.json'
-    body.write_text(json.dumps(record))
-    run([PERF, 'attach', capture, '--name', RUN_RECORD, '--body', body], check=True, capture_output=True, text=True)
-
-
-def start_profile(server, kind, args):
-    """Has Sunrise's console record the measure window; true when the server confirms it started."""
-    if args.profile is None or kind != 'sunrise':
-        return False
-    server.console(report_line(args.seconds, args.profile))
-    server.wait_for(PROFILE_STARTED, 10)
-    return True
-
-
-def finish_profile(server, directory, output, result, run=subprocess.run):
-    """Waits for the capture and attaches the run's record to it; a failure is noted, the run stands."""
-    try:
-        server.wait_for(SAVED.pattern, 120)
-        capture = saved_capture(server.since(0), directory)
-        output.mkdir(parents=True, exist_ok=True)
-        destination = output / f"server-{uuid.uuid4().hex}.hzperf"
-        shutil.copyfile(capture, destination)
-        result['profile'] = destination.name
-        attach_run(destination, {k: v for k, v in result.items() if k != 'bots_failed'}, directory, run)
-    except (RuntimeError, subprocess.CalledProcessError, OSError) as e:
-        result['profile_error'] = str(e)
 
 
 def bots_command(args):
@@ -933,10 +902,11 @@ def run_once(kind, bots, behaviour, args, out):
     if args.nice:
         command = ['nice', '-n', str(args.nice), *command]
     started = time.time()
-    server = Server(command, directory, out / f'{name}.log')
+    server = Server(command, directory, out / f'{name}.log', env=benchmark_server_env())
     result = {'server': kind, 'bots': bots, 'behaviour': behaviour, 'profile_recording': False}
     entity_load = args.spread_bots or args.water_stands
     bot_process = None
+    bot_reader = None
     try:
         server.wait_for(PUMPKIN_READY if kind == 'pumpkin' else DONE, 600)
         result['start_seconds'] = round(time.time() - started, 2)
@@ -951,8 +921,8 @@ def run_once(kind, bots, behaviour, args, out):
             # the bots: the mobs a player is not near. Cows and villagers (zombies would burn in daylight), two blocks apart so cramming leaves them be.
             for i in range(args.farm):
                 x, z = 90 + i % 40 * 2, -80 + i // 40 * 2
-                kind = 'minecraft:villager' if i % 2 else 'minecraft:cow'
-                server.console(f'summon {kind} {x} 100 {z} {{PersistenceRequired:1b}}')
+                entity_kind = 'minecraft:villager' if i % 2 else 'minecraft:cow'
+                server.console(f'summon {entity_kind} {x} 100 {z} {{PersistenceRequired:1b}}')
         time.sleep(5)
         report = out / f'{name}-bots.json'
         plan_budget = max(15, math.ceil(len(plan['commands']) / 150) + 10) if plan else 0
@@ -968,8 +938,13 @@ def run_once(kind, bots, behaviour, args, out):
              *(['--height', '0', '--ground'] if args.ground else []),
              *(['--capture', str(args.capture)] if args.capture else [])],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        bot_lines = []
-        threading.Thread(target=lambda: bot_lines.extend(bot_process.stdout), daemon=True).start()
+        bot_lines, bot_lock = [], threading.Lock()
+        def read_bots():
+            for line in bot_process.stdout:
+                with bot_lock:
+                    bot_lines.append((time.monotonic(), line))
+        bot_reader = threading.Thread(target=read_bots, daemon=True)
+        bot_reader.start()
         # All bots in, then the warm-up.
         plan_record = None
         if entity_load:
@@ -988,62 +963,39 @@ def run_once(kind, bots, behaviour, args, out):
                 status_before = entity_load_status(directory)
                 plan_record['active_chunks']['loaded_before_measure'] = status_before.get('chunks')
                 plan_record['active_chunks']['levels_before_measure'] = status_before.get('levels', [])
-            plan_record['capture_boundaries']['gametime_start'] = query_gametime(server)
-            plan_record['capture_boundaries']['wall_start_unix'] = round(time.time(), 3)
         elif args.entities:
             time.sleep(bots * args.join_every)
             populate(server, args.entities, args.seed)
             time.sleep(args.warmup)
         else:
             time.sleep(bots * args.join_every + args.warmup)
-        measure_start = time.time()
+        session = None
+        profile_start_failed = False
         try:
-            result['profile_recording'] = start_profile(server, kind, args)
+            session = start_profile(server, kind, args)
         except (RuntimeError, OSError) as error:
             result['profile_error'] = str(error)
-        if result['profile_recording']:
-            result['profile_seconds'] = min(args.seconds, REPORT_MAX_SECONDS)
-        rss, cpu, ticks = [], [], []
-        load_samples, sample_failures = [], 0
-        _, last_cpu = tree_usage(server.process.pid)
-        last_time = time.time()
-        next_query = time.time()
-        while time.time() - measure_start < args.seconds:
-            time.sleep(1)
-            now = time.time()
-            r, c = tree_usage(server.process.pid)
-            rss.append(r)
-            cpu.append((c - last_cpu) / (now - last_time) * 100)
-            last_cpu, last_time = c, now
-            if now >= next_query:
-                if entity_load:
-                    try:
-                        game = entity_load_status(directory)
-                        if not game:
-                            raise ValueError('no game status sample')
-                    except (subprocess.SubprocessError, OSError, ValueError):
-                        sample_failures += 1
-                    else:
-                        ticks.append(game['mspt'])
-                        load_samples.append({
-                            'seconds': round(now - measure_start, 2),
-                            'tps': game['tps'],
-                            'mspt': game['mspt'],
-                            'levels': game.get('levels', []),
-                            'players': {
-                                p['name']: {
-                                    'ping_ms': p['ping_ms'],
-                                    'position': p['position'],
-                                    'pending_send_bytes': p.get('pending_send_bytes'),
-                                }
-                                for p in game['players']
-                            },
-                        })
-                elif (t := tick_query(server)) is not None:
-                    ticks.append(t)
-                next_query = now + 5
+            profile_start_failed = args.profile is not None and kind == 'sunrise'
+        if session is not None:
+            result['profile_recording'] = True
+            result['profile_seconds'] = session.requested_seconds
         if plan_record is not None:
-            wall_end = time.time()
+            plan_record['capture_boundaries']['gametime_start'] = query_gametime(server)
+        wall_start = time.time()
+        if plan_record is not None:
+            plan_record['capture_boundaries']['wall_start_unix'] = round(wall_start, 3)
+        measure_start, measure_end, rss, cpu, ticks, load_samples, sample_failures = sample_server_window(
+            server, args.seconds, sample_usage=tree_usage, query_tick=tick_query,
+            load_status=(lambda: entity_load_status(directory)) if entity_load else None)
+        wall_end = time.time()
+        measured_seconds = round(measure_end - measure_start, 3)
+        result['measured_seconds'] = measured_seconds
+        result['measure_window'] = {
+            'start_unix': round(wall_start, 3),
+            'end_unix': round(wall_end, 3),
+            'seconds': measured_seconds,
+        }
+        if plan_record is not None:
             gametime_end = query_gametime(server)
             counts_after = query_plan_counts(server, plan['counts_by_type'])
             if counts_after != plan['counts_by_type']:
@@ -1061,21 +1013,24 @@ def run_once(kind, bots, behaviour, args, out):
             bounds_rec['wall_seconds'] = round(wall_end - bounds_rec['wall_start_unix'], 3)
             result['spawn_plan'] = plan_record
         bot_process.wait(timeout=total + 120)
-        time.sleep(0.5)
+        bot_reader.join(timeout=5)
+        with bot_lock:
+            raw_bot_lines = list(bot_lines)
         measured, rest = [], []
-        for line in list(bot_lines):
+        for at, line in raw_bot_lines:
             try:
                 sample = json.loads(line)
             except ValueError:
                 sample = None
             if isinstance(sample, dict) and 't' in sample:
-                measured.append(sample)
+                measured.append((at, sample))
             elif isinstance(sample, dict) and set(sample) == {'spawn'}:
                 # The first bot's spawn position (sunrise-bots prints it for perf_bench --server-bots).
                 continue
             else:
                 rest.append(line)
-        window = [l for l in measured if l['t'] >= measured[-1]['t'] - args.seconds] if measured else []
+        window = select_bot_window(measured, measure_start, measure_end)
+        window_seconds = max(window[-1]['t'] - window[0]['t'], 1) if len(window) > 1 else 1
         summary_text = ''.join(rest)
         summary = json.loads(summary_text) if summary_text.strip() else {}
         report.write_text(json.dumps(summary, indent=2) + '\n')
@@ -1092,9 +1047,10 @@ def run_once(kind, bots, behaviour, args, out):
             'rss_mb': {'mean': mean([r / 1e6 for r in rss]), 'max': round(max(rss) / 1e6, 1) if rss else None},
             'cpu_percent': mean(cpu),
             'chunks_per_second': mean([l['chunks_per_second'] for l in window]),
+            'bot_window_samples': len(window),
             # Over the measured window: different chunks reaching the bots, chunks they had dropped and got
             # again (walking back), and ticks the bots stood still waiting for their own chunk.
-            **({k + '_per_second': round((window[-1][k] - window[0][k]) / max(len(window) - 1, 1), 2)
+            **({k + '_per_second': round((window[-1][k] - window[0][k]) / window_seconds, 2)
                 for k in ('unique', 'forgotten', 'waited_ticks')} if len(window) > 1 else {}),
             'chunks_total': summary.get('chunks'),
             # Per bot over the whole run: every chunk received, the different ones, and those sent again
@@ -1116,15 +1072,26 @@ def run_once(kind, bots, behaviour, args, out):
                 raise RuntimeError('entity load benchmark collected no server status samples')
             result['tps'] = mean([sample['tps'] for sample in load_samples])
             result['entity_load'] = {'samples': load_samples, 'failed_samples': sample_failures}
-        if result['profile_recording']:
+        if session is not None:
+            result['profile_coverage'] = build_profile_coverage(
+                session, measured_seconds, wall_start, saved=False)
             output = args.out.parent if args.out is not None else out
-            finish_profile(server, directory, output, result)
+            finish_profile(server, session, result, output, name)
+        elif profile_start_failed:
+            result['profile_coverage'] = build_failed_profile_coverage(
+                args.seconds, measured_seconds)
     except Exception as e:  # a failed run is reported, and the next one still runs
         result['error'] = str(e)
     finally:
-        if bot_process is not None and bot_process.poll() is None:
-            bot_process.kill()
-            bot_process.wait()
+        if bot_process is not None:
+            if bot_process.poll() is None:
+                bot_process.kill()
+                bot_process.wait()
+            if bot_reader is not None:
+                bot_reader.join(timeout=1)
+            for pipe in (bot_process.stdout, bot_process.stderr):
+                if pipe is not None:
+                    pipe.close()
         server.stop()
     return result
 
