@@ -996,6 +996,9 @@ pub(in crate::game) mod transient_modifier_tests {
 pub(in crate::game) mod item_entity_contents_tests;
 
 #[cfg(test)]
+mod enchantment_predicate_tests;
+
+#[cfg(test)]
 mod equipment_slot_access_tests;
 
 use sunrise_gameplay_common::game::tables::GameItems as _;
