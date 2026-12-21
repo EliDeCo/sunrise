@@ -3,24 +3,24 @@ name: release
 # - nightly: the daily run (daily.yml) calls this when every leg is green, with that commit, and then publishes
 #   whenever a player-facing pull request merged since the published Nightly (no batch-size or age rule); by hand it
 #   defaults to `daily-green` and keeps the batch rules. It refuses any commit but the one `daily-green` points to.
-# - dev: root's dispatch on main or dev/26.3, for that branch's head or an explicit commit on it; it needs only dyna-checks' gate
+# - dev: root's dispatch on main or dev/<target>, for that branch's head or an explicit commit on it; it needs only dyna-checks' gate
 #   (lint, verify, verify-static) passed on that exact commit (pending is not passed). It starts `nightly build`
 #   with kind=dev at once, which builds that commit's SDK and game side by side in one run and publishes the SDK as
-#   sdk-<sha> first (skipped when it exists), then the game as the pre-release dev-<date>-<short> on its own tag:
+#   sdk-<sha> first (skipped when it exists), then the game as the pre-release dev-[<target>-]<date>-<short> on its own tag:
 #   never the `nightly` tag or channel, never `daily-green`, no daily tests.
 # tools/release_train.py decides (`--channel`): a Nightly when a pull request merged since the published Nightly
 # changed what players run (and the batch rules below), and `nightly build` (nightly-build.yml) builds, signs and
-# publishes it under the `nightly` tag and channel. RELEASES_PAUSED=1 (repository variable) stops it; so does an
+# publishes it under the `nightly` (or `nightly-<target>`) tag and channel. RELEASES_PAUSED=1 (repository variable) stops it; so does an
 # open issue labelled release-blocker, forced runs too (nightly-build.yml checks again before publishing). One
 # Nightly build at a time, at most 12 a day (release-now and force=true pass the cap). No `vX.Y.Z` game release is
-# made any more. Only a run on main (or dev/26.3 for Dev, nightly/26.3 for a nightly) with dry_run false publishes; a Dev dry run
+# made any more. Only a run on main (or dev/<target> for Dev, nightly/<target> for a nightly) with dry_run false publishes; a Dev dry run
 # builds the SDK and the game (a `nightly build` dry run, throwaway key) and publishes nothing.
-# Once nightly/26.3 exists a nightly builds its head there; a stable release is `nightly build` kind=stable (docs/release-flow.md).
+# A nightly builds nightly/<target>'s head; a stable release is `nightly build` kind=stable (docs/release-flow.md).
 #   gh workflow run release --ref <branch> -f kind=nightly            # dry run: checks and decides, starts nothing
-#   gh workflow run release -f kind=nightly -f dry_run=false          # on main: the Nightly of daily-green
+#   gh workflow run release -f kind=nightly -f dry_run=false          # on main: the Nightly of nightly/<target>
 #   gh workflow run release -f kind=nightly -f dry_run=false -f commit=<sha> -f exception="owner <date>: <why>"
 #                                                                     # only with the owner's one-time grant
-#   gh workflow run release --ref <branch> -f kind=dev -f dry_run=false  # on main or dev/26.3: a Dev build of its head
+#   gh workflow run release --ref <branch> -f kind=dev -f dry_run=false  # on main or dev/<target>: a Dev build of its head
 on:
   workflow_call:
     inputs:
@@ -47,12 +47,12 @@ on:
   workflow_dispatch:
     inputs:
       kind:
-        description: dev (main or dev/26.3 head, gate green) or nightly (the daily-green commit only)
+        description: dev (main or dev/<target> head, gate green) or nightly (nightly/<target> head)
         type: choice
         options: [dev, nightly]
         default: dev
       commit:
-        description: The commit to build (default main or dev/26.3 head for Dev, daily-green for a nightly)
+        description: The commit to build (default main or dev/<target> head for Dev, nightly/<target> head for a nightly)
         type: string
         default: ''
       dry_run:
@@ -78,12 +78,11 @@ permissions:
   # dyna-checks' gate jobs and the nightly build runs (decide).
   actions: read
 concurrency:
-  # One release at a time. A dry run publishes nothing, so it can't race a real release: it gets a group of its own.
-  # In the shared group, a release queued behind it replaced it as the pending run and GitHub cancelled it (#2779's
-  # dry run, 2026-10-27).
-  # Dev builds queue among themselves, never ahead of or behind a nightly.
-  group: game-release${{ inputs.kind == 'dev' && '-dev' || '' }}${{ (inputs.dry_run || !(inputs.kind == 'dev' && contains(fromJSON('["refs/heads/main", "refs/heads/dev/26.3"]'), github.ref) || inputs.kind == 'nightly' && contains(fromJSON('["refs/heads/main", "refs/heads/nightly/26.3"]'), github.ref))) && '-dry-run' || '' }}
+  # Isolate dry runs and unauthorized refs/repos/events per run_id, and scope real runs per ref.
+  group: >-
+    ${{ (format('{0}', inputs.dry_run) != 'false' || github.repository != 'sunrise-org/sunrise' || !(github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') || !((inputs.kind == 'dev' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/'))) || (inputs.kind == 'nightly' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/nightly/'))))) && format('game-release-{0}-dry-run-{1}', inputs.kind, github.run_id) || format('game-release-{0}-{1}', inputs.kind, github.ref) }}
   cancel-in-progress: false
+  queue: max
 jobs:
   decide:
     # Every job waits for this one: on Dyna's small runner while the repository's switch is on, as nightly-build.yml's
@@ -101,6 +100,9 @@ jobs:
       branch: ${{ steps.decide.outputs.branch }}
       tag: ${{ steps.decide.outputs.tag }}
       urgent: ${{ steps.decide.outputs.urgent }}
+      target: ${{ steps.mode.outputs.target }}
+      nightly_branch: ${{ steps.mode.outputs.nightly_branch }}
+      dev_branch: ${{ steps.mode.outputs.dev_branch }}
       # Exactly authorize's `publish`; every write reads it, so a missing output starts and publishes nothing.
       publish: ${{ steps.mode.outputs.publish }}
       dry_run: ${{ steps.mode.outputs.publish == 'true' && 'false' || 'true' }}
@@ -113,20 +115,22 @@ jobs:
         env:
           KIND: ${{ inputs.kind }}
           DRY_INPUT: ${{ inputs.dry_run }}
+          VERSIONED_26_3_TAGS: ${{ vars.VERSIONED_26_3_TAGS }}
         run: python3 tools/release_train.py authorize --publish-kind "$KIND" --dry-run "$DRY_INPUT"
       - id: decide
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
+          VERSIONED_26_3_TAGS: ${{ vars.VERSIONED_26_3_TAGS }}
           KIND: ${{ inputs.kind }}
-          # Empty: daily-green for a nightly, the publishing branch's head (main or dev/26.3) for Dev (release_train.py --channel).
+          # Empty: nightly/<target> head for a nightly, the publishing branch's head (main or dev/<target>) for Dev.
           HEAD_SHA: ${{ inputs.commit }}
           FORCE: ${{ inputs.force && 'yes' || '' }}
           DAILY: ${{ inputs.daily && 'yes' || '' }}
           EXCEPTION: ${{ inputs.exception }}
           DAILY_RUN: ${{ inputs.daily_run }}
-          # A publishing run (not a dry run, on main, dev/26.3, or nightly/26.3) runs its commit's gate again if the next push cancelled it.
+          # A publishing run (not a dry run, on main, dev/<target>, or nightly/<target>) reruns a cancelled gate.
           GATE_RERUN: ${{ steps.mode.outputs.publish == 'true' && '1' || '' }}
           # A publishing run's ref, which must publish this kind (release_train.py PUBLISHES).
           REF: ${{ steps.mode.outputs.publish == 'true' && github.ref || '' }}
@@ -141,37 +145,61 @@ jobs:
     if: inputs.kind == 'nightly' && needs.decide.outputs.release == 'true' && needs.decide.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: ${{ needs.decide.outputs.publish == 'true' && format('game-release-nightly-dispatch-{0}', needs.decide.outputs.target) || format('game-release-dry-run-{0}', github.run_id) }}
+      cancel-in-progress: false
+      queue: max
     permissions:
-      contents: read  # compare exception commits against nightly/26.3
+      contents: read  # compare exception commits against nightly/<target> and verify origin/main target
       actions: write  # starts `nightly build`
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ needs.decide.outputs.head }}
+          TARGET: ${{ needs.decide.outputs.target }}
+          NIGHTLY_BRANCH: ${{ needs.decide.outputs.nightly_branch }}
           FORCE: ${{ inputs.force && 'true' || 'false' }}
           URGENT: ${{ needs.decide.outputs.urgent }}
           EXCEPTION: ${{ inputs.exception }}
           DAILY_RUN: ${{ inputs.daily_run }}
         run: |
-          # On nightly/26.3 once an owner created it, its own workflow copy; on main before or for an exception
-          # commit that is not on nightly/26.3 (aligns with nightly-build.yml's attach_ref). A failed lookup stops.
-          refs=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/nightly/26.3) \
-            || { echo "::error::could not look nightly/26.3 up"; exit 1; }
-          # The returned name, exactly: a pattern also matches a longer ref ending in it.
-          nightly_sha=$(awk '$2 == "refs/heads/nightly/26.3" { print $1; exit }' <<< "$refs")
-          ref=main
-          if [[ -n "$nightly_sha" ]]; then
-            if python3 -c 'import os, sys; sys.exit(0 if not os.environ.get("EXCEPTION", "").strip() else 1)' || [[ "$HEAD_SHA" == "$nightly_sha" ]]; then
-              ref=nightly/26.3
-            else
-              status=$(gh api "repos/$GITHUB_REPOSITORY/compare/${nightly_sha}...${HEAD_SHA}" --jq '.status') \
-                || { echo "::error::could not compare $HEAD_SHA against nightly/26.3 ($nightly_sha)"; exit 1; }
-              case "$status" in
-                behind|identical) ref=nightly/26.3 ;;
-                ahead|diverged) ref=main ;;
-                *) echo "::error::unexpected compare status for $HEAD_SHA against nightly/26.3 ($nightly_sha): ${status:-<empty>}"; exit 1 ;;
-              esac
-            fi
+          set -euo pipefail
+          [[ -n "${TARGET:-}" && -n "${NIGHTLY_BRANCH:-}" ]] \
+            || { echo "::error::missing target or nightly_branch output from decide"; exit 1; }
+          refs=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" "refs/heads/$NIGHTLY_BRANCH") \
+            || { echo "::error::could not look $NIGHTLY_BRANCH up"; exit 1; }
+          nightly_sha=$(awk -v r="refs/heads/$NIGHTLY_BRANCH" '$2 == r { print $1; exit }' <<< "$refs")
+          if [[ -z "$nightly_sha" ]]; then
+            echo "::error::refs/heads/$NIGHTLY_BRANCH does not exist on origin; cut $NIGHTLY_BRANCH before publishing Nightlies for $TARGET"
+            exit 1
+          fi
+          if python3 -c 'import os, sys; sys.exit(0 if not os.environ.get("EXCEPTION", "").strip() else 1)' || [[ "$HEAD_SHA" == "$nightly_sha" ]]; then
+            ref=$NIGHTLY_BRANCH
+          else
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/${nightly_sha}...${HEAD_SHA}" --jq '.status') \
+              || { echo "::error::could not compare $HEAD_SHA against $NIGHTLY_BRANCH ($nightly_sha)"; exit 1; }
+            case "$status" in
+              behind|identical) ref=$NIGHTLY_BRANCH ;;
+              ahead|diverged)
+                main_refs=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main) \
+                  || { echo "::error::could not look main up"; exit 1; }
+                main_sha=$(awk '$2 == "refs/heads/main" { print $1; exit }' <<< "$main_refs")
+                [[ -n "$main_sha" ]] || { echo "::error::refs/heads/main does not exist on origin"; exit 1; }
+                if [[ "$HEAD_SHA" != "$main_sha" ]]; then
+                  main_status=$(gh api "repos/$GITHUB_REPOSITORY/compare/${main_sha}...${HEAD_SHA}" --jq '.status') \
+                    || { echo "::error::could not compare $HEAD_SHA against main ($main_sha)"; exit 1; }
+                  case "$main_status" in
+                    behind|identical) ;;
+                    *) echo "::error::exception commit $HEAD_SHA is not on main (compare status: ${main_status:-<empty>})"; exit 1 ;;
+                  esac
+                fi
+                gh api -H "Accept: application/vnd.github.raw+json" \
+                  "repos/$GITHUB_REPOSITORY/contents/crates/sunrise-core/src/version.rs?ref=$main_sha" \
+                  | python3 -c 'import os, re, sys; m = re.search(r"^pub const VERSION_ID: [^=]+= \"([^\"]+)\";$", sys.stdin.read(), re.M); got = m.group(1) if m else "<missing>"; want = os.environ["TARGET"]; sys.exit(0 if got == want else f"::error::origin/main VERSION_ID is {got}, expected {want}")'
+                ref=main
+                ;;
+              *) echo "::error::unexpected compare status for $HEAD_SHA against $NIGHTLY_BRANCH ($nightly_sha): ${status:-<empty>}"; exit 1 ;;
+            esac
           fi
           gh workflow run nightly-build.yml --repo "$GITHUB_REPOSITORY" --ref "$ref" -f base="$HEAD_SHA" -f force="$FORCE" -f urgent="$URGENT" \
             -f exception="$EXCEPTION" -f daily_run="$DAILY_RUN"
@@ -185,20 +213,37 @@ jobs:
     # The whole Dev build waits for this dispatch (4m51 queued on GitHub's runners in the Dev release of 2026-11-25).
     runs-on: ${{ vars.DYNA_CI_SELF_HOSTED == 'true' && 'dyna-small' || 'ubuntu-latest' }}
     timeout-minutes: 5
+    concurrency:
+      group: ${{ needs.decide.outputs.publish == 'true' && format('game-release-dev-dispatch-{0}', needs.decide.outputs.target) || format('game-release-dry-run-{0}', github.run_id) }}
+      cancel-in-progress: false
+      queue: max
     permissions:
+      contents: read  # verify dev/<target> exists on origin when publishing
       actions: write  # starts `nightly build`
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ needs.decide.outputs.head }}
           BRANCH: ${{ needs.decide.outputs.branch }}
+          DEV_BRANCH: ${{ needs.decide.outputs.dev_branch }}
           TAG: ${{ needs.decide.outputs.tag }}
           DRY_RUN: ${{ needs.decide.outputs.dry_run }}
+          PUBLISH: ${{ needs.decide.outputs.publish }}
         run: |
-          case "${BRANCH:-}" in
-            main|dev/26.3) ref="$BRANCH" ;;
-            *) echo "::error::missing or unexpected dev branch output from decide: ${BRANCH:-<empty>}"; exit 1 ;;
-          esac
+          set -euo pipefail
+          [[ -n "${DEV_BRANCH:-}" ]] || { echo "::error::missing dev_branch output from decide"; exit 1; }
+          if [[ "${BRANCH:-}" == main || "${BRANCH:-}" == "$DEV_BRANCH" ]]; then
+            ref="$BRANCH"
+          else
+            echo "::error::missing or unexpected dev branch output from decide: ${BRANCH:-<empty>} (expected main or $DEV_BRANCH)"
+            exit 1
+          fi
+          if [[ "${PUBLISH:-}" == true ]]; then
+            refs=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" "refs/heads/$DEV_BRANCH") \
+              || { echo "::error::could not look $DEV_BRANCH up"; exit 1; }
+            dev_sha=$(awk -v r="refs/heads/$DEV_BRANCH" '$2 == r { print $1; exit }' <<< "$refs")
+            [[ -n "$dev_sha" ]] || { echo "::error::refs/heads/$DEV_BRANCH does not exist on origin; cut $DEV_BRANCH before publishing"; exit 1; }
+          fi
           gh workflow run nightly-build.yml --repo "$GITHUB_REPOSITORY" --ref "$ref" -f kind=dev -f base="$HEAD_SHA" \
             -f dry_run="$DRY_RUN"
           if [ "$DRY_RUN" = true ]; then

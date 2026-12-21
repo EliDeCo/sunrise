@@ -50,12 +50,17 @@ jobs:
     outputs:
       publish: ${{ steps.check.outputs.publish }}
       branch: ${{ steps.check.outputs.branch }}
+      target: ${{ steps.check.outputs.target }}
+      sign_for: ${{ steps.check.outputs.sign_for }}
+      also_for: ${{ steps.check.outputs.also_for }}
       attach_game: ${{ steps.check.outputs.attach_game }}
       expected_build: ${{ steps.check.outputs.expected_build }}
     steps:
       - uses: actions/checkout@v7
         with:
-          sparse-checkout: tools/release_train.py
+          sparse-checkout: |
+            tools/release_train.py
+            crates/sunrise-core/src/version.rs
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - id: check
@@ -66,6 +71,7 @@ jobs:
           VERSION: ${{ inputs.version }}
           DATE: ${{ inputs.date }}
           SHORT: ${{ inputs.short }}
+          VERSIONED_26_3_TAGS: ${{ vars.VERSIONED_26_3_TAGS }}
         run: |
           set -euo pipefail
           case "$KIND" in
@@ -73,46 +79,45 @@ jobs:
             dev|nightly|stable) PUBLISH_KIND=$KIND ;;
             *) echo "::error::unsupported kind=$KIND"; exit 1 ;;
           esac
-          GITHUB_OUTPUT="$RUNNER_TEMP/auth.out" python3 tools/release_train.py authorize --publish-kind "$PUBLISH_KIND" --dry-run false
-          if ! grep -qx 'publish=true' "$RUNNER_TEMP/auth.out"; then
-            echo "::error::refused: $GITHUB_REF is not authorized for macos-attach kind=$KIND"
-            exit 1
-          fi
+          rm -f "$RUNNER_TEMP/auth.out" "$RUNNER_TEMP/tag.out"
+          GITHUB_OUTPUT="$RUNNER_TEMP/auth.out" python3 tools/release_train.py authorize \
+            --publish-kind "$PUBLISH_KIND" --dry-run false --require-publish
+          target=$(awk -F= '$1 == "target" { print $2; exit }' "$RUNNER_TEMP/auth.out")
+          branch=$(awk -F= '$1 == "branch" { print $2; exit }' "$RUNNER_TEMP/auth.out")
+          [[ -n "$target" && -n "$branch" ]] || { echo "::error::authorize did not output target and branch"; exit 1; }
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be a 40-char lowercase SHA"; exit 1; }
-          branch=${GITHUB_REF#refs/heads/}
-          [[ "$branch" != "$GITHUB_REF" && -n "$branch" ]] || { echo "::error::expected a branch ref, got $GITHUB_REF"; exit 1; }
           if [[ "$KIND" == sdk-only ]]; then
             [[ -z "$RELEASE_TAG" ]] || { echo "::error::release_tag must be empty for kind=sdk-only"; exit 1; }
             attach_game=false
+            sign_for=""
+            also_for=""
             expected_build=""
           else
             [[ -n "$RELEASE_TAG" ]] || { echo "::error::release_tag is required for kind=$KIND"; exit 1; }
+            if [[ -n "$SHORT" && "$SHORT" != "${COMMIT:0:7}" ]]; then
+              echo "::error::short must equal ${COMMIT:0:7}, got $SHORT"
+              exit 1
+            fi
+            if [[ "$KIND" == stable && "$VERSION" != "$RELEASE_TAG" ]]; then
+              echo "::error::version must equal release_tag for stable"
+              exit 1
+            fi
             attach_game=true
-            case "$KIND" in
-              dev)
-                [[ "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "::error::invalid date for dev: $DATE"; exit 1; }
-                [[ "$SHORT" == "${COMMIT:0:7}" ]] || { echo "::error::short must equal ${COMMIT:0:7}, got $SHORT"; exit 1; }
-                [[ "$RELEASE_TAG" =~ ^dev-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{7}$ && "$RELEASE_TAG" == "dev-$DATE-$SHORT" ]] \
-                  || { echo "::error::invalid release_tag for dev: $RELEASE_TAG"; exit 1; }
-                expected_build="${KIND}-${DATE}-${SHORT}"
-                ;;
-              nightly)
-                [[ "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "::error::invalid date for nightly: $DATE"; exit 1; }
-                [[ "$SHORT" == "${COMMIT:0:7}" ]] || { echo "::error::short must equal ${COMMIT:0:7}, got $SHORT"; exit 1; }
-                [[ "$RELEASE_TAG" == nightly ]] || { echo "::error::invalid release_tag for nightly: $RELEASE_TAG"; exit 1; }
-                expected_build="${KIND}-${DATE}-${SHORT}"
-                ;;
-              stable)
-                [[ "$RELEASE_TAG" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
-                  || { echo "::error::invalid release_tag for stable: $RELEASE_TAG"; exit 1; }
-                [[ "$VERSION" == "$RELEASE_TAG" ]] || { echo "::error::version must equal release_tag for stable"; exit 1; }
-                expected_build="$RELEASE_TAG"
-                ;;
-            esac
+            GITHUB_OUTPUT="$RUNNER_TEMP/tag.out" python3 tools/release_train.py parse-release-tag \
+              --publish-kind "$KIND" --tag "$RELEASE_TAG" --target "$target" \
+              --date "$DATE" --short "${COMMIT:0:7}" --commit "$COMMIT" --version "$VERSION"
+            sign_for=$(awk -F= '$1 == "sign_for" { print $2; exit }' "$RUNNER_TEMP/tag.out")
+            also_for=$(awk -F= '$1 == "also_for" { print $2; exit }' "$RUNNER_TEMP/tag.out")
+            expected_build=$(awk -F= '$1 == "expected_build" { print $2; exit }' "$RUNNER_TEMP/tag.out")
+            [[ -n "$sign_for" && -n "$also_for" && -n "$expected_build" ]] \
+              || { echo "::error::parse-release-tag returned incomplete outputs for $RELEASE_TAG"; exit 1; }
           fi
           {
             echo "publish=true"
             echo "branch=$branch"
+            echo "target=$target"
+            echo "sign_for=$sign_for"
+            echo "also_for=$also_for"
             echo "attach_game=$attach_game"
             echo "expected_build=$expected_build"
           } >> "$GITHUB_OUTPUT"
@@ -145,9 +150,10 @@ jobs:
           TAG: ${{ inputs.release_tag }}
           COMMIT: ${{ inputs.commit }}
           KIND: ${{ inputs.kind }}
+          DATE: ${{ inputs.date }}
+          TARGET: ${{ needs.authorize.outputs.target }}
           EXPECTED_BUILD: ${{ needs.authorize.outputs.expected_build }}
-          SIGN_FOR: ${{ inputs.kind == 'stable' && inputs.release_tag || inputs.kind }}
-          ALSO_FOR: ${{ inputs.kind == 'stable' && inputs.release_tag || format('{0}-{1}-{2}', inputs.kind, inputs.date, inputs.short) }}
+          SIGN_FOR: ${{ needs.authorize.outputs.sign_for }}
           RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
         run: |
           set -euo pipefail
@@ -189,6 +195,12 @@ jobs:
             --only sunrise-release.json --only sunrise-linux-x86_64.tar.gz --publishing > /dev/null
           got_commit=$(jq -r '.commit // empty' "$RUNNER_TEMP/linux-pkg/sunrise-release.json")
           got_build=$(jq -r '.build // empty' "$RUNNER_TEMP/linux-pkg/sunrise-release.json")
+          got_version_id=$(jq -r '.version_id // empty' "$RUNNER_TEMP/linux-pkg/sunrise-release.json")
+          got_channel=$(jq -r '.channel // empty' "$RUNNER_TEMP/linux-pkg/sunrise-release.json")
+          if [[ "$got_channel" != "$KIND" || "$got_version_id" != "$TARGET" ]]; then
+            echo "::error::$TAG sunrise-release.json has channel=${got_channel:-<missing>} version_id=${got_version_id:-<missing>}, expected channel=$KIND version_id=$TARGET"
+            exit 1
+          fi
           if [[ "$got_commit" != "$COMMIT" || "$got_build" != "$EXPECTED_BUILD" ]]; then
             if [[ "$KIND" == nightly ]]; then
               echo "::warning::$TAG rotated to commit ${got_commit:-<missing>} build ${got_build:-<missing>} before macOS build; skipping game attach for $COMMIT ($EXPECTED_BUILD)"
@@ -198,12 +210,30 @@ jobs:
             echo "::error::$TAG is at commit ${got_commit:-<missing>} build ${got_build:-<missing>}, expected $COMMIT ($EXPECTED_BUILD)"
             exit 1
           fi
+          if [[ "$KIND" == stable ]]; then
+            derived_date="$DATE"
+          else
+            [[ "$got_build" =~ -([0-9]{4}-[0-9]{2}-[0-9]{2})-[0-9a-f]{7,40}$ ]] \
+              || { echo "::error::cannot derive date from sunrise-release.json build: ${got_build:-<missing>}"; exit 1; }
+            derived_date=${BASH_REMATCH[1]}
+          fi
+          rm -f "$RUNNER_TEMP/parsed-tag.out"
+          GITHUB_OUTPUT="$RUNNER_TEMP/parsed-tag.out" python3 tools/ci/nightly.py parse-release-tag \
+            --kind "$KIND" --tag "$TAG" --target "$TARGET" \
+            --date "$derived_date" --short "${COMMIT:0:7}" --commit "$COMMIT" > /dev/null
+          sign_for=$(awk -F= '$1 == "sign_for" { print $2; exit }' "$RUNNER_TEMP/parsed-tag.out")
+          also_for=$(awk -F= '$1 == "also_for" { print $2; exit }' "$RUNNER_TEMP/parsed-tag.out")
+          expected_build=$(awk -F= '$1 == "expected_build" { print $2; exit }' "$RUNNER_TEMP/parsed-tag.out")
+          if [[ "$got_build" != "$expected_build" || "$sign_for" != "$SIGN_FOR" ]]; then
+            echo "::error::$TAG sunrise-release.json build ${got_build:-<missing>} does not match expected ${expected_build:-<missing>} (sign_for ${sign_for:-<missing>})"
+            exit 1
+          fi
           if [[ -f "$RUNNER_TEMP/attach-recovery.json" ]]; then
             cp "$RUNNER_TEMP/attach-recovery.json" "$RUNNER_TEMP/linux-pkg/sunrise-attach-recovery.json"
           fi
           python3 tools/ci/nightly.py recover-release "$RUNNER_TEMP/linux-pkg" \
             --release-id "$release_id" --tag "$TAG" \
-            --sign-for "$SIGN_FOR" --also-for "$ALSO_FOR" \
+            --sign-for "$sign_for" --also-for "$also_for" \
             --only sunrise-release.json --only sunrise-linux-x86_64.tar.gz --publishing > /dev/null
           tar xzf "$RUNNER_TEMP/linux-pkg/sunrise-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/linux-pkg"
           cp -a "$RUNNER_TEMP/linux-pkg/sunrise-linux-x86_64/exporters/." exporters/
@@ -257,8 +287,8 @@ jobs:
           python-version: '3.13'
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: macos-attach-game
-          save-if: ${{ needs.authorize.outputs.branch == 'main' }}
+          shared-key: macos-attach-game-${{ needs.authorize.outputs.target }}
+          save-if: ${{ needs.authorize.outputs.branch != '' }}
       - name: Build official game and tools for macOS arm64
         run: |
           cargo build --release --locked --timings --target "$TARGET" \
@@ -428,6 +458,7 @@ jobs:
       COMMIT: ${{ inputs.commit }}
       TAG: sdk-${{ inputs.commit }}
       BRANCH: ${{ needs.authorize.outputs.branch }}
+      TARGET: ${{ needs.authorize.outputs.target }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -456,6 +487,7 @@ jobs:
           git -C workflow-tools fetch -q --no-tags --filter=blob:none origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
           git -C workflow-tools merge-base --is-ancestor "$COMMIT" "refs/remotes/origin/$BRANCH" \
             || { echo "::error::$COMMIT is not on $BRANCH in workflow-tools"; exit 1; }
+          python3 -c 'import os, sys; from pathlib import Path; sys.path.insert(0, "workflow-tools"); from tools import release_train as t; t.ROOT = Path(".").resolve(); t.assert_commit_version(os.environ["COMMIT"], os.environ["TARGET"])'
       - uses: actions/download-artifact@v8
         with:
           name: sdk-existing-snapshot
@@ -476,7 +508,7 @@ jobs:
           bash workflow-tools/tools/ci/rustup_install.sh --profile minimal
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: sdk-publish
+          shared-key: sdk-publish-${{ needs.authorize.outputs.target }}
           save-if: false
       - name: Merge macOS SDK archives and build sdk.json
         env:
@@ -506,6 +538,10 @@ jobs:
           python3 tools/prebuilt_game.py index dist
           mv dist/sdk.json generated-sdk.json
           python3 workflow-tools/tools/ci/nightly.py merge-macos-index "$COMMIT" existing/sdk.json generated-sdk.json dist/sdk.json
+          for idx in existing/sdk.json dist/sdk.json; do
+            sdk_game=$(jq -r '.build.game // empty' "$idx")
+            [[ "$sdk_game" == "$TARGET" ]] || { echo "::error::$idx build.game is ${sdk_game:-<missing>}, expected $TARGET"; exit 1; }
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: macos-sdk-staged
@@ -522,14 +558,16 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: macos-attach-sdk-${{ inputs.commit }}
+      group: sdk-release-write-${{ inputs.commit }}
       cancel-in-progress: false
+      queue: max
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       COMMIT: ${{ inputs.commit }}
       TAG: sdk-${{ inputs.commit }}
       BRANCH: ${{ needs.authorize.outputs.branch }}
+      TARGET: ${{ needs.authorize.outputs.target }}
       RELEASE_ID: ${{ needs.fetch-sdk-existing.outputs.release_id }}
       RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
     steps:
@@ -550,6 +588,9 @@ jobs:
           git fetch -q --no-tags --filter=blob:none origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
           git merge-base --is-ancestor "$COMMIT" "refs/remotes/origin/$BRANCH" \
             || { echo "::error::$COMMIT is not on $BRANCH"; exit 1; }
+          gh api -H "Accept: application/vnd.github.raw+json" \
+            "repos/$GH_REPO/contents/crates/sunrise-core/src/version.rs?ref=$COMMIT" \
+            | python3 -c 'import os, sys; from tools import release_train as t; sha = os.environ["COMMIT"]; want = os.environ["TARGET"]; got = t._parse_version_id(sys.stdin.read(), f"{sha}:{t.VERSION_RS}"); sys.exit(0 if got == want else f"::error::commit {sha} targets Minecraft {got}, expected {want}")'
       - uses: actions/download-artifact@v8
         with:
           name: macos-sdk-staged
@@ -598,6 +639,11 @@ jobs:
               doc = nightly.checked_index(commit, (live / nightly.SDK_INDEX).read_bytes(), allow_without_macos=False)
           except SystemExit as err:
               raise SystemExit(f"::error::recovery present on {tag} but sdk.json is not a complete macOS SDK: {err}")
+          import os
+          if doc.get("build", {}).get("game") != os.environ["TARGET"]:
+              raise SystemExit(
+                  f"::error::recovery present on {tag} but sdk.json build.game is {doc.get('build', {}).get('game')!r}, expected {os.environ['TARGET']!r}"
+              )
           if set(doc["assets"]) != set(nightly.SDK_ARCHIVES):
               raise SystemExit(f"::error::recovery present on {tag} but sdk.json assets set does not match SDK_ARCHIVES")
           for name in nightly.SDK_ARCHIVES:
@@ -632,6 +678,11 @@ jobs:
 
           dist = Path("dist")
           doc = nightly.checked_index(sys.argv[1], (dist / nightly.SDK_INDEX).read_bytes(), allow_without_macos=False)
+          import os
+          if doc.get("build", {}).get("game") != os.environ["TARGET"]:
+              raise SystemExit(
+                  f"::error::dist/sdk.json build.game is {doc.get('build', {}).get('game')!r}, expected {os.environ['TARGET']!r}"
+              )
           expected = set(nightly.SDK_ARCHIVES) | {nightly.SDK_INDEX}
           actual = {p.name for p in dist.iterdir() if p.is_file()}
           if actual != expected:
@@ -665,7 +716,7 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: ${{ inputs.kind == 'nightly' && 'nightly-release-write' || format('macos-attach-game-{0}', inputs.release_tag) }}
+      group: ${{ inputs.kind == 'nightly' && format('nightly-release-write-{0}', needs.authorize.outputs.target) || inputs.kind == 'dev' && format('sdk-release-write-{0}', inputs.commit) || format('release-write-{0}', inputs.release_tag) }}
       cancel-in-progress: false
       queue: max
     env:
@@ -677,11 +728,11 @@ jobs:
       DATE: ${{ inputs.date }}
       SHORT: ${{ inputs.short }}
       BRANCH: ${{ needs.authorize.outputs.branch }}
+      TARGET: ${{ needs.authorize.outputs.target }}
       RELEASE_ID: ${{ needs.fetch-exporters.outputs.release_id }}
       EXPECTED_BUILD: ${{ needs.authorize.outputs.expected_build }}
       RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
-      SIGN_FOR: ${{ inputs.kind == 'stable' && inputs.release_tag || inputs.kind }}
-      ALSO_FOR: ${{ inputs.kind == 'stable' && inputs.release_tag || format('{0}-{1}-{2}', inputs.kind, inputs.date, inputs.short) }}
+      SIGN_FOR: ${{ needs.authorize.outputs.sign_for }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -745,6 +796,12 @@ jobs:
             --sign-for "$SIGN_FOR" --publishing)
           got_commit=$(jq -r '.commit // empty' existing/sunrise-release.json)
           got_build=$(jq -r '.build // empty' existing/sunrise-release.json)
+          got_version_id=$(jq -r '.version_id // empty' existing/sunrise-release.json)
+          got_channel=$(jq -r '.channel // empty' existing/sunrise-release.json)
+          if [[ "$got_channel" != "$KIND" || "$got_version_id" != "$TARGET" ]]; then
+            echo "::error::$TAG sunrise-release.json has channel=${got_channel:-<missing>} version_id=${got_version_id:-<missing>}, expected channel=$KIND version_id=$TARGET"
+            exit 1
+          fi
           if [[ "$got_commit" != "$COMMIT" || "$got_build" != "$EXPECTED_BUILD" ]]; then
             if [[ "$KIND" == nightly ]]; then
               echo "::warning::$TAG rotated to commit ${got_commit:-<missing>} build ${got_build:-<missing>} during macOS build; skipping game attach for $COMMIT ($EXPECTED_BUILD)"
@@ -753,12 +810,30 @@ jobs:
             echo "::error::$TAG is at commit ${got_commit:-<missing>} build ${got_build:-<missing>}, expected $COMMIT ($EXPECTED_BUILD)"
             exit 1
           fi
+          if [[ "$KIND" == stable ]]; then
+            derived_date="$DATE"
+          else
+            [[ "$got_build" =~ -([0-9]{4}-[0-9]{2}-[0-9]{2})-[0-9a-f]{7,40}$ ]] \
+              || { echo "::error::cannot derive date from sunrise-release.json build: ${got_build:-<missing>}"; exit 1; }
+            derived_date=${BASH_REMATCH[1]}
+          fi
+          rm -f "$RUNNER_TEMP/parsed-tag.out"
+          GITHUB_OUTPUT="$RUNNER_TEMP/parsed-tag.out" python3 tools/ci/nightly.py parse-release-tag \
+            --kind "$KIND" --tag "$TAG" --target "$TARGET" \
+            --date "$derived_date" --short "${COMMIT:0:7}" --commit "$COMMIT" > /dev/null
+          sign_for=$(awk -F= '$1 == "sign_for" { print $2; exit }' "$RUNNER_TEMP/parsed-tag.out")
+          also_for=$(awk -F= '$1 == "also_for" { print $2; exit }' "$RUNNER_TEMP/parsed-tag.out")
+          expected_build=$(awk -F= '$1 == "expected_build" { print $2; exit }' "$RUNNER_TEMP/parsed-tag.out")
+          if [[ "$got_build" != "$expected_build" || "$sign_for" != "$SIGN_FOR" ]]; then
+            echo "::error::$TAG sunrise-release.json build ${got_build:-<missing>} does not match expected ${expected_build:-<missing>} (sign_for ${sign_for:-<missing>})"
+            exit 1
+          fi
           if [[ -f "$RUNNER_TEMP/attach-recovery.json" ]]; then
             cp "$RUNNER_TEMP/attach-recovery.json" existing/sunrise-attach-recovery.json
           fi
           rec2=$(python3 tools/ci/nightly.py recover-release existing \
             --release-id "$RELEASE_ID" --tag "$TAG" \
-            --sign-for "$SIGN_FOR" --also-for "$ALSO_FOR" --publishing)
+            --sign-for "$sign_for" --also-for "$also_for" --publishing)
           case "$rec1" in clean|recovered) ;; *) echo "::error::unexpected recover-release status for $TAG: ${rec1:-<empty>}"; exit 1 ;; esac
           case "$rec2" in clean|recovered) ;; *) echo "::error::unexpected recover-release status for $TAG: ${rec2:-<empty>}"; exit 1 ;; esac
           recovered=false
@@ -796,9 +871,14 @@ jobs:
                   f"::error::recovery present on {tag} but SHA256SUMS is missing: {', '.join(missing_listed)}"
               )
           try:
-              nightly.checked_index(commit, (existing / nightly.SDK_INDEX).read_bytes(), allow_without_macos=False)
+              doc = nightly.checked_index(commit, (existing / nightly.SDK_INDEX).read_bytes(), allow_without_macos=False)
           except SystemExit as err:
               raise SystemExit(f"::error::recovery present on {tag} but sdk.json is not a complete macOS SDK: {err}")
+          import os
+          if doc.get("build", {}).get("game") != os.environ["TARGET"]:
+              raise SystemExit(
+                  f"::error::recovery present on {tag} but sdk.json build.game is {doc.get('build', {}).get('game')!r}, expected {os.environ['TARGET']!r}"
+              )
           PY
             if [[ "$recovered" == true ]]; then
               python3 tools/ci/nightly.py upload-release-by-id "$RELEASE_ID" --expect-tag "$TAG" --resume-recovery \
@@ -819,7 +899,10 @@ jobs:
             cp "existing/$name" "dist/$name"
           done < existing/SHA256SUMS
           python3 tools/ci/nightly.py sdk-index "$COMMIT" dist/sdk.json
-          bash tools/ci/sign_release.sh "$SIGN_FOR" \
+          sdk_game=$(jq -r '.build.game // empty' dist/sdk.json)
+          [[ "$sdk_game" == "$TARGET" ]] \
+            || { echo "::error::dist/sdk.json build.game is ${sdk_game:-<missing>}, expected $TARGET"; exit 1; }
+          ALSO_FOR="$also_for" bash tools/ci/sign_release.sh "$sign_for" \
             dist/sunrise-linux-x86_64.tar.gz \
             dist/sunrise-windows-x64.zip \
             dist/sdk.json \
@@ -827,8 +910,8 @@ jobs:
             dist/sunrise-server-linux-x86_64.tar.gz \
             dist/sunrise-source.tar.gz \
             dist/sunrise-release.json
-          python3 tools/ci/nightly.py verify-sums --tag "$SIGN_FOR" --publishing dist
-          python3 tools/ci/nightly.py verify-sums --tag "$ALSO_FOR" --signature SHA256SUMS.v2.sig --publishing dist
+          python3 tools/ci/nightly.py verify-sums --tag "$sign_for" --publishing dist
+          python3 tools/ci/nightly.py verify-sums --tag "$also_for" --signature SHA256SUMS.v2.sig --publishing dist
           label_args=()
           if [[ "$KIND" == nightly ]]; then
             label_args=(--label "sunrise-macos-arm64.zip=Game files the launcher installs (Nightly): macOS on Apple silicon (sunrise-macos-arm64.zip)")

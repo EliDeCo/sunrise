@@ -1,13 +1,6 @@
 name: daily
-run-name: daily ${{ inputs.commit || github.sha }}${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run || !contains(fromJSON('["refs/heads/main", "refs/heads/release/26.3"]'), github.ref)) && ' (dry run)' || '' }}
-# The daily tier (CI tiers, owner 2026-11-13; docs/release-flow.md "Daily run"): every in-game test, once a day on
-# main's head and by root's dispatch. Its legs include the ignored-tests data shards, fn-replace-check, the game's
-# Windows runtime-lease tests, cargo-sunrise-mod's platform archives, the machine sample and the prebuilt SDK. The SDK's
-# Linux and Windows client jobs run the native linkage probe before packing, and the Java exporters' determinism check.
-# The summary then moves the tag `daily-green` to the commit when every leg passed, or files one issue per failing
-# test (tools/ci/daily_summary.py), and on all green the nightly is published from that commit (release.yml).
-# Only a run on main with dry_run false writes anything: tags, issues, the nightly. A real run on release/26.3 files and
-# closes only its own issues, titled `Daily (release/26.3): …` (docs/release-flow.md "Release branches").
+run-name: daily ${{ inputs.commit || github.sha }}${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run || !(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/nightly/'))) && ' (dry run)' || '' }}
+# Daily full-suite tier (docs/release-flow.md "Daily run"): main writes tags/nightlies; release/<mc> and nightly/<mc> file only their own issues.
 #   gh workflow run daily.yml --ref main -f dry_run=false             # the real run, as the schedule starts it
 #   gh workflow run daily.yml --ref <branch> -f dry_run=true          # writes nothing; prints what it would do
 on:
@@ -30,11 +23,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  # One daily run runs and at most one waits; a newer waiting dispatch replaces an older waiting one (GitHub keeps one
-  # pending run per group), and a running one is never cancelled. The scheduled event only dispatches (below), so it
-  # never waits in this group.
-  # On release/26.3, one group per commit: a release's follow-up full daily is never replaced by another commit's.
-  group: daily${{ github.event_name == 'schedule' && format('-schedule-{0}', github.run_id) || '' }}${{ github.ref == 'refs/heads/release/26.3' && format('-release-{0}', inputs.commit || github.sha) || '' }}
+  # Keep main single-queued, isolate non-main branches, and give release/* and nightly/* per-commit queues.
+  group: daily${{ github.event_name == 'schedule' && format('-schedule-{0}', github.run_id) || '' }}${{ github.ref != 'refs/heads/main' && format('-{0}', github.ref_name) || '' }}${{ startsWith(github.ref, 'refs/heads/release/') && format('-release-{0}', inputs.commit || github.sha) || (startsWith(github.ref, 'refs/heads/nightly/') && format('-{0}', inputs.commit || github.sha) || '') }}
   cancel-in-progress: false
 env:
   # Test runs never reach the telemetry server: no live-count ping, no uploads (docs/telemetry.md).
@@ -68,8 +58,10 @@ jobs:
       skip: ${{ steps.commit.outputs.skip }}
       dry_run: ${{ steps.commit.outputs.dry_run }}
       parity_required: ${{ steps.commit.outputs.parity_required }}
-      # main or release/26.3 on a writing run (exact, from authorize), else empty: what the promotion jobs check.
+      # Exact authorized branch (main, release/<mc>, or nightly/<mc>) on a writing run, else empty.
       branch: ${{ steps.commit.outputs.branch }}
+      target: ${{ steps.auth.outputs.target }}
+      nightly_branch: ${{ steps.auth.outputs.nightly_branch }}
       self_hosted: ${{ steps.route.outputs.self_hosted }}
     steps:
       - uses: actions/checkout@v4
@@ -88,16 +80,19 @@ jobs:
           SAME_REPO: true
           EVENT: ${{ github.event_name }}
         run: bash tools/ci/dyna_ci_route.sh >> "$GITHUB_OUTPUT"
-      # Only main and release/26.3 write, decided exactly (release_train.py authorize): any other run is a dry run.
+      # Only main, release/<mc>, and nightly/<mc> with an existing origin cutover branch write (release_train.py authorize).
       - id: auth
         env:
           DRY_INPUT: ${{ inputs.dry_run }}
+          VERSIONED_26_3_TAGS: ${{ vars.VERSIONED_26_3_TAGS }}
         run: python3 tools/release_train.py authorize --publish-kind daily --dry-run "$DRY_INPUT"
       - id: commit
         env:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ inputs.commit || github.sha }}
           DRY_RUN: ${{ steps.auth.outputs.dry_run }}
+          TARGET: ${{ steps.auth.outputs.target }}
+          AUTH_BRANCH: ${{ steps.auth.outputs.branch }}
           SCHEDULED: ${{ inputs.scheduled }}
           RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
           SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
@@ -107,13 +102,16 @@ jobs:
           # A writing run tags, files issues and signs and publishes the SDK and the Nightly: only its branch's commits.
           branch=
           if [ "$DRY_RUN" = false ]; then
-            branch=${GITHUB_REF#refs/heads/}
+            branch=${AUTH_BRANCH:-${GITHUB_REF#refs/heads/}}
             git fetch -q --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch"
             git merge-base --is-ancestor "$sha" "refs/remotes/origin/$branch" \
               || { echo "::error::$sha is not on $branch: a writing daily run takes only its branch's commits"; exit 1; }
             # The live branch can advance, but this run's workflow and jobs come from the dispatch SHA.
             git merge-base --is-ancestor "$sha" "$GITHUB_SHA" \
               || { echo "::error::$sha is not in the dispatched workflow's history ($GITHUB_SHA)"; exit 1; }
+            src=$(git show "$sha:crates/sunrise-core/src/version.rs") \
+              || { echo "::error::refused: could not read $sha:crates/sunrise-core/src/version.rs"; exit 1; }
+            python3 -c 'import re, sys; sha, expected = sys.argv[1], sys.argv[2]; m = re.search("^pub const VERSION_ID: [^=]+= \"([^\"]+)\";$", sys.stdin.read(), re.M); actual = m.group(1) if m else ""; sys.exit(0 if expected and actual == expected else f"::error::refused: commit {sha} targets Minecraft {actual!r}, expected {expected!r}")' "$sha" "$TARGET" <<< "$src"
           fi
           skip=false
           if [ "$SCHEDULED" = true ] && [ "$DRY_RUN" = false ]; then
@@ -142,10 +140,9 @@ jobs:
               fi
             fi
           fi
-          # Every writing run, whichever commit it takes, runs parity: a writing run can move daily-green and be a
-          # Nightly's or a stable release's evidence, so none may skip it. Only a dry run has no parity leg.
+          # Every writing run on main, release/*, or nightly/* requires parity.
           parity_required=false
-          if [ "$DRY_RUN" = false ] && { [ "$GITHUB_REF" = refs/heads/main ] || [ "$GITHUB_REF" = refs/heads/release/26.3 ]; }; then
+          if [ "$DRY_RUN" = false ] && { [ "$branch" = main ] || [[ "$branch" == release/* ]] || [[ "$branch" == nightly/* ]]; }; then
             parity_required=true
           fi
           printf 'commit=%s\nskip=%s\ndry_run=%s\nparity_required=%s\nbranch=%s\n' \
@@ -392,44 +389,56 @@ jobs:
             echo "### $COMMIT passed every leg of this real daily run (SDK publication skipped while RELEASES_PAUSED=1)" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-  # nightly/26.3 fast-forwarded to the green commit with the sunrise-sunny App's token, which its ruleset lets update it.
+  # Fast-forward nightly/<mc> to the green commit with the sunrise-sunny App token (fails closed if absent).
   nightly-branch:
     needs: [resolve, green]
-    # Explicit status check: legs upstream of green are skipped on an ordinary green run (sdk-publish when sdk-<sha>
-    # exists, parity when not required), and GitHub's implicit success() would skip this job for that.
+    # Explicit status check because upstream legs can be skipped on an ordinary green run.
     if: >-
       !cancelled() && needs.green.result == 'success' && needs.resolve.outputs.branch == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/release_train.py
+          sparse-checkout-cone-mode: false
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
       - id: branch
+        env:
+          NIGHTLY_BRANCH: ${{ needs.resolve.outputs.nightly_branch }}
+          TARGET: ${{ needs.resolve.outputs.target }}
+          COMMIT: ${{ needs.resolve.outputs.commit }}
         run: |
-          refs=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/nightly/26.3) \
-            || { echo "::error::could not look nightly/26.3 up"; exit 1; }
-          # The returned name, exactly: a pattern also matches a longer ref ending in it.
-          if awk '$2 == "refs/heads/nightly/26.3" { found = 1 } END { exit !found }' <<< "$refs"; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "### nightly/26.3 does not exist: the Nightly follows daily-green" >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$NIGHTLY_BRANCH" ] || [ -z "$TARGET" ]; then
+            echo "::error::refused: missing nightly_branch or target output from resolve"
+            exit 1
           fi
+          refs=$(git ls-remote --heads origin "refs/heads/$NIGHTLY_BRANCH") \
+            || { echo "::error::could not look $NIGHTLY_BRANCH up on origin"; exit 1; }
+          if ! EXPECTED_REF="refs/heads/$NIGHTLY_BRANCH" awk '$2 == ENVIRON["EXPECTED_REF"] { found = 1 } END { exit !found }' <<< "$refs"; then
+            echo "::error::refused: $NIGHTLY_BRANCH does not exist on origin; cut it before fast-forwarding Nightlies"
+            exit 1
+          fi
+          python3 -c 'import sys; from tools import release_train; release_train.assert_commit_version(sys.argv[1], sys.argv[2])' "$COMMIT" "$TARGET"
       - uses: actions/create-github-app-token@v2
-        if: steps.branch.outputs.exists == 'true'
         id: app
         with:
           app-id: ${{ vars.SUNNY_APP_ID }}
           private-key: ${{ secrets.SUNNY_APP_PRIVATE_KEY }}
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
-      - if: steps.branch.outputs.exists == 'true'
-        env:
+      - env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           COMMIT: ${{ needs.resolve.outputs.commit }}
+          NIGHTLY_BRANCH: ${{ needs.resolve.outputs.nightly_branch }}
         run: |
           # force=false: GitHub refuses anything but a fast-forward, so the branch only ever moves along main.
-          gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/nightly/26.3" -f sha="$COMMIT" -F force=false > /dev/null
-          echo "### nightly/26.3 fast-forwarded to ${COMMIT:0:9}" >> "$GITHUB_STEP_SUMMARY"
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/$NIGHTLY_BRANCH" -f sha="$COMMIT" -F force=false > /dev/null
+          echo "### $NIGHTLY_BRANCH fast-forwarded to ${COMMIT:0:9}" >> "$GITHUB_STEP_SUMMARY"
 
   # The nightly: the daily-green commit, published through the release train (release.yml, kind nightly), after its
   # SDK and the nightly branch.

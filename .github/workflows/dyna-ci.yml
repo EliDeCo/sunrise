@@ -10,8 +10,8 @@ run-name: "${{ inputs.pr && format('PR #{0} gate', inputs.pr) || inputs.prepare-
 # Scheduled events run only the hosted dispatcher and the churn report; the dispatched run uses Dyna.
 on:
   push:
-    # dev/26.3 and release/26.3 run push gates for same-ref release evidence.
-    branches: [main, dev/26.3, release/26.3]
+    # dev/<mc>, nightly/<mc>, and release/<mc> run push gates for same-ref release evidence.
+    branches: [main, 'dev/*', 'nightly/*', 'release/*']
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   schedule:
@@ -619,7 +619,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: needs.changes.outputs.rust_required != 'false' && (env.RUNNER_KIND == 'github' || env.RUNNER_KIND == 'boat')
         with:
-          shared-key: verify-deps
+          shared-key: ${{ (github.ref == 'refs/heads/main' || github.base_ref == 'main') && 'verify-deps' || format('verify-deps-{0}', github.base_ref || github.ref_name) }}
           save-if: ${{ github.ref == 'refs/heads/main' && inputs.pr == '' }}
       - name: Use persistent verify build artifacts
         if: needs.changes.outputs.rust_required != 'false' && needs.changes.outputs.self_hosted == 'true'

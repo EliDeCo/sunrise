@@ -581,6 +581,80 @@ class StableModApiTests(unittest.TestCase):
         self.assertIn(f"- Added: `{target}`", listing.read_text())
         self.assertIn(f"/releases/download/26.3-0.1.11/{listing.name}", self.notes.read_text())
 
+    def test_dynamic_target_propagation_for_26_4_and_26_4_1(self):
+        ts = nightly.train.github_time("2026-11-20T10:00:00Z")
+        pages = [[release("26.3-0.1.10"), release("26.4-0.1.0"), release("26.4-0.1.1"), release("26.4.1-0.1.0")]]
+        tags = {"26.3-0.1.10": "3" * 40, "26.4-0.1.0": "4" * 40, "26.4-0.1.1": OLD, "26.4.1-0.1.0": "5" * 40}
+        with mock.patch.object(nightly.train, "gh_json", return_value=pages), \
+                mock.patch.object(nightly.train, "origin_tags", return_value=tags), \
+                mock.patch.object(nightly, "git"):
+            self.assertEqual(nightly.stable_parent(target="26.4"), nightly.train.Release("26.4-0.1.1", OLD, ts))
+            self.assertEqual(nightly.stable_parent("26.4-0.1.1").tag, "26.4-0.1.0")
+            self.assertEqual(nightly.stable_parent(target="26.4.1").tag, "26.4.1-0.1.0")
+            self.assertIsNone(nightly.stable_parent("26.4.1-0.1.0"))
+            with mock.patch.object(nightly.train, "origin_tags", return_value={**tags, "26.4.1-0.1.1": "6" * 40}):
+                self.assertEqual(nightly.stable_parent(target="26.4").tag, "26.4-0.1.1")
+                with self.assertRaisesRegex(SystemExit, "26.4.1-0.1.1 is a tag with no published release"):
+                    nightly.stable_parent(target="26.4.1")
+
+        parent_26_3 = nightly.train.Release("26.3-0.1.0", "3" * 40, ts)
+        parent_26_4 = nightly.train.Release("26.4-0.1.0", "4" * 40, ts)
+        parent_26_4_1 = nightly.train.Release("26.4.1-0.1.0", "5" * 40, ts)
+        for tag, parent, expected in (
+                ("26.4-0.1.0", None, ""),
+                ("26.4-0.2.0", None, "the first stable release on 26.4 is 26.4-0.1.0, not 26.4-0.2.0"),
+                ("26.4-0.1.1", parent_26_4, ""),
+                ("26.4-0.2.0", parent_26_4, ""),
+                ("26.4-0.1.0", parent_26_3, "26.4-0.1.0 does not match parent target 26.3"),
+                ("26.4.1-0.1.0", None, ""),
+                ("26.4.1-0.2.0", None, "the first stable release on 26.4.1 is 26.4.1-0.1.0, not 26.4.1-0.2.0"),
+                ("26.4.1-0.1.1", parent_26_4_1, ""),
+                ("26.4.1-0.1.0", parent_26_4, "26.4.1-0.1.0 does not match parent target 26.4")):
+            with self.subTest(tag=tag, parent=parent):
+                self.assertEqual(nightly.stable_step(tag, parent), expected)
+
+        with mock.patch.object(nightly.train, "gh_json", return_value=[[release("26.3-0.1.10")]]), \
+                mock.patch.object(nightly.train, "origin_tags", return_value={"26.3-0.1.10": "3" * 40}), \
+                mock.patch.object(nightly, "released_assets") as inputs:
+            with self.assertRaisesRegex(SystemExit, "26.3-0.1.0 is not a stable tag on 26.4"):
+                nightly.stable_mod_api(HEAD, "26.3-0.1.0", self.notes, target="26.4")
+            nightly.stable_mod_api(HEAD, "26.4-0.1.0", self.notes, target="26.4")
+            with self.assertRaisesRegex(SystemExit, "26.4-0.1.0 is not a stable tag on 26.4.1"):
+                nightly.stable_mod_api(HEAD, "26.4-0.1.0", self.notes, target="26.4.1")
+            nightly.stable_mod_api(HEAD, "26.4.1-0.1.0", self.notes, target="26.4.1")
+        inputs.assert_not_called()
+
+        assets = {OLD: sdk_assets(OLD, SURFACE, "1", {}), HEAD: sdk_assets(HEAD, SURFACE, "1", {})}
+        with mock.patch.object(nightly.train, "gh_json", return_value=[[release("26.4-0.1.0")]]), \
+                mock.patch.object(nightly.train, "origin_tags", return_value={"26.4-0.1.0": OLD, "26.4-0.1.1": HEAD}), \
+                mock.patch.object(nightly, "git"), \
+                mock.patch.object(nightly, "require_stable_lineage") as lineage, \
+                mock.patch.object(nightly, "released_assets", side_effect=lambda sha, *names: assets[sha]), \
+                mock.patch.object(nightly.subprocess, "run", side_effect=self.judge(SURFACE, SURFACE)):
+            nightly.stable_mod_api(HEAD, "26.4-0.1.1", self.notes, target="26.4")
+        lineage.assert_called_once_with(HEAD, "26.4-0.1.1", OLD, "26.4-0.1.0")
+
+        for active, good_tag, bad_tag in (("26.4", "26.4-0.1.0", "26.3-0.1.0"),
+                                          ("26.4.1", "26.4.1-0.1.0", "26.4-0.1.0")):
+            calls = []
+            with self.subTest(reserve_target=active), \
+                    mock.patch.dict(nightly.os.environ, {"GITHUB_REF": f"refs/heads/release/{active}",
+                                                         "GITHUB_REPOSITORY": "sunrise-org/sunrise",
+                                                         "PARENT_TAG": "", "PARENT_SHA": ""}), \
+                    mock.patch.object(nightly.train, "version_id", return_value=active), \
+                    mock.patch.object(nightly.train, "release_head", return_value=HEAD), \
+                    mock.patch.object(nightly.train, "origin_tags", return_value={}), \
+                    mock.patch.object(nightly, "stable_parent", return_value=None), \
+                    mock.patch.object(nightly.subprocess, "run",
+                                      side_effect=lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(SystemExit, f"{bad_tag} is not a stable tag on {active}"):
+                    nightly.reserve_stable_tag(HEAD, bad_tag, target=active)
+                self.assertEqual(calls, [])
+                nightly.reserve_stable_tag(HEAD, good_tag, target=active)
+            self.assertEqual(len(calls), 1)
+            self.assertIn(f"ref=refs/tags/{good_tag}", calls[0])
+
 
 class JudgeBuildTests(unittest.TestCase):
     def test_the_parents_stage_is_built_from_its_tree_alone(self):
