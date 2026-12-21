@@ -346,6 +346,21 @@ impl crate::game::ServerGame<'_> {
             .block_entities
             .put(lease, BlockEntity::CreakingHeart(heart));
     }
+    /// `CreakingHeartBlockEntity.preRemoveSideEffects`: tear down a retiring heart's protector.
+    pub(in crate::game::server_side) fn creaking_heart_remove_protector(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: Pos,
+        creaking: (Option<u32>, [i32; 4]),
+    ) {
+        let mut heart = CreakingHeart {
+            creaking: Some(creaking),
+            ..Default::default()
+        };
+        let _ = self.with_heart(lp, key, &mut heart, false, |h, _, _, host, out| {
+            creaking_heart::remove_protector(h, host, false, out);
+        });
+    }
     /// `CreakingHeartBlockEntity.serverTick` of the heart at `key`. Its slot
     /// stays while uprooted, so that a heart whose block went away is still
     /// found here and lets go of its protector.

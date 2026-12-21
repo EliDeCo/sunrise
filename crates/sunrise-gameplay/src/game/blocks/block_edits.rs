@@ -15,7 +15,7 @@ use sunrise_level::{
     block_edit::{BulkPublication, Run},
     containers::BlockEntity,
     fast_hash::{FxHashMap, FxHashSet},
-    world::World,
+    world::{WatchedWrite, World},
 };
 use sunrise_world::registry::BlockStateId;
 
@@ -130,7 +130,7 @@ impl ServerGame<'_> {
                 }
             }
         }
-        let removed = replace_block_entities(
+        let (removed, watched) = replace_block_entities(
             &mut lp.common.lv.world,
             &self.common.level_data,
             &out.tracked,
@@ -144,6 +144,7 @@ impl ServerGame<'_> {
                 sunrise_gameplay_common::game::transactions::After::BulkBlocks(
                     publication,
                     out.tracked,
+                    watched,
                     removed,
                     steps,
                 ),
@@ -171,13 +172,14 @@ impl ServerGame<'_> {
 /// The storage bookkeeping of a committed bulk edit, run before any callback: remesh, light, save marks, watched writes and block entity state.
 pub(in crate::game::server_side) fn record_bulk_edit(
     world: &mut World,
-    level_data: &LevelData,
     publication: BulkPublication,
     tracked: Vec<Tracked>,
+    watched: Vec<WatchedWrite>,
 ) {
     world.publish_bulk(publication);
+    world.watched_writes.extend(watched);
     for (pos, old, new) in tracked {
-        publish_tracked(world, level_data, pos, old, new);
+        world.block_entities.state_changed(pos, old, new);
     }
 }
 
@@ -257,20 +259,6 @@ fn make_block_entities<S: Eq + std::hash::Hash>(
         .collect()
 }
 
-fn publish_tracked(
-    world: &mut World,
-    level_data: &LevelData,
-    pos: (i32, i32, i32),
-    old: u32,
-    new: u32,
-) {
-    if level_data.sculk_watches(old) || level_data.sculk_watches(new) {
-        let generation = world.block_entities.generation(&pos);
-        world.watched_writes.push((pos, old, new, generation));
-    }
-    world.block_entities.state_changed(pos, old, new);
-}
-
 fn replace_block_entities(
     world: &mut World,
     level_data: &LevelData,
@@ -278,11 +266,22 @@ fn replace_block_entities(
     name: impl Fn(u32) -> Arc<str>,
     mut new_entity: impl FnMut(&str) -> Option<BlockEntity>,
     mut staged: Option<&mut StrictBlockSteps>,
-) -> Vec<[i32; 3]> {
+) -> (Vec<[i32; 3]>, Vec<WatchedWrite>) {
     let mut replaced = Vec::new();
+    let mut watched = Vec::new();
     for &((x, y, z), old, new) in tracked {
+        let pos = (x, y, z);
+        let old_watched = level_data.sculk_watches(old);
+        if old_watched || level_data.sculk_watches(new) {
+            let write = world.capture_watched_write(pos, old, new, old_watched);
+            if staged.is_none() {
+                world.watched_writes.push(write);
+            } else {
+                watched.push(write);
+            }
+        }
         if staged.is_none() {
-            publish_tracked(world, level_data, (x, y, z), old, new);
+            world.block_entities.state_changed(pos, old, new);
         }
         let (was, now) = (name(old), name(new));
         if was != now {
@@ -293,13 +292,9 @@ fn replace_block_entities(
         // (`BlockEntity.isValidBlockState`); a mismatched or missing one
         // makes way for the block's own.
         if was != now
-            || (!world.block_entities.is_taken(&(x, y, z))
-                && !world
-                    .block_entities
-                    .get(&(x, y, z))
-                    .is_some_and(|e| e.fits(&now)))
+            || (!world.block_entities.is_taken(&pos)
+                && !world.block_entities.get(&pos).is_some_and(|e| e.fits(&now)))
         {
-            let pos = (x, y, z);
             let step = staged.as_deref_mut().and_then(|steps| steps.get_mut(&pos));
             world.block_entities.remove(&pos);
             if step.is_some() {
@@ -315,7 +310,7 @@ fn replace_block_entities(
             }
         }
     }
-    replaced
+    (replaced, watched)
 }
 
 use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
@@ -789,7 +784,7 @@ mod tests {
             |s| s == 2,
         );
         assert_eq!(out.tracked, [((1, 5, 1), 2, 1)]);
-        let replaced = replace_block_entities(
+        let (replaced, watched) = replace_block_entities(
             &mut w,
             &LevelData::default(),
             &out.tracked,
@@ -798,6 +793,7 @@ mod tests {
             None,
         );
         assert_eq!(replaced, [[1, 5, 1]]);
+        assert!(watched.is_empty());
         assert!(w.block_entities.get(&(1, 5, 1)).is_none());
         assert_eq!(w.block(1, 5, 1).0, 1);
     }

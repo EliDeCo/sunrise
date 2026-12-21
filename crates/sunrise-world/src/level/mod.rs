@@ -389,6 +389,11 @@ pub enum LevelEvent {
         pos: BlockPos,
         tag: sunrise_core::nbt::Tag,
     },
+    /// A retiring creaking heart whose protector must be torn down.
+    CreakingHeartRemoved {
+        pos: BlockPos,
+        creaking: (Option<u32>, [i32; 4]),
+    },
     /// `Block.dropResources(state, level, pos)`: the caller evaluates the
     /// block's loot table (no tool, no breaker) and pops the items.
     DropResources { pos: BlockPos, state: BlockStateId },

@@ -1,0 +1,3 @@
+sunrise-gameplay game::server_side::sculk_server::tests::air_to_dry_sensor_to_waterlogged_sensor_registers_listener lib daily resources
+sunrise-gameplay game::server_side::sculk_server::tests::overwritten_shrieking_shrieker_still_responds_and_preserves_chest lib daily resources
+sunrise-gameplay game::server_side::sculk_server::tests::strict_bulk_air_to_sensor_preserves_generation_and_indexes_listener lib daily resources

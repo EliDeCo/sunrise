@@ -2163,22 +2163,7 @@ mod tests {
     }
 
     fn run_set_ticking_child(name: &str, flag: &str, case: &str) -> bool {
-        if std::env::var_os(flag).is_some() {
-            return false;
-        }
-        let prepared = crate::prepared_test_root::prepared_root(&[])
-            .canonicalize()
-            .expect("prepared test resources are available");
-        let prepared = prepared
-            .to_str()
-            .expect("prepared test resources path must be valid UTF-8");
-        super::super::native_entity_refs::tests::run_fresh_cases_with_env(
-            name,
-            flag,
-            &[case],
-            1,
-            &[("SUNRISE_TEST_RESOURCES", prepared)],
-        )
+        super::super::native_entity_refs::tests::run_fresh_cases(name, flag, &[case])
     }
 
     /// `set_ticking` from a first-load callback builds every machine table so capabilities resolve and the stop holds.
@@ -2943,6 +2928,153 @@ mod tests {
                 let shulker_box = host.block_entity(level, d).unwrap();
                 assert_eq!(shulker_box.set_ticking(host, false), Ok(false));
                 assert_eq!(shulker_box.set_ticking(host, true), Ok(false));
+            });
+        });
+    }
+
+    /// Replacing a stopped creaking heart tears down its protector when side effects run and preserves it when skipped.
+    #[test]
+    #[ignore = "daily"]
+    fn replacing_a_stopped_creaking_heart_honors_block_entity_side_effects() {
+        use super::super::native_entity_refs::tests::with_game_at;
+        use mod_api::{BlockUpdateFlags, Mods};
+        use sunrise_gameplay_common::game::creatures::SpawnSite;
+
+        const NAME: &str = "game::server_side::native_block_entity_refs::tests::replacing_a_stopped_creaking_heart_honors_block_entity_side_effects";
+        if run_set_ticking_child(NAME, "SUNRISE_SET_TICKING_CREAKING_CHILD", "creaking") {
+            return;
+        }
+
+        let mods: Mods = Vec::new().into();
+        mod_platform::__private::install(mods.clone());
+        sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
+        let base = crate::prepared_test_root::prepared_root(&[]);
+        let root =
+            sunrise_gameplay_common::game::mods::content_root(&base, &Default::default()).unwrap();
+        with_game_at(root.prepared().to_path_buf(), |game| {
+            game.with_turn(|game, lp| {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let _ = lp
+                    .common
+                    .lv
+                    .block_ticks
+                    .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0));
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                let heart_state = host
+                    .block_state_id("minecraft:creaking_heart[axis=y,creaking_heart_state=awake]")
+                    .unwrap();
+                let stone = host.block_state_id("minecraft:stone").unwrap();
+
+                let spawn_heart = |game: &mut crate::game::ServerGame<'_>,
+                                   lp: &mut crate::game::server_side::ServerTurn,
+                                   at: [i32; 3]| {
+                    let host: &mut dyn ServerHost = &mut game.at(lp);
+                    assert_eq!(
+                        level.set_block(host, at, heart_state, BlockUpdateFlags::NONE),
+                        Ok(true)
+                    );
+                    let pos = (at[0], at[1], at[2]);
+                    let id = game
+                        .spawn_mob(
+                            lp,
+                            "minecraft:creaking",
+                            [
+                                f64::from(at[0]) + 0.5,
+                                f64::from(at[1]) + 1.0,
+                                f64::from(at[2]) + 0.5,
+                            ],
+                            true,
+                            SpawnSite::Finalizing(sunrise_sim::mobs::spawn_rules::Reason::Command),
+                        )
+                        .expect("creaking spawns");
+                    let mob_key = game.mob_key_by_id(lp, id).unwrap();
+                    let uuid = lp.common.lv.store.base(mob_key).unwrap().uuid;
+                    let Some(BlockEntity::CreakingHeart(heart)) =
+                        lp.common.lv.world.block_entities.get_mut(&pos)
+                    else {
+                        panic!("expected CreakingHeart at {pos:?}");
+                    };
+                    heart.creaking = Some((Some(id), uuid));
+                    heart.ticker = 20;
+                    game.tick_block_entities_with(lp, &mut ()).unwrap();
+                    let handle = game.block_entity(lp, level, at).unwrap();
+                    let host: &mut dyn ServerHost = &mut game.at(lp);
+                    assert_eq!(handle.set_ticking(host, false), Ok(true));
+                    assert!(
+                        lp.common
+                            .lv
+                            .world
+                            .block_entities
+                            .ticker_token(&pos)
+                            .is_none(),
+                        "heart ticker should be stopped"
+                    );
+                    mob_key
+                };
+
+                let a = [1, 64, 1];
+                let protector_a = spawn_heart(game, lp, a);
+                assert!(lp.common.lv.store.is_live(protector_a));
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                assert_eq!(
+                    level.set_block(host, a, stone, BlockUpdateFlags::CLIENTS),
+                    Ok(true)
+                );
+                assert!(
+                    !lp.common.lv.store.is_live(protector_a)
+                        && !lp.common.lv.bodies.mobs.contains(protector_a),
+                    "replacing a stopped creaking heart with side effects must tear down its protector"
+                );
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .get(&(a[0], a[1], a[2]))
+                        .is_none(),
+                    "retiring creaking heart row must be removed"
+                );
+
+                let b = [3, 64, 1];
+                let protector_b = spawn_heart(game, lp, b);
+                assert!(lp.common.lv.store.is_live(protector_b));
+                let host: &mut dyn ServerHost = &mut game.at(lp);
+                assert_eq!(
+                    level.set_block(
+                        host,
+                        b,
+                        stone,
+                        BlockUpdateFlags::CLIENTS
+                            | BlockUpdateFlags::SKIP_BLOCK_ENTITY_SIDE_EFFECTS
+                    ),
+                    Ok(true)
+                );
+                assert!(
+                    lp.common.lv.store.is_live(protector_b)
+                        && lp.common.lv.bodies.mobs.contains(protector_b),
+                    "UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS must preserve the protector"
+                );
+                assert!(
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .get(&(b[0], b[1], b[2]))
+                        .is_none(),
+                    "retiring creaking heart row must still be removed when side effects are skipped"
+                );
+                game.tick_block_entities_with(lp, &mut ()).unwrap();
+                assert!(
+                    lp.common.lv.store.is_live(protector_b)
+                        && lp.common.lv.bodies.mobs.contains(protector_b),
+                    "subsequent block-entity ticks must not tear down the preserved protector"
+                );
             });
         });
     }

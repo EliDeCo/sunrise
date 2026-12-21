@@ -15,10 +15,7 @@ use sunrise_level::chunk::Chunk;
 fn game(
     resources: &mut Option<std::sync::Arc<Resources>>,
 ) -> sunrise_gameplay::game::ServerGame<'_> {
-    let root = std::path::PathBuf::from(
-        std::env::var_os("SUNRISE_TEST_RESOURCES")
-            .expect("set SUNRISE_TEST_RESOURCES to prepared resources"),
-    );
+    let root = crate::prepared_test_root::prepared_root(&[]);
     let settings = Settings::default();
     let loaded = load_resources(
         sunrise_assets::resource_source::ResourceRoot::directory(root.clone()),
@@ -195,7 +192,7 @@ fn an_inline_feature_draws_the_level_random_as_its_named_twin() {
     use sunrise_core::random::RandomSource;
     let mut game_resources = None;
     let mut game = game(&mut game_resources);
-    let root = std::path::PathBuf::from(std::env::var_os("SUNRISE_TEST_RESOURCES").unwrap());
+    let root = crate::prepared_test_root::prepared_root(&[]);
     let json =
         std::fs::read_to_string(root.join("data/minecraft/worldgen/feature/flower_default.json"))
             .expect("the vanilla feature");
@@ -302,7 +299,7 @@ fn a_template_feature_replacing_a_chest_with_suspicious_sand_loads_the_brushable
 #[test]
 #[ignore = "daily"]
 fn a_template_feature_placing_nbt_free_suspicious_sand_over_a_sculk_sensor_keeps_the_brushable_entity()
-{
+ {
     use sunrise_level::containers::BlockEntity;
 
     let mut game_resources = None;
@@ -378,6 +375,73 @@ fn a_template_feature_placing_nbt_free_suspicious_sand_over_a_sculk_sensor_keeps
                 Some(BlockEntity::Brushable(_))
             ),
             "expected Brushable entity to survive creaking heart tick"
+        );
+    });
+}
+
+/// Replacing a creaking heart with a template feature tears down its protector and keeps the replacement block entity.
+#[test]
+#[ignore = "daily"]
+fn a_template_feature_replacing_a_creaking_heart_removes_its_protector_and_keeps_the_replacement() {
+    use mod_api::EntityId;
+    use sunrise_gameplay_common::game::creatures::SpawnSite;
+    use sunrise_level::containers::BlockEntity;
+
+    let mut game_resources = None;
+    let mut game = game(&mut game_resources);
+    game.with_turn(|game, lp| {
+        assert!(game.run_command(
+            lp,
+            "setblock 8 100 6 minecraft:creaking_heart[axis=y,creaking_heart_state=awake]"
+        ));
+        let id = game
+            .spawn_mob(
+                lp,
+                "minecraft:creaking",
+                [8.5, 101.0, 6.5],
+                true,
+                SpawnSite::Finalizing(sunrise_sim::mobs::spawn_rules::Reason::Command),
+            )
+            .expect("creaking spawns");
+        let mob_key = lp
+            .common
+            .lv
+            .store
+            .by_id(EntityId::new(id).unwrap())
+            .and_then(|occupant| occupant.entity_key())
+            .expect("creaking key");
+        let uuid = lp.common.lv.store.base(mob_key).unwrap().uuid;
+        let Some(BlockEntity::CreakingHeart(heart)) =
+            lp.common.lv.world.block_entities.get_mut(&(8, 100, 6))
+        else {
+            panic!("expected CreakingHeart at (8, 100, 6)");
+        };
+        heart.creaking = Some((Some(id), uuid));
+        heart.ticker = 20;
+        assert!(lp.common.lv.store.is_live(mob_key));
+
+        let nbt_free = r#"{type:"minecraft:template",templates:[{weight:1,data:{id:"minecraft:empty",rotations:["none"]}}],processors:{processors:[{processor_type:"minecraft:rule",rules:[{input_predicate:{predicate_type:"minecraft:block_match",block:"minecraft:air"},location_predicate:{predicate_type:"minecraft:always_true"},output_state:{id:"minecraft:suspicious_sand"},block_entity_modifier:{type:"minecraft:passthrough"}}]}]}}"#;
+        let (ok, message) = run(game, lp, &format!("place feature {nbt_free} 8 100 6"));
+        assert!(ok, "place feature over creaking heart failed: {message:?}");
+        assert!(block_is(game, lp, "8 100 6", "minecraft:suspicious_sand"));
+        assert!(
+            !lp.common.lv.store.is_live(mob_key) && !lp.common.lv.bodies.mobs.contains(mob_key),
+            "template replacement of creaking heart must tear down its protector"
+        );
+        assert!(
+            matches!(
+                lp.common.lv.world.block_entities.get(&(8, 100, 6)),
+                Some(BlockEntity::Brushable(_))
+            ),
+            "expected Brushable entity to remain intact after creaking heart removal"
+        );
+        game.tick_creaking_heart(lp, (8, 100, 6)).unwrap();
+        assert!(
+            matches!(
+                lp.common.lv.world.block_entities.get(&(8, 100, 6)),
+                Some(BlockEntity::Brushable(_))
+            ),
+            "expected Brushable entity to survive any stray creaking heart tick"
         );
     });
 }

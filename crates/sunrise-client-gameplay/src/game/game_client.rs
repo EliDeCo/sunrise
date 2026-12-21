@@ -4374,6 +4374,7 @@ impl crate::game::ClientGame<'_> {
                     ..
                 } => {}
                 LevelEvent::ContainerLootTable { .. }
+                | LevelEvent::CreakingHeartRemoved { .. }
                 | LevelEvent::FallingBlock { .. }
                 | LevelEvent::Player { .. }
                 | LevelEvent::PrimeTnt { .. }

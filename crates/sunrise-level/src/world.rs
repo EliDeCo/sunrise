@@ -280,6 +280,45 @@ pub struct WorldDomainRevisions {
     pub air: BlockStateId,
 }
 
+/// One write to a sculk-watched block state with the retiring sculk row's identity and shrieker warning level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatchedWrite {
+    pub pos: (i32, i32, i32),
+    pub old: u32,
+    pub new: u32,
+    pub retired_generation: Option<u64>,
+    pub retired_shrieker_warning: Option<i32>,
+}
+
+impl WatchedWrite {
+    /// Captures retiring sculk identity and shrieker warning level from a known pre-write row.
+    pub fn from_retiring(
+        pos: (i32, i32, i32),
+        old: u32,
+        new: u32,
+        old_watched: bool,
+        row: Option<&crate::containers::BlockEntity>,
+        generation: Option<u64>,
+    ) -> Self {
+        let (retired_generation, retired_shrieker_warning) =
+            if old_watched && let Some(crate::containers::BlockEntity::Sculk(e)) = row {
+                (
+                    generation,
+                    (e.kind == crate::sculk::SculkKind::Shrieker).then_some(e.warning_level),
+                )
+            } else {
+                (None, None)
+            };
+        Self {
+            pos,
+            old,
+            new,
+            retired_generation,
+            retired_shrieker_warning,
+        }
+    }
+}
+
 pub struct World {
     // Initialized only for a logical server level, then borrowed by every AI worker.
     path_type_cache: OnceLock<path_type_cache::PathTypeCache>,
@@ -350,8 +389,8 @@ pub struct World {
     pub chest_openers: FxHashMap<(i32, i32, i32), (i32, f64)>, // LOOKUP
     /// `BaseContainerBlockEntity.name`: custom names of container block entities.
     pub block_names: FxHashMap<(i32, i32, i32), sunrise_core::nbt::Tag>, // LOOKUP
-    /// Writes of watched states (`set_watching`): position, previous/new state and block-entity generation.
-    pub watched_writes: Vec<((i32, i32, i32), u32, u32, Option<u64>)>,
+    /// Writes of watched states (`set_watching`): position, previous/new state and retiring sculk facts.
+    pub watched_writes: Vec<WatchedWrite>,
     /// `ChunkAccess.inhabitedTime` of resident chunks: ticks a player spent
     /// within spawning range (local difficulty).
     pub inhabited: FxHashMap<(i32, i32), i64>, // LOOKUP
@@ -1098,6 +1137,23 @@ impl World {
                 .blocks_changed(BlockPos::new(x, y, z), min_section, sections);
         }
     }
+    /// Captures the retiring sculk row's generation and shrieker warning level before replacement.
+    pub fn capture_watched_write(
+        &self,
+        pos: (i32, i32, i32),
+        old: u32,
+        new: u32,
+        old_watched: bool,
+    ) -> WatchedWrite {
+        WatchedWrite::from_retiring(
+            pos,
+            old,
+            new,
+            old_watched,
+            self.block_entities.get(&pos),
+            self.block_entities.generation(&pos),
+        )
+    }
     /// The bookkeeping of a write storage already holds, without storing it again: metadata, save mark, remesh, light and watched writes.
     pub fn record_stored_write(
         &mut self,
@@ -1116,9 +1172,8 @@ impl World {
             .state_changed((x, y, z), previous, state);
         let watches = |id: u32| sculk_watched.get(id as usize).copied().unwrap_or(false);
         if watches(previous) || watches(state) {
-            let generation = self.block_entities.generation(&(x, y, z));
-            self.watched_writes
-                .push(((x, y, z), previous, state, generation));
+            let watched = self.capture_watched_write((x, y, z), previous, state, watches(previous));
+            self.watched_writes.push(watched);
         }
         self.revision = self.revision.wrapping_add(1);
         if notify && let Some(log) = &mut self.block_log {

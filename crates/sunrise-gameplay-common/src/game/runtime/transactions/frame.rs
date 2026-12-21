@@ -717,6 +717,7 @@ pub enum After {
     BulkBlocks(
         sunrise_level::block_edit::BulkPublication,
         Vec<super::super::block_edits_common::Tracked>,
+        Vec<sunrise_level::world::WatchedWrite>,
         Vec<[i32; 3]>,
         StrictBlockSteps,
     ),
