@@ -132,7 +132,7 @@ impl crate::game::ServerGame<'_> {
     /// Keep the workers fed until `until`: collect what they finished and
     /// hand them the next jobs as soon as each one is done, rather than once
     /// a tick. Return time spent waiting for workers, not running chunk tasks.
-    pub(in crate::game::server_side) fn pump_chunks(
+    pub(in crate::game::server_side) fn pump_chunks<const CAPTURE: bool>(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         until: Instant,
@@ -162,8 +162,15 @@ impl crate::game::ServerGame<'_> {
                 .lv
                 .streaming
                 .wait((until - now).min(Duration::from_millis(5)));
-            self.server_update_world(lp);
-            self.run_tasks(lp);
+            if CAPTURE {
+                let _phase =
+                    sunrise_level::spans::guard(sunrise_perf_format::BETWEEN_TICK_CHUNK_STREAMING);
+                self.server_update_world(lp);
+                self.run_tasks(lp);
+            } else {
+                self.server_update_world(lp);
+                self.run_tasks(lp);
+            }
         }
         idle
     }
@@ -222,5 +229,75 @@ impl crate::game::ServerGame<'_> {
             }
             self.pregen_report(lp, owner, message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SpanGuard(u8);
+
+    impl Drop for SpanGuard {
+        fn drop(&mut self) {
+            crate::tick_profile::want_spans(self.0, false);
+            let _ = sunrise_level::spans::take_raw();
+        }
+    }
+
+    fn queue_pregen(game: &mut crate::game::ServerGame<'_>) {
+        let now = Instant::now();
+        game.server.cmds.0.pregen = Some(PregenTask {
+            pregen: Pregen::new((0, 0), 0, Shape::Square),
+            dim: Dim::Overworld,
+            paused: false,
+            ran: Duration::ZERO,
+            resumed: now,
+            reported: now,
+            moved: now,
+            owner: None,
+        });
+    }
+
+    #[test]
+    fn pump_chunks_records_between_tick_span_only_when_capturing() {
+        let _lock = crate::tick_profile::spans_test_lock();
+        let _ = sunrise_level::spans::take_raw();
+        let mut resources = None;
+        let mut fixture = crate::game::game_tests::tests::server_game(&mut resources);
+        fixture.game_mut().with_turn(|game, lp| {
+            queue_pregen(game);
+            let _ = sunrise_level::spans::take_raw();
+            game.pump_chunks::<false>(lp, Instant::now() + Duration::from_millis(5), false);
+            assert!(sunrise_level::spans::take_raw().is_empty());
+
+            {
+                let _spikes = SpanGuard(crate::tick_profile::SPANS_SPIKES);
+                crate::tick_profile::want_spans(crate::tick_profile::SPANS_SPIKES, true);
+                queue_pregen(game);
+                let _ = sunrise_level::spans::take_raw();
+                game.pump_chunks::<false>(lp, Instant::now() + Duration::from_millis(5), false);
+                let raw = sunrise_level::spans::take_raw();
+                assert!(
+                    !raw.iter()
+                        .any(|s| s.name == sunrise_perf_format::BETWEEN_TICK_CHUNK_STREAMING)
+                );
+            }
+
+            {
+                let _report = SpanGuard(crate::tick_profile::SPANS_REPORT);
+                crate::tick_profile::want_spans(crate::tick_profile::SPANS_REPORT, true);
+                queue_pregen(game);
+                let _ = sunrise_level::spans::take_raw();
+                game.pump_chunks::<true>(lp, Instant::now() + Duration::from_millis(5), false);
+                let raw = sunrise_level::spans::take_raw();
+                let span = raw
+                    .iter()
+                    .find(|s| s.name == sunrise_perf_format::BETWEEN_TICK_CHUNK_STREAMING)
+                    .expect("expected BETWEEN_TICK_CHUNK_STREAMING span");
+                assert_eq!(span.depth, 0);
+                assert!(span.cpu_ms.is_some());
+            }
+        });
     }
 }

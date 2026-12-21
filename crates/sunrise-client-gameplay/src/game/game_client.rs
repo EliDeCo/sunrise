@@ -2590,9 +2590,11 @@ impl crate::game::ClientGame<'_> {
                         sunrise_level::spans::take_raw();
                     }
                     if let Some(frame) = &booked {
+                        let ended = self.client.profile.perf.at(now);
                         self.record_perf_frame(
                             lp,
                             started,
+                            ended,
                             now.duration_since(frame.started).as_secs_f32() * 1000.0,
                             cpu_at_redraw.zip(frame.cpu_at_redraw).map(|(end, start)| {
                                 end.saturating_sub(start).as_secs_f32() * 1000.0

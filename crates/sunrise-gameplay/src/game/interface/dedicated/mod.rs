@@ -1545,21 +1545,19 @@ impl crate::game::ServerGame<'_> {
                     || game.wire_bytes(),
                 )
             });
-            self.with_turn(|g, lp| g.poll_server_memory_snapshot(lp, &mut state));
             state.ticked(Instant::now());
             // MinecraftServer.runServer: a server more than a second's ticks
             // behind skips them and says so, at most every 15 seconds.
             #[cfg(feature = "state-digest")]
             if let Some(scene) = &mut scene {
+                if state.perf.capturing() {
+                    self.with_turn(|g, lp| g.poll_server_memory_snapshot(lp, &mut state));
+                }
                 scene.fence(self, true)?;
                 continue;
             }
-            let wait_start = Instant::now();
-            let (behind, idle) =
-                self.with_turn(|g, lp| g.wait_for_next_server_tick(lp, &mut next, paused));
-            // `MinecraftServer.finishMeasuringTaskExecutionTime` ends the wait phase
-            // before any reporting; `logFullTickTime` keeps the entire tick-to-tick span.
-            let tick_end = Instant::now();
+            let (wait_start, behind, idle, tick_end) =
+                self.wait_for_next_dedicated_tick(&mut state, &mut next, paused);
             if let Some(behind) = behind
                 && overload_warned.is_none_or(|at| at.elapsed() >= OVERLOAD_WARNING_INTERVAL)
             {

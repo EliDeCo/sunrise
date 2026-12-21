@@ -615,6 +615,23 @@ pub(crate) fn run_with(
     {
         sunrise_level::spans::record_here(true);
     }
+    #[cfg(feature = "client")]
+    let startup_capture = options
+        .benchmark_profile
+        .filter(|profile| profile.startup && options.execution_role.is_client())
+        .map(|profile| {
+            let mut capture = sunrise_client::client_perf::StartupCapture::start(
+                &sunrise_gameplay_common::game::profile_capture_common::reports_dir(),
+                options
+                    .spikes
+                    .unwrap_or(sunrise_client::client_perf::SLOW_FRAME_MS),
+                profile.threads,
+                sunrise_sim::perf_types::GpuSwitch::Off,
+            )?;
+            capture.mark("startup.resources.begin");
+            Ok::<_, std::io::Error>(capture)
+        })
+        .transpose()?;
     let vanilla_root = options.resources.clone();
     // Saves from before 1.13 upgrade with vanilla's tables, prepared from the player's jar.
     sunrise_world::datafix::set_resources(
@@ -818,7 +835,13 @@ pub(crate) fn run_with(
     let (settings, workers) = match startup {
         #[cfg(feature = "client")]
         StartupSettings::Desktop(early_settings) => {
-            return run_desktop(options, *early_settings, vanilla_root, started);
+            return run_desktop(
+                options,
+                *early_settings,
+                vanilla_root,
+                started,
+                startup_capture,
+            );
         }
         StartupSettings::Server(settings, workers) => (settings, workers.count()),
     };
@@ -862,6 +885,7 @@ fn run_desktop(
     mut early_settings: Settings,
     vanilla_root: std::path::PathBuf,
     started: Instant,
+    mut startup_capture: Option<sunrise_client::client_perf::StartupCapture>,
 ) -> Result<()> {
     let serve_integrated: sunrise_gameplay_common::game::integrated_link::Serve =
         |res, pack, options, settings, launch, flags, tasks, ready, resolver| {
@@ -910,6 +934,9 @@ fn run_desktop(
         &Progress::new(),
         &options.mods,
     )?;
+    if let Some(capture) = &mut startup_capture {
+        capture.mark("startup.resources.end");
+    }
     options.resources = loaded.root.clone();
     let resources = loaded.resources;
     let audio = if !options.execution_role.is_client() || options.headless {
@@ -934,6 +961,7 @@ fn run_desktop(
         std::mem::take(&mut loaded.client_applies),
         loaded.entity_models,
         None,
+        startup_capture,
         serve_integrated,
         run_component_harness_on_server,
         session_verifier(),

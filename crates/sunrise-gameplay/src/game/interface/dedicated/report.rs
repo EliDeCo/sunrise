@@ -9,6 +9,7 @@ use super::super::{
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 pub(in crate::game) use sunrise_gameplay::dedicated::report::*;
 use sunrise_level::chunk_streamer::job_stats;
@@ -130,6 +131,7 @@ impl crate::game::ServerGame<'_> {
         let t = state.perf_epoch.elapsed().as_secs_f64();
         match state.perf.start_capture(t, Path::new("reports"), options) {
             Ok(path) => {
+                state.memory_due = None;
                 log::info!("Sunrise: capturing to {}", path.display());
                 Some(path)
             }
@@ -321,6 +323,31 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
+    /// Waits until `next`, polling memory snapshots and recording between-tick streaming only while capturing.
+    pub(super) fn wait_for_next_dedicated_tick(
+        &mut self,
+        state: &mut super::ServerState,
+        next: &mut Instant,
+        paused: bool,
+    ) -> (Instant, Option<Duration>, Duration, Instant) {
+        if !state.perf.capturing() {
+            let wait_start = Instant::now();
+            let (behind, idle) =
+                self.with_turn(|g, lp| g.wait_for_next_server_tick(lp, next, paused));
+            return (wait_start, behind, idle, Instant::now());
+        }
+        self.with_turn(|g, lp| g.poll_server_memory_snapshot(lp, state));
+        let wait_start = Instant::now();
+        let (behind, idle) =
+            self.with_turn(|g, lp| g.wait_for_next_server_tick_with::<true>(lp, next, paused));
+        // `MinecraftServer.finishMeasuringTaskExecutionTime` ends the wait phase before reporting.
+        let tick_end = Instant::now();
+        state
+            .perf
+            .between_tick_chunk_streaming(&sunrise_level::spans::take_raw());
+        (wait_start, behind, idle, tick_end)
+    }
+
     /// Ends the capture and the recording beside it, if they run; `log_saved` reports the file when it is done.
     pub(super) fn finish_perf_capture(
         &self,
@@ -329,6 +356,7 @@ impl crate::game::ServerGame<'_> {
         reason: StopReason,
     ) {
         let recording = state.report.take();
+        state.memory_due = None;
         if !state.perf.capturing() {
             return;
         }
@@ -383,3 +411,168 @@ impl crate::game::ServerGame<'_> {
 }
 
 use sunrise_gameplay_common::game::memory_common::MemoryCommonGameExt1 as _;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::commands::pregen::PregenTask;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex, mpsc};
+    use sunrise_perf_format::{
+        BETWEEN_TICK_CHUNK_STREAMING, PartMerger, ProtoMessage, v1::Capture,
+    };
+    use sunrise_server_files::user_lists::{BanList, IpBanList, OpList, WhiteList};
+    use sunrise_sim::pregen::{Pregen, Shape};
+
+    struct ClearSpans;
+
+    impl Drop for ClearSpans {
+        fn drop(&mut self) {
+            let _ = sunrise_level::spans::take_raw();
+        }
+    }
+
+    fn queue_pregen(game: &mut crate::game::ServerGame<'_>) {
+        let now = Instant::now();
+        game.server.cmds.0.pregen = Some(PregenTask {
+            pregen: Pregen::new((0, 0), 0, Shape::Square),
+            dim: Dim::Overworld,
+            paused: false,
+            ran: Duration::ZERO,
+            resumed: now,
+            reported: now,
+            moved: now,
+            owner: None,
+        });
+    }
+
+    fn decode_server_capture(path: &Path) -> Capture {
+        let bytes = std::fs::read(path).unwrap();
+        let mut merger = PartMerger::new();
+        let inflated = merger.push(&bytes).unwrap();
+        merger.finish().unwrap();
+        Capture::decode(inflated.as_slice()).unwrap()
+    }
+
+    fn span_name(capture: &Capture, id: u32) -> &str {
+        capture
+            .strings
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.text.as_str())
+            .unwrap()
+    }
+
+    #[test]
+    fn wait_for_next_dedicated_tick_records_between_tick_streaming_only_while_capturing() {
+        let _lock = tick_profile::spans_test_lock();
+        let _clear = ClearSpans;
+        let _ = sunrise_level::spans::take_raw();
+        let dir = tempfile::tempdir().unwrap();
+        let capture_path = dir.path().join("capture.hzperf");
+        let (_tx, console) = mpsc::channel();
+        let lists = super::super::Lists {
+            ops: OpList::new(dir.path().join("ops.json")),
+            white: WhiteList::new(dir.path().join("whitelist.json")),
+            bans: BanList::new(dir.path().join("banned-players.json")),
+            ip_bans: IpBanList::new(dir.path().join("banned-ips.json")),
+            use_whitelist: false,
+            enforce_whitelist: false,
+            op_level: 4,
+            player_idle_timeout: 0,
+            stop: false,
+            autosave: true,
+        };
+        let mut state = super::super::ServerState {
+            lists: Arc::new(Mutex::new(lists)),
+            console,
+            empty_ticks: 0,
+            pause_when_empty_seconds: 0,
+            ticks: VecDeque::new(),
+            paused: false,
+            broadcast_console: false,
+            broadcast_rcon: false,
+            op_level: 4,
+            report: None,
+            memory_due: None,
+            perf: ServerPerf::new(0.0, 250.0),
+            perf_epoch: Instant::now(),
+            sunrise: SunriseOptions::default(),
+            view: (2, 2),
+            max_players: 1,
+            compression: 256,
+            game_mode: 0,
+            force_game_mode: false,
+        };
+        let mut resources = None;
+        let mut fixture = crate::game::game_tests::tests::server_game(&mut resources);
+        let game = fixture.game_mut();
+
+        queue_pregen(game);
+        let _ = sunrise_level::spans::take_raw();
+        let mut next = Instant::now();
+        let _ = game.wait_for_next_dedicated_tick(&mut state, &mut next, false);
+        assert!(
+            !sunrise_level::spans::take_raw()
+                .iter()
+                .any(|s| s.name == BETWEEN_TICK_CHUNK_STREAMING)
+        );
+        assert!(state.memory_due.is_none());
+
+        let plan = Plan {
+            seconds: 60,
+            samples: false,
+            timeline: false,
+            file: Some(capture_path.clone()),
+            trigger: Trigger::Console,
+            sampler: SamplerOptions::default(),
+        };
+        game.with_turn(|g, lp| {
+            let path = g.record_report(lp, &mut state, &plan);
+            assert_eq!(path.as_deref(), Some(capture_path.as_path()));
+            let mut tick_detail = None;
+            g.tick_server_spans(lp, false, |timing| {
+                if let Some(recording) = &mut state.report {
+                    recording.add(false);
+                }
+                tick_detail = Some(sunrise_sim::server_perf::TickDetail {
+                    cpu_ms: timing.cpu_ms,
+                    spans: timing.raw,
+                });
+            })
+            .unwrap();
+            state.perf.tick(
+                state.perf_epoch.elapsed().as_secs_f64(),
+                1.0,
+                tick_detail,
+                || g.perf_world_counts(lp),
+                || g.wire_bytes(),
+            );
+        });
+        queue_pregen(game);
+        let mut next = Instant::now();
+        let _ = game.wait_for_next_dedicated_tick(&mut state, &mut next, false);
+        assert!(state.memory_due.is_some());
+        game.with_turn(|g, lp| g.finish_perf_capture(lp, &mut state, StopReason::Normal));
+        assert!(state.memory_due.is_none());
+        let saved = state.perf.take_saved(true).pop().unwrap().unwrap();
+        let capture = decode_server_capture(&saved.path);
+        let summary = &capture.spans[0];
+        let between = summary
+            .between_tick_chunk_streaming
+            .as_ref()
+            .expect("expected between_tick_chunk_streaming summary");
+        assert_eq!(
+            span_name(&capture, between.name),
+            BETWEEN_TICK_CHUNK_STREAMING
+        );
+        assert!(between.seen >= 1);
+        assert!(between.wall_ms >= 0.0);
+        assert!(
+            !summary
+                .spans
+                .iter()
+                .any(|s| span_name(&capture, s.name) == BETWEEN_TICK_CHUNK_STREAMING)
+        );
+    }
+}

@@ -415,16 +415,17 @@ impl ClientGame<'_> {
         let text = match kept {
             Ok(deleted) => {
                 log::info!("Sunrise: {}", files::saved_line(&path));
-                stopped_reply(
-                    Stopped {
-                        ok: true,
-                        sides: vec![ProfileSide::Server],
-                        path: shown(&path),
-                        open_at: sunrise_client::client_perf::request::viewer(),
-                        removed: deleted.iter().map(|p| shown(p)).collect(),
-                    },
+                stopped_reply(Stopped {
+                    ok: true,
+                    sides: vec![ProfileSide::Server],
+                    path: shown(&path),
+                    open_at: sunrise_client::client_perf::request::viewer(),
+                    removed: deleted.iter().map(|p| shown(p)).collect(),
                     samples_missing,
-                )
+                    dropped_required: false,
+                    gpu: GpuSwitch::Off,
+                    complete: !samples_missing,
+                })
             }
             Err(e) => reply_text(&Failed {
                 error: e.to_string(),

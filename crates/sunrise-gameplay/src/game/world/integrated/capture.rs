@@ -14,7 +14,7 @@ use sunrise_perf_format::{
     files,
     v1::{GpuMode, Start, StopReason, Trigger},
 };
-use sunrise_sim::perf_types::{Failed, ProfileSide, StartOptions, Stopped, Threads};
+use sunrise_sim::perf_types::{Failed, GpuSwitch, ProfileSide, StartOptions, Stopped, Threads};
 use sunrise_sim::server_perf::{
     self, CaptureEnd, CaptureOptions, MAX_WINDOW_S, Role, SamplerOptions, ServerPerf, TickDetail,
 };
@@ -379,16 +379,19 @@ fn server_saved(side: &mut ServerSide, saved: io::Result<server_perf::Saved>) ->
             log::info!("Sunrise: {}", files::saved_line(&saved.path));
             let removed: Vec<String> = saved.deleted.iter().map(|p| shown(p)).collect();
             if let Some(reply) = reply {
-                let _ = reply.send(stopped_reply(
-                    Stopped {
-                        ok: true,
-                        sides: vec![ProfileSide::Server],
-                        path: shown(&saved.path),
-                        open_at: side.viewer.take().and_then(|lookup| lookup()),
-                        removed: removed.clone(),
-                    },
-                    saved.samples_missing,
-                ));
+                let _ = reply.send(stopped_reply(Stopped {
+                    ok: true,
+                    sides: vec![ProfileSide::Server],
+                    path: shown(&saved.path),
+                    open_at: side.viewer.take().and_then(|lookup| lookup()),
+                    removed: removed.clone(),
+                    samples_missing: saved.samples_missing,
+                    dropped_required: saved.dropped_required,
+                    gpu: GpuSwitch::from_mode(saved.gpu),
+                    complete: !saved.samples_missing
+                        && !saved.dropped_required
+                        && saved.reason == StopReason::Normal,
+                }));
             }
             Some(Done::Saved {
                 path: shown(&saved.path),
