@@ -886,8 +886,8 @@ reproducible by anyone, and show the same gameplay on both sides.
   `measured_seconds` after capture acknowledgment, saves each completed capture beside the JSON report
   (including with `--out`), and attaches the run record when `sunrise-perf` is available. Use `--no-profile`
   for an unrecorded run or `--profile=--no-samples` to keep the capture without CPU sampling. Each run
-  records `round`, `run_id` (with `-r<N>` suffixes across `--repeat` rounds so captures never overwrite one
-  another), `profile_recording`, the requested `profile_seconds` within the server's 600-second cap,
+  records `invocation`, `round`, `run_id` (scoped by invocation ID and `-r<N>` across `--repeat` rounds so
+  captures never overwrite one another even across repeated CLI calls), `profile_recording`, the requested `profile_seconds` within the server's 600-second cap,
   `profile_coverage`, and the basename in `profile` when saved. `profile_coverage` derives capture bounds
   and `stop_reason` directly from the saved `.hzperf` (marking capped, short, non-normal, or corrupt
   captures as not complete) and records `attached` (`false`, with `complete: false`, if

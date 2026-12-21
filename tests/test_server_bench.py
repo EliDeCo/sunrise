@@ -20,7 +20,7 @@ from tools.server_bench import (DONE, PERF, PUMPKIN_READY, REPORT_MAX_SECONDS, R
                                 plan_alternation, pumpkin_config, report_line,
                                 sample_server_window, select_bot_window, spawn_plan_equal,
                                 start_profile, work)
-from tools.server_bench_profile import read_capture_bounds
+from tools.server_bench_profile import CaptureBounds, build_capture_coverage, read_capture_bounds
 
 
 def _encode_varint(value: int) -> bytes:
@@ -489,7 +489,7 @@ class ServerBenchProfileTests(unittest.TestCase):
                     mock.patch.object(sb, 'bots_command', return_value=['true']), \
                     mock.patch.object(sb, 'Server', StubServer), \
                     mock.patch.object(sb, 'sample_server_window', return_value=(10.0, 20.0, [1000], [5.0], [], [], 0)), \
-                    mock.patch.object(sb.time, 'time', side_effect=[999.0, 999.5, 1000.0, 1010.0, 999.0, 999.5, 1000.0, 1010.0]), \
+                    mock.patch.object(sb.time, 'time', side_effect=[999.0, 999.5, 1000.0, 999.0, 999.5, 1000.0]), \
                     mock.patch.object(sb.time, 'sleep', return_value=None), \
                     mock.patch.object(sb.subprocess, 'run', return_value=SimpleNamespace(stdout='')), \
                     mock.patch('tools.server_bench_profile.attach_run', side_effect=fake_attach), \
@@ -498,17 +498,20 @@ class ServerBenchProfileTests(unittest.TestCase):
             report = json.loads((Path(folder) / 'server-bench' / 'report.json').read_text())
             runs = report['runs']
             self.assertEqual([r['round'] for r in runs], [1, 2])
-            self.assertEqual([r['profile'] for r in runs], ['sunrise-idle-1-r1.hzperf', 'sunrise-idle-1-r2.hzperf'])
-            self.assertEqual([r['run_id'] for r in runs], ['sunrise-idle-1-r1', 'sunrise-idle-1-r2'])
+            self.assertTrue(runs[0]['invocation'])
+            self.assertEqual(runs[0]['invocation'], runs[1]['invocation'])
+            expected_ids = [f'sunrise-idle-1-r{r["round"]}-{r["invocation"]}' for r in runs]
+            self.assertEqual([r['run_id'] for r in runs], expected_ids)
+            self.assertEqual([r['profile'] for r in runs], [f'{rid}.hzperf' for rid in expected_ids])
             for r in runs:
                 self.assertTrue((Path(folder) / 'server-bench' / r['profile']).is_file())
             self.assertEqual(len(attached), 2)
             self.assertNotEqual(attached[0][0], attached[1][0])
             self.assertNotEqual(attached[0][1], attached[1][1])
             self.assertEqual([rec['round'] for _, rec in attached], [1, 2])
-            self.assertEqual([rec['run_id'] for _, rec in attached], ['sunrise-idle-1-r1', 'sunrise-idle-1-r2'])
+            self.assertEqual([rec['run_id'] for _, rec in attached], expected_ids)
 
-            existing = Path(folder) / 'server-bench' / 'sunrise-idle-1-r1.hzperf'
+            existing = Path(folder) / 'server-bench' / runs[0]['profile']
             original = existing.read_bytes()
             dup_result = {'server': 'sunrise', 'measured_seconds': 10.0,
                           'measure_window': {'start_unix': 1000.0, 'end_unix': 1010.0, 'seconds': 10.0}}
@@ -517,7 +520,7 @@ class ServerBenchProfileTests(unittest.TestCase):
             (src_dir / CAPTURE_PATH).write_bytes(make_capture_bytes(1000.0, 10.0))
             finish_profile(FakeServer([SAVED_LINE], directory=src_dir),
                            _session(after_start=0, requested_seconds=10), dup_result,
-                           Path(folder) / 'server-bench', 'sunrise-idle-1-r1',
+                           Path(folder) / 'server-bench', runs[0]['run_id'],
                            run=lambda *a, **k: None, monotonic=FakeClock().monotonic, sleep=lambda _s: None)
             self.assertEqual(existing.read_bytes(), original)
             self.assertNotIn('profile', dup_result)
@@ -525,6 +528,66 @@ class ServerBenchProfileTests(unittest.TestCase):
             self.assertFalse(dup_result['profile_coverage']['saved'])
             self.assertFalse(dup_result['profile_coverage']['attached'])
             self.assertFalse(dup_result['profile_coverage']['complete'])
+
+    def test_second_invocation_with_same_arguments_retains_fresh_capture(self):
+        attached = []
+        payloads = [
+            make_capture_bytes(1000.0, 10.0, extra_top_level=_encode_len_delimited(19, b'first')),
+            make_capture_bytes(1000.0, 10.0, extra_top_level=_encode_len_delimited(19, b'second')),
+        ]
+        created = []
+
+        def fake_attach(capture, record, directory, run=subprocess.run):
+            attached.append((Path(capture), dict(record)))
+
+        class StubServer:
+            def __init__(self, command, directory, log_path, env=None):
+                idx = len(created)
+                created.append(idx)
+                self.directory = Path(directory)
+                self.process = SimpleNamespace(pid=42 + idx, poll=lambda: None)
+                source = self.directory / CAPTURE_PATH
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(payloads[idx])
+                self._lines = [STARTED_LINE, SAVED_LINE]
+
+            def wait_for(self, pattern, timeout, after=0):
+                return None
+
+            def count(self):
+                return 0
+
+            def console(self, line):
+                return None
+
+            def since(self, n):
+                return self._lines[n:]
+
+            def stop(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            with mock.patch.object(sb.lab, 'free_port', return_value=25569), \
+                    mock.patch.object(sb, 'server_command', return_value=['true']), \
+                    mock.patch.object(sb, 'Server', StubServer), \
+                    mock.patch.object(sb, 'sample_server_window', return_value=(10.0, 20.0, [1000], [5.0], [], [], 0)), \
+                    mock.patch.object(sb.time, 'time', side_effect=[999.0, 999.5, 1000.0, 999.0, 999.5, 1000.0]), \
+                    mock.patch.object(sb.time, 'sleep', return_value=None), \
+                    mock.patch('tools.server_bench_profile.attach_run', side_effect=fake_attach):
+                first = sb.run_once('sunrise', 0, 'idle', _bench_args(), out)
+                second = sb.run_once('sunrise', 0, 'idle', _bench_args(), out)
+            self.assertNotEqual(first['invocation'], second['invocation'])
+            self.assertNotEqual(first['run_id'], second['run_id'])
+            self.assertNotEqual(first['profile'], second['profile'])
+            for result, expected_bytes in ((first, payloads[0]), (second, payloads[1])):
+                cov = result['profile_coverage']
+                self.assertTrue(cov['saved'])
+                self.assertTrue(cov['complete'])
+                self.assertTrue(cov['attached'])
+                self.assertEqual((out / result['profile']).read_bytes(), expected_bytes)
+            self.assertEqual([rec['run_id'] for _, rec in attached], [first['run_id'], second['run_id']])
+            self.assertEqual([rec['invocation'] for _, rec in attached], [first['invocation'], second['invocation']])
 
     def test_stale_start_and_save_pairs_are_ignored(self):
         clock = FakeClock()
@@ -675,6 +738,81 @@ class ServerBenchProfileTests(unittest.TestCase):
             start_at=10.0, deadline=20.0,
         )
         self.assertEqual((start, end, sleeps, queries, rss, ticks), (10.0, 20.0, [], [], [], []))
+
+    def test_deadline_crossing_query_is_discarded_and_window_aligned(self):
+        clock = FakeClock(start=0.0)
+        seen_timeouts = []
+        server = FakeServer(process=SimpleNamespace(pid=99, poll=lambda: None))
+
+        def slow_query(_srv, timeout=5.0):
+            seen_timeouts.append(timeout)
+            if clock.now == 6.0:
+                clock.now = 11.0
+                return {'average': 99.0, 'p50': 99.0, 'p95': 99.0, 'p99': 99.0}
+            return {'average': 2.0, 'p50': 2.0, 'p95': 2.0, 'p99': 2.0}
+
+        start, end, rss, cpu, ticks, _, failures = sample_server_window(
+            server, 10, sample_usage=lambda _pid: (1024, clock.monotonic()),
+            query_tick=slow_query, interval=1.0, query_interval=5.0,
+            monotonic=clock.monotonic, sleep=clock.sleep, start_at=0.0, deadline=10.0,
+        )
+        self.assertEqual(seen_timeouts, [9.0, 4.0])
+        self.assertEqual((start, end, failures), (0.0, 10.0, 0))
+        self.assertEqual(ticks, [{'average': 2.0, 'p50': 2.0, 'p95': 2.0, 'p99': 2.0}])
+        self.assertEqual((len(rss), len(cpu)), (6, 6))
+        bot_window = select_bot_window([(0.0, {'t': 0}), (5.0, {'t': 5}), (10.0, {'t': 10}), (10.5, {'t': 11})],
+                                       start, end)
+        self.assertEqual([s['t'] for s in bot_window], [0, 5, 10])
+
+        session = _session(requested_seconds=10)
+        full_cov = build_capture_coverage(
+            session, end - start, 1000.0, 1000.0 + (end - start),
+            CaptureBounds(started_unix_s=1000.0, duration_s=10.0, stop_reason='normal'), attached=True)
+        self.assertTrue(full_cov['complete'])
+        short_cov = build_capture_coverage(
+            session, end - start, 1000.0, 1000.0 + (end - start),
+            CaptureBounds(started_unix_s=1000.0, duration_s=2.0, stop_reason='normal'), attached=True)
+        self.assertFalse(short_cov['complete'])
+        self.assertTrue(short_cov['partial'])
+
+        load_clock = FakeClock(start=0.0)
+        load_timeouts = []
+
+        def slow_load(timeout=5.0):
+            load_timeouts.append(timeout)
+            if load_clock.now == 6.0:
+                load_clock.now = 11.0
+                return {'tps': 10.0, 'mspt': {'average': 99.0, 'p50': 99.0, 'p95': 99.0, 'p99': 99.0}, 'players': []}
+            return {'tps': 20.0, 'mspt': {'average': 2.0, 'p50': 2.0, 'p95': 2.0, 'p99': 2.0}, 'players': []}
+
+        l_start, l_end, l_rss, _, l_ticks, l_samples, l_failures = sample_server_window(
+            server, 10, sample_usage=lambda _pid: (1024, load_clock.monotonic()),
+            query_tick=slow_query, load_status=slow_load, interval=1.0, query_interval=5.0,
+            monotonic=load_clock.monotonic, sleep=load_clock.sleep, start_at=0.0, deadline=10.0,
+        )
+        self.assertEqual(load_timeouts, [9.0, 4.0])
+        self.assertEqual((l_start, l_end, l_failures), (0.0, 10.0, 0))
+        self.assertEqual(len(l_rss), 6)
+        self.assertEqual(len(l_ticks), 1)
+        self.assertEqual(len(l_samples), 1)
+
+    def test_tick_query_and_entity_load_status_bound_timeout(self):
+        self.assertIsNone(sb.tick_query(FakeServer(), timeout=0.0))
+        clock = FakeClock(start=0.0)
+        server = FakeServer()
+        with mock.patch.object(sb.time, 'monotonic', side_effect=clock.monotonic), \
+                mock.patch.object(sb.time, 'sleep', side_effect=clock.sleep):
+            self.assertIsNone(sb.tick_query(server, timeout=0.12))
+        self.assertAlmostEqual(clock.now, 0.12, places=6)
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            sb.entity_load_status(Path('.'), timeout=0.0)
+        with mock.patch.object(sb.subprocess, 'run', return_value=SimpleNamespace(stdout='{}')) as run:
+            sb.entity_load_status(Path('.'), timeout=2.5)
+        self.assertEqual(run.call_args.kwargs['timeout'], 2.5)
+        with mock.patch.object(sb.subprocess, 'run', return_value=SimpleNamespace(stdout='{}')) as run:
+            sb.entity_load_status(Path('.'), timeout=12.0)
+        self.assertEqual(run.call_args.kwargs['timeout'], 5.0)
 
     def test_over_cap_run_marks_partial_coverage_and_matches_attachment(self):
         clock = FakeClock(start=100.0)

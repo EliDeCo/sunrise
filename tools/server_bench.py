@@ -92,6 +92,7 @@ from tools.server_bench_profile import (
     build_failed_profile_coverage,
     build_profile_coverage,
     finish_profile,
+    make_invocation_id,
     report_line,
     sample_server_window,
     saved_capture,
@@ -366,19 +367,25 @@ def pumpkin_config(text, port, args, properties=PROPERTIES):
     return head + rest
 
 
-def tick_query(server):
+def tick_query(server, timeout=5.0):
     """Asks `tick query` and reads the average and percentiles it prints (both servers print the same)."""
+    if timeout <= 0:
+        return None
     start = server.count()
     server.console('tick query')
-    deadline = time.time() + 5
+    deadline = time.monotonic() + min(5.0, timeout)
     average = percentiles = None
-    while time.time() < deadline and (average is None or percentiles is None):
+    while (remaining := deadline - time.monotonic()) > 0 and (average is None or percentiles is None):
         for line in server.since(start):
             if (m := TICK_AVERAGE.search(line)) and average is None:
                 average = float(m.group(1))
             if (m := TICK_PERCENTILES.search(line)) and percentiles is None:
                 percentiles = tuple(float(g) for g in m.groups())
-        time.sleep(0.05)
+        if average is not None and percentiles is not None:
+            break
+        if (remaining := deadline - time.monotonic()) <= 0:
+            break
+        time.sleep(min(0.05, remaining))
     if average is None or percentiles is None:
         return None
     return {'average': average, 'p50': percentiles[0], 'p95': percentiles[1], 'p99': percentiles[2]}
@@ -465,10 +472,13 @@ def populate(server, spec, seed):
             server.console(f'execute at @r run summon {kind} ~{dx} ~3 ~{dz} {data}'.rstrip())
 
 
-def entity_load_status(directory):
+def entity_load_status(directory, timeout=5.0):
     """Read the server's own TPS, tick timings and per-player latency."""
+    budget = min(5.0, timeout)
+    if budget <= 0:
+        raise subprocess.TimeoutExpired('status', 0.0)
     result = subprocess.run([BIN / f'sunrise-server{EXE}', '--dir', directory, 'status', '--json'],
-                            check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+                            check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=budget)
     return (json.loads(result.stdout).get('sample') or {}).get('game') or {}
 
 
@@ -873,7 +883,7 @@ def prepare_entity_load(server, directory, bots, args, deadline):
     server.wait_for(re.escape(ready), max(0, deadline - time.monotonic()))
 
 
-def run_once(kind, bots, behaviour, args, out, round_num=1):
+def run_once(kind, bots, behaviour, args, out, round_num=1, invocation_id=None):
     base_name = f'{kind}-{behaviour}-{bots}'
     if args.spread_bots:
         base_name += f'-spread-{args.spread_bots}'
@@ -883,7 +893,10 @@ def run_once(kind, bots, behaviour, args, out, round_num=1):
         base_name += f'-plan-{args.spawn_plan.stem}'
         if args.out is not None:
             base_name += f'-{args.out.stem}'
-    name = f'{base_name}-r{round_num}' if getattr(args, 'repeat', 1) > 1 else base_name
+    invocation_id = invocation_id or make_invocation_id()
+    run_id = (f'{base_name}-r{round_num}-{invocation_id}' if getattr(args, 'repeat', 1) > 1
+              else f'{base_name}-{invocation_id}')
+    name = run_id
     plan = parse_spawn_plan(args.spawn_plan) if args.spawn_plan else None
     directory = out / name
     shutil.rmtree(directory, ignore_errors=True)
@@ -908,8 +921,9 @@ def run_once(kind, bots, behaviour, args, out, round_num=1):
         'server': kind,
         'bots': bots,
         'behaviour': behaviour,
+        'invocation': invocation_id,
         'round': round_num,
-        'run_id': name,
+        'run_id': run_id,
         'profile_recording': False,
     }
     entity_load = args.spread_bots or args.water_stands
@@ -995,9 +1009,9 @@ def run_once(kind, bots, behaviour, args, out, round_num=1):
             plan_record['capture_boundaries']['wall_start_unix'] = round(wall_start, 3)
         measure_start, measure_end, rss, cpu, ticks, load_samples, sample_failures = sample_server_window(
             server, args.seconds, sample_usage=tree_usage, query_tick=tick_query,
-            load_status=(lambda: entity_load_status(directory)) if entity_load else None,
+            load_status=(lambda timeout=5.0: entity_load_status(directory, timeout=timeout)) if entity_load else None,
             start_at=measure_start, deadline=deadline)
-        wall_end = time.time()
+        wall_end = wall_start + (measure_end - measure_start)
         measured_seconds = round(measure_end - measure_start, 3)
         result['measured_seconds'] = measured_seconds
         result['measure_window'] = {
@@ -1218,13 +1232,14 @@ def main():
     args.pumpkin_files = None
     out = lab.LOCAL / 'server-bench'
     out.mkdir(parents=True, exist_ok=True)
+    invocation_id = make_invocation_id()
     runs = []
     for round_num in range(1, args.repeat + 1):
         for behaviour in args.behaviour.split(','):
             for bots in [int(b) for b in args.bots.split(',')]:
                 for kind in args.servers.split(','):
                     print(f'{kind}, {bots} {behaviour} bots...', flush=True)
-                    result = run_once(kind, bots, behaviour, args, out, round_num=round_num)
+                    result = run_once(kind, bots, behaviour, args, out, round_num=round_num, invocation_id=invocation_id)
                     result['round'] = round_num
                     runs.append(result)
                     print(json.dumps(result), flush=True)

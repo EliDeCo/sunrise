@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import gzip
+import inspect
 import json
 import math
 import os
@@ -11,6 +12,7 @@ import shutil
 import struct
 import subprocess
 import time
+import uuid
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -180,6 +182,27 @@ def benchmark_server_env(base_env=None) -> dict[str, str]:
     for key in STRIPPED_PROFILE_ENV:
         env.pop(key, None)
     return env
+
+
+def make_invocation_id() -> str:
+    """Return a unique UTC-stamped identifier for one benchmark invocation."""
+    return f'{time.strftime("%Y%m%d-%H%M%S", time.gmtime())}-{uuid.uuid4().hex[:6]}'
+
+
+def _call_with_timeout(fn, *args, timeout):
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return fn(*args)
+    if any(p.name == 'timeout' or p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+        return fn(*args, timeout=timeout)
+    positional = [
+        p for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if len(positional) > len(args) or any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params):
+        return fn(*args, timeout)
+    return fn(*args)
 
 
 def report_line(seconds, extra=''):
@@ -368,10 +391,13 @@ def finish_profile(server, session, result, out, name, *, run=subprocess.run,
         if not source.is_absolute():
             source = directory / source
         out.mkdir(parents=True, exist_ok=True)
-        if dest.exists():
-            raise RuntimeError(f'refusing to overwrite existing capture {dest.name}')
-        shutil.copyfile(source, dest)
-        copied = True
+        try:
+            with source.open('rb') as src:
+                with dest.open('xb') as dst:
+                    copied = True
+                    shutil.copyfileobj(src, dst)
+        except FileExistsError:
+            raise RuntimeError(f'refusing to overwrite existing capture {dest.name}') from None
         bounds = read_capture_bounds(dest)
     except (RuntimeError, OSError, ValueError, EOFError, zlib.error) as error:
         if copied:
@@ -424,19 +450,31 @@ def sample_server_window(
         if now > measure_deadline:
             break
         r, c = sample_usage(server.process.pid)
+        sampled_at = monotonic()
+        if sampled_at > measure_deadline:
+            break
         rss.append(r)
-        dt = now - last_time
+        dt = sampled_at - last_time
         cpu.append((c - last_cpu) / dt * 100 if dt > 0 else 0.0)
-        last_cpu, last_time = c, now
-        if now >= next_query and monotonic() < measure_deadline:
+        last_cpu, last_time = c, sampled_at
+        now = sampled_at
+        if now >= next_query:
+            query_started = monotonic()
+            query_remaining = measure_deadline - query_started
+            if query_remaining <= 0:
+                break
             if load_status is not None:
                 try:
-                    game = load_status()
+                    game = _call_with_timeout(load_status, timeout=query_remaining)
                     if not game:
                         raise ValueError('no game status sample')
                 except (subprocess.SubprocessError, OSError, ValueError):
+                    if monotonic() > measure_deadline:
+                        break
                     sample_failures += 1
                 else:
+                    if monotonic() > measure_deadline:
+                        break
                     ticks.append(game['mspt'])
                     load_samples.append({
                         'seconds': round(now - measure_start, 2),
@@ -452,10 +490,14 @@ def sample_server_window(
                             for p in game['players']
                         },
                     })
-            elif (t := query_tick(server)) is not None:
-                ticks.append(t)
+            else:
+                t = _call_with_timeout(query_tick, server, timeout=query_remaining)
+                if monotonic() > measure_deadline:
+                    break
+                if t is not None:
+                    ticks.append(t)
             next_query = now + query_interval
-    return measure_start, monotonic(), rss, cpu, ticks, load_samples, sample_failures
+    return measure_start, min(monotonic(), measure_deadline), rss, cpu, ticks, load_samples, sample_failures
 
 
 def select_bot_window(measured, measure_start, measure_end):
