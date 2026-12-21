@@ -647,6 +647,8 @@ mod tests {
         let cohort = Arc::new(Cohort::default());
         let done: Vec<Arc<AtomicU64>> = (0..2).map(|_| Arc::new(AtomicU64::new(0))).collect();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (bot0_tick1_tx, bot0_tick1_rx) = std::sync::mpsc::channel();
+        let (blocked_tx, blocked_rx) = std::sync::mpsc::sync_channel(1);
         let fast = {
             let (c, counter) = (cohort.clone(), done[0].clone());
             thread::spawn(move || {
@@ -655,6 +657,9 @@ mod tests {
                     tick = next;
                     counter.store(tick, Ordering::Release);
                     c.notify_bot_completed(tick);
+                    if tick == 1 {
+                        let _ = bot0_tick1_tx.send(());
+                    }
                 }
             })
         };
@@ -678,7 +683,13 @@ mod tests {
             thread::spawn(move || {
                 c.run_pacer(
                     Duration::from_millis(1),
-                    |target| done.iter().all(|d| d.load(Ordering::Acquire) >= target),
+                    |target| {
+                        let reached = done.iter().all(|d| d.load(Ordering::Acquire) >= target);
+                        if target == 1 && !reached {
+                            let _ = blocked_tx.try_send(());
+                        }
+                        reached
+                    },
                     |req| {
                         let counts: Vec<u64> =
                             done.iter().map(|d| d.load(Ordering::Acquire)).collect();
@@ -688,8 +699,9 @@ mod tests {
             })
         };
         cohort.schedule(Some(4), BoundaryKind::Snapshot, false);
-        thread::sleep(Duration::from_millis(20));
-        // Fast peer finished tick 1, slow peer is still on tick 0; tick 2 must not be released.
+        bot0_tick1_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        blocked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Fast peer finished tick 1 and pacer blocked on slow peer; tick 2 must not be released.
         assert_eq!(done[0].load(Ordering::Acquire), 1);
         assert_eq!(done[1].load(Ordering::Acquire), 0);
         release_tx.send(()).unwrap();

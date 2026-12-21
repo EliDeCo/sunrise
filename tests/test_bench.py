@@ -363,8 +363,16 @@ class ReferenceTests(unittest.TestCase):
                                        'end_drained_tick': 103, 'game_ticks': 4, 'bot_ticks': 12})],
              'start boundary fence invalid'),
             (aa + [ab[0], pair('ab', 2, 'ba', 10, 12,
+                               window={'start_tick': 100, 'end_tick': 104, 'start_drained_tick': 99,
+                                       'end_drained_tick': 99, 'game_ticks': 4, 'bot_ticks': 12})],
+             'end_drained_tick (99) precedes start_tick (100)'),
+            (aa + [ab[0], pair('ab', 2, 'ba', 10, 12,
                                raw_ticks={'mspt': dict.fromkeys(bench.METRICS, 12), 'method_ns': [12_000_000] * 3})],
-             'raw_ticks count (3) disagrees with tick span (100..104)'),
+             'raw_ticks count (3) disagrees with scored span (100..=103)'),
+            (aa + [ab[0], pair('ab', 2, 'ba', 10, 12,
+                               raw_ticks={'mspt': dict.fromkeys(bench.METRICS, 12), 'method_ns': [12_000_000] * 4,
+                                          'fenced_sample_count': 5})],
+             'fenced_sample_count (5) disagrees with tick span (100..104)'),
             (aa + [ab[0], pair('ab', 2, 'ba', 10, 12, per_bot_work=None)], 'missing per_bot_work'),
             (aa + [ab[0], pair('ab', 2, 'ba', 10, 12, loaded={'players': 1, 'entities': 50, 'items': 0})],
              'differs in loaded.players'),
@@ -375,6 +383,63 @@ class ReferenceTests(unittest.TestCase):
                 verdict = bench.compare(cohort, bounds)
                 self.assertEqual(verdict['verdict'], 'inconclusive')
                 self.assertIn(reason, ' '.join(verdict['reasons']))
+
+    def test_late_observer_fence_trims_post_drain_samples_and_stays_equal(self):
+        # 1,200 identical 12 ms workload samples (ticks 100..=1299); arm B adds 100 trailing 2 ms post-drain samples.
+        def build_run(post_drain_count):
+            events = [{'game_tick': 100, 'drained_game_tick': 99}]
+            events.extend({'tick_method_ns': 12_000_000} for _ in range(1200))
+            events.extend({'tick_method_ns': 2_000_000} for _ in range(post_drain_count))
+            end_tick = 1300 + post_drain_count
+            events.append({'game_tick': end_tick, 'drained_game_tick': 1299})
+            raw = bench.tick_window(events, 0, len(events) - 1)
+            bot = {
+                'name': 'Bot0', 'bot_ticks': 1200, 'pulled_back': 0, 'waited_ticks': 0,
+                'attacks': 0, 'moves': 1200, 'hotbar': 0, 'placements': 0,
+                'activity_ticks': {'wander': 1200, 'travel': 0, 'stand': 0, 'hotbar': 0, 'hunt': 0, 'build': 0},
+                'start_chunk': [0, 0], 'end_chunk': [1, 0], 'chunk_transitions': 1,
+                'chunks_digest': '0123456789abcdef', 'moves_digest': '1122334455667788',
+                'targets_digest': 'fedcba9876543210',
+            }
+            return {
+                'raw_ticks': raw,
+                'window': {'start_tick': 100, 'end_tick': end_tick, 'start_drained_tick': 99,
+                           'end_drained_tick': 1299, 'scored_game_ticks': 1200,
+                           'post_drain_ticks': post_drain_count, 'game_ticks': end_tick - 100, 'bot_ticks': 1200},
+                'world_sha256': 'world', 'spread_positions': [],
+                'work': {'joined': 0, 'bot_ticks': 1200, 'pulled_back': 0, 'waited_ticks': 0,
+                         'attacks': 0, 'moves': 1200, 'hotbar': 0, 'placements': 0,
+                         'chunks': 100, 'unique': 100, 'forgotten': 0, 'resent': 0,
+                         'activity_ticks': dict(bot['activity_ticks'])},
+                'per_bot_work': [bot],
+                'loaded_start': {'players': 1, 'entities': 10, 'items': 0},
+                'loaded': {'players': 1, 'entities': 10, 'items': 0},
+                'server_binary': {'sha256': 'server'}, 'engine_binary': {'sha256': 'engine'},
+                'resources_manifest': {'sha256': 'resources'}, 'bot_binary': {'sha256': 'bots'},
+            }
+
+        arm_a = build_run(0)
+        arm_b = build_run(100)
+        self.assertEqual(arm_b['raw_ticks']['mspt']['median'], 12.0)
+        self.assertEqual(arm_b['raw_ticks']['count'], 1200)
+        self.assertEqual(arm_b['raw_ticks']['fenced_sample_count'], 1300)
+        self.assertEqual(arm_b['raw_ticks']['post_drain_ticks'], 100)
+        pairs = [
+            {'stage': 'aa', 'index': 1, 'order': 'ab', 'runs': {'a': arm_a, 'b': arm_a}},
+            {'stage': 'aa', 'index': 2, 'order': 'ba', 'runs': {'a': arm_a, 'b': arm_a}},
+            {'stage': 'ab', 'index': 1, 'order': 'ab', 'runs': {'a': arm_a, 'b': arm_b}},
+            {'stage': 'ab', 'index': 2, 'order': 'ba', 'runs': {'a': arm_a, 'b': arm_b}},
+        ]
+        verdict = bench.compare(pairs, dict.fromkeys(bench.METRICS, 1.0))
+        self.assertEqual(verdict['verdict'], 'equal')
+        self.assertEqual(verdict['diagnostics'][2]['post_drain_ticks'], {'a': 0, 'b': 100})
+
+        with self.assertRaisesRegex(RuntimeError, 'precedes start tick'):
+            bench.tick_window([
+                {'game_tick': 100, 'drained_game_tick': 99},
+                {'tick_method_ns': 12_000_000},
+                {'game_tick': 101, 'drained_game_tick': 99},
+            ], 0, 2)
 
     def test_measured_per_bot_work_computes_deltas_and_rejects_unhealthy_bots(self):
         def bot(name, ticks, moves, chunks, end_chunk, digest, **extra):
@@ -467,15 +532,23 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(len(cpu), 1)
         self.assertFalse(any(cmd == 'tick query' for _, cmd in asked))
 
-        # A 1-second window still collects RSS/CPU and rolling MSPT without exceeding deadline.
-        now_1s = [200.0]
-        _, window_1s, ticks_1s, rss_1s, cpu_1s, _, _ = bench.measure_window(
-            FakeServer(), bench.SERVERS['sunrise'], 1, clock=lambda: now_1s[0],
-            sleep=lambda dt: now_1s.__setitem__(0, now_1s[0] + dt),
-            usage_fn=lambda pid: (50_000_000, (now_1s[0] - 200.0) * 0.5),
-        )
-        self.assertEqual(window_1s, 1.0)
-        self.assertEqual((len(rss_1s), len(cpu_1s), len(ticks_1s)), (1, 1, 1))
+        # 1 s, 2 s and 3 s windows with 1 ms process sampling each collect RSS/CPU and rolling MSPT.
+        for seconds in (1, 2, 3):
+            with self.subTest(seconds=seconds):
+                now_s = [200.0]
+
+                def fast_usage(pid, clock_ref=now_s):
+                    clock_ref[0] += 0.001
+                    return (50_000_000, (clock_ref[0] - 200.0) * 0.5)
+
+                _, window_s, ticks_s, rss_s, cpu_s, _, _ = bench.measure_window(
+                    FakeServer(), bench.SERVERS['sunrise'], seconds, clock=lambda r=now_s: r[0],
+                    sleep=lambda dt, r=now_s: r.__setitem__(0, r[0] + dt), usage_fn=fast_usage,
+                )
+                self.assertEqual(window_s, float(seconds))
+                self.assertGreaterEqual(len(rss_s), 1)
+                self.assertGreaterEqual(len(cpu_s), 1)
+                self.assertGreaterEqual(len(ticks_s), 1)
 
     def test_run_once_ties_atomic_boundaries_without_separate_window_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -72,20 +72,40 @@ def tick_window(events, start, end):
     start_ev, end_ev = events[start], events[end]
     first = start_ev['game_tick']
     last = end_ev['game_tick']
+    start_drained = start_ev.get('drained_game_tick')
+    end_drained = end_ev.get('drained_game_tick')
     for label, ev in (('start', start_ev), ('end', end_ev)):
         drained = ev.get('drained_game_tick')
         if drained is not None and not (isinstance(drained, int) and isinstance(ev.get('game_tick'), int)
                                         and drained < ev['game_tick']):
             raise RuntimeError(
                 f'{label} boundary fence failed: drained_game_tick={drained} is not before game_tick={ev.get("game_tick")}')
-    samples = [event['tick_method_ns'] for event in events[start + 1:end] if 'tick_method_ns' in event]
+    fenced_samples = [event['tick_method_ns'] for event in events[start + 1:end] if 'tick_method_ns' in event]
     if (not isinstance(first, int) or not isinstance(last, int) or last <= first
-            or len(samples) != last - first or any(type(ns) is not int or ns <= 0 for ns in samples)):
-        raise RuntimeError(f'incomplete debug tick stream: {len(samples)} samples for ticks {first} to {last}')
-    ordered = sorted(samples)
+            or len(fenced_samples) != last - first or any(type(ns) is not int or ns <= 0 for ns in fenced_samples)):
+        raise RuntimeError(
+            f'incomplete debug tick stream: {len(fenced_samples)} samples for ticks {first} to {last}')
+    if end_drained is not None:
+        if end_drained < first:
+            raise RuntimeError(
+                f'end boundary drained tick {end_drained} precedes start tick {first}')
+        scored_count = end_drained - first + 1
+        scored_samples = fenced_samples[:scored_count]
+        post_drain_ticks = last - 1 - end_drained
+    else:
+        scored_samples = fenced_samples
+        post_drain_ticks = 0
+    ordered = sorted(scored_samples)
     figures = {'median': statistics.median(ordered) / 1e6}
     figures.update({f'p{p}': ordered[math.ceil(len(ordered) * p / 100) - 1] / 1e6 for p in (95, 99)})
-    return {'source': 'debug tick method', 'method_ns': samples, 'mspt': figures}
+    return {
+        'source': 'debug tick method',
+        'method_ns': scored_samples,
+        'count': len(scored_samples),
+        'fenced_sample_count': len(fenced_samples),
+        'post_drain_ticks': post_drain_ticks,
+        'mspt': figures,
+    }
 
 
 def measured_work(first, last, samples, wanted):
@@ -289,18 +309,38 @@ def _check_per_bot_workload(a, b, label):
 def _check_tick_boundaries(run, arm_label):
     problems = []
     window = run.get('window') or {}
-    for side in ('start', 'end'):
-        drained = window.get(f'{side}_drained_tick')
-        tick = window.get(f'{side}_tick')
+    start_tick, end_tick = window.get('start_tick'), window.get('end_tick')
+    start_drained = window.get('start_drained_tick')
+    end_drained = window.get('end_drained_tick')
+    for side, drained, tick in (('start', start_drained, start_tick), ('end', end_drained, end_tick)):
         if drained is not None and not (isinstance(drained, int) and isinstance(tick, int) and drained < tick):
             problems.append(f'{arm_label} {side} boundary fence invalid (drained={drained}, tick={tick})')
+    if (isinstance(start_tick, int) and isinstance(end_drained, int) and end_drained < start_tick):
+        problems.append(
+            f'{arm_label} end_drained_tick ({end_drained}) precedes start_tick ({start_tick})')
     raw = run.get('raw_ticks') or {}
     method_ns = raw.get('method_ns')
-    start_tick, end_tick = window.get('start_tick'), window.get('end_tick')
-    if method_ns is not None and isinstance(start_tick, int) and isinstance(end_tick, int):
-        if len(method_ns) != end_tick - start_tick or end_tick <= start_tick:
+    fenced_count = raw.get('fenced_sample_count')
+    if isinstance(start_tick, int) and isinstance(end_tick, int):
+        if end_tick <= start_tick:
+            problems.append(f'{arm_label} invalid tick span ({start_tick}..{end_tick})')
+        elif fenced_count is not None and fenced_count != end_tick - start_tick:
+            problems.append(
+                f'{arm_label} fenced_sample_count ({fenced_count}) disagrees with tick span ({start_tick}..{end_tick})')
+    if method_ns is not None:
+        if raw.get('count') is not None and raw['count'] != len(method_ns):
+            problems.append(f'{arm_label} raw_ticks count ({raw["count"]}) disagrees with method_ns ({len(method_ns)})')
+        if isinstance(start_tick, int) and isinstance(end_drained, int) and end_drained >= start_tick:
+            expected_scored = end_drained - start_tick + 1
+            if len(method_ns) != expected_scored:
+                problems.append(
+                    f'{arm_label} raw_ticks count ({len(method_ns)}) disagrees with scored span ({start_tick}..={end_drained})')
+        elif isinstance(start_tick, int) and isinstance(end_tick, int) and len(method_ns) != end_tick - start_tick:
             problems.append(
                 f'{arm_label} raw_ticks count ({len(method_ns)}) disagrees with tick span ({start_tick}..{end_tick})')
+    if (raw.get('post_drain_ticks') is not None and isinstance(end_tick, int) and isinstance(end_drained, int)
+            and raw['post_drain_ticks'] != end_tick - 1 - end_drained):
+        problems.append(f'{arm_label} post_drain_ticks ({raw["post_drain_ticks"]}) disagrees with end fence')
     return problems
 
 
@@ -308,6 +348,7 @@ def _pair_diagnostics(pair, a, b):
     """Server-dependent counters retained per pair to explain performance deltas."""
     work_a, work_b = a.get('work') or {}, b.get('work') or {}
     win_a, win_b = a.get('window') or {}, b.get('window') or {}
+    raw_a, raw_b = a.get('raw_ticks') or {}, b.get('raw_ticks') or {}
     return {
         'stage': pair['stage'],
         'index': pair['index'],
@@ -318,6 +359,7 @@ def _pair_diagnostics(pair, a, b):
             'a': {'start': win_a.get('start_drained_tick'), 'end': win_a.get('end_drained_tick')},
             'b': {'start': win_b.get('start_drained_tick'), 'end': win_b.get('end_drained_tick')},
         },
+        'post_drain_ticks': {'a': raw_a.get('post_drain_ticks'), 'b': raw_b.get('post_drain_ticks')},
         'server_work': {key: _delta_pair(work_a.get(key), work_b.get(key)) for key in SERVER_WORK_FIELDS},
         'loaded_start': {'a': a.get('loaded_start'), 'b': b.get('loaded_start')},
         'loaded': {'a': a.get('loaded'), 'b': b.get('loaded')},

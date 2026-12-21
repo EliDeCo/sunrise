@@ -208,7 +208,7 @@ def measure_window(server, supports, seconds, profile=None, start_profile_fn=Non
         if on_window_started is not None:
             on_window_started()
         sample_step = min(1.0, seconds / 2.0)
-        tick_margin = min(1.0, seconds / 2.0)
+        tick_margin = min(1.0, seconds * 0.25)
         rss, cpu = [], []
         ticks = [] if supports['tick_query'] else None
         usage = usage_fn(server.process.pid)
@@ -240,7 +240,7 @@ def measure_window(server, supports, seconds, profile=None, start_profile_fn=Non
                     cpu.append((u[1] - last_cpu) / (sampled_at - last_time) * 100)
                     last_cpu, last_time = u[1], sampled_at
             now = clock()
-            if (ticks is not None and now >= next_query and deadline - now >= tick_margin
+            if (ticks is not None and now >= next_query and now < deadline and deadline - now >= tick_margin
                     and not (window_done and window_done())):
                 ticks.append(server.ask('tick query', parse_tick_query, timeout=30))
                 next_query = clock() + 5
@@ -368,11 +368,17 @@ def run_once(kind, args, out, profile_seconds=None):
             )
             gametime, window, ticks, rss, cpu, profile_proc, profile_error = measured
             (start, first), (end, last) = boundaries
+            start_drained = first.get('drained_game_tick')
+            end_drained = last.get('drained_game_tick')
             result['window'] = {
                 'start_tick': gametime[0],
                 'end_tick': gametime[1],
-                'start_drained_tick': first.get('drained_game_tick'),
-                'end_drained_tick': last.get('drained_game_tick'),
+                'start_drained_tick': start_drained,
+                'end_drained_tick': end_drained,
+                'scored_game_ticks': (None if gametime[0] is None or end_drained is None
+                                      else end_drained - gametime[0] + 1),
+                'post_drain_ticks': (None if gametime[1] is None or end_drained is None
+                                     else gametime[1] - 1 - end_drained),
                 'game_ticks': None if None in gametime else gametime[1] - gametime[0],
                 'start_bot_tick': first.get('bot_tick'),
                 'end_bot_tick': last.get('bot_tick'),

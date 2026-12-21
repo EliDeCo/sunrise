@@ -991,12 +991,15 @@ is never released until every live bot has completed tick `t`) over a fixed warm
 a fixed window tick count. At both window boundaries, all bots pause at the exact boundary tick while a
 two-phase fence runs: first, every bot sends `time query gametime` on its own TCP connection so all
 in-flight inputs for ticks `<= bot_tick` are processed in server ticks `<= drained_game_tick`; second,
-`Bot0` queries `time query gametime` until it receives a `game_tick > drained_game_tick`, ensuring the
-end-of-tick `DebugSample` for `drained_game_tick` has already arrived before `Bot0`'s reader emits one
-atomic JSON event containing `game_tick`, `drained_game_tick`, `bot_tick`, and the per-bot snapshot.
-Rolling `tick query` console probes stop before the window deadline so they do not delay the end boundary.
-Runs with `drained_game_tick >= game_tick`, missing samples, or a sample-count mismatch against
-`end_tick - start_tick` are rejected. The raw nanoseconds measure the tick method, including level and
+`Bot0` queries `time query gametime` until it receives a `game_tick > drained_game_tick`, confirming
+receipt of the end-of-tick `DebugSample` for `drained_game_tick` before `Bot0`'s reader emits one atomic
+JSON event containing `game_tick`, `drained_game_tick`, `bot_tick`, and the per-bot snapshot. The runner
+verifies contiguity across all `end_tick - start_tick` fenced samples and then trims the scored
+`raw_ticks` window to `[start_tick, end_drained_tick]` (`end_drained_tick - start_tick + 1` samples), so
+any trailing post-drain idle ticks (`end_tick - 1 - end_drained_tick`) are recorded as diagnostics and
+cannot dilute the MSPT verdict. Rolling `tick query` console probes stop before the window deadline so
+they do not delay the end boundary. Runs with `drained_game_tick >= game_tick`, `end_drained_tick <
+start_tick`, missing samples, or a sample-count mismatch are rejected. The raw nanoseconds measure the tick method, including level and
 player ticking and idle-player handling. The whole-window figures use the median and nearest-rank p95 and
 p99. The separate rolling MSPT figures are means of the server's `tick query` observations and the worst
 observed rolling p99. They cover a different interval within each tick and can include samples from before
