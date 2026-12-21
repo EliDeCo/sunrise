@@ -19,7 +19,8 @@ WORK_FIELDS = ('joined', 'chunks', 'unique', 'forgotten', 'resent', 'pulled_back
                'attacks', 'moves', 'hotbar', 'placements')
 PER_BOT_CLIENT_FIELDS = ('bot_ticks', 'pulled_back', 'waited_ticks', 'attacks', 'moves', 'hotbar', 'placements')
 PER_BOT_SERVER_FIELDS = ('chunks', 'unique', 'forgotten', 'resent')
-PER_BOT_TRACE_FIELDS = ('start_chunk', 'end_chunk', 'chunk_transitions', 'chunks_digest', 'targets_digest')
+PER_BOT_TRACE_FIELDS = ('start_chunk', 'end_chunk', 'chunk_transitions',
+                        'chunks_digest', 'moves_digest', 'targets_digest')
 ACTIVITIES = ('wander', 'travel', 'stand', 'hotbar', 'hunt', 'build')
 METRICS = ('median', 'p95', 'p99')
 
@@ -68,10 +69,18 @@ def require_online(sample, wanted):
 
 
 def tick_window(events, start, end):
-    first = events[start]['game_tick']
-    last = events[end]['game_tick']
+    start_ev, end_ev = events[start], events[end]
+    first = start_ev['game_tick']
+    last = end_ev['game_tick']
+    for label, ev in (('start', start_ev), ('end', end_ev)):
+        drained = ev.get('drained_game_tick')
+        if drained is not None and not (isinstance(drained, int) and isinstance(ev.get('game_tick'), int)
+                                        and drained < ev['game_tick']):
+            raise RuntimeError(
+                f'{label} boundary fence failed: drained_game_tick={drained} is not before game_tick={ev.get("game_tick")}')
     samples = [event['tick_method_ns'] for event in events[start + 1:end] if 'tick_method_ns' in event]
-    if not samples or len(samples) != last - first or any(type(ns) is not int or ns <= 0 for ns in samples):
+    if (not isinstance(first, int) or not isinstance(last, int) or last <= first
+            or len(samples) != last - first or any(type(ns) is not int or ns <= 0 for ns in samples)):
         raise RuntimeError(f'incomplete debug tick stream: {len(samples)} samples for ticks {first} to {last}')
     ordered = sorted(samples)
     figures = {'median': statistics.median(ordered) / 1e6}
@@ -277,6 +286,24 @@ def _check_per_bot_workload(a, b, label):
     return problems
 
 
+def _check_tick_boundaries(run, arm_label):
+    problems = []
+    window = run.get('window') or {}
+    for side in ('start', 'end'):
+        drained = window.get(f'{side}_drained_tick')
+        tick = window.get(f'{side}_tick')
+        if drained is not None and not (isinstance(drained, int) and isinstance(tick, int) and drained < tick):
+            problems.append(f'{arm_label} {side} boundary fence invalid (drained={drained}, tick={tick})')
+    raw = run.get('raw_ticks') or {}
+    method_ns = raw.get('method_ns')
+    start_tick, end_tick = window.get('start_tick'), window.get('end_tick')
+    if method_ns is not None and isinstance(start_tick, int) and isinstance(end_tick, int):
+        if len(method_ns) != end_tick - start_tick or end_tick <= start_tick:
+            problems.append(
+                f'{arm_label} raw_ticks count ({len(method_ns)}) disagrees with tick span ({start_tick}..{end_tick})')
+    return problems
+
+
 def _pair_diagnostics(pair, a, b):
     """Server-dependent counters retained per pair to explain performance deltas."""
     work_a, work_b = a.get('work') or {}, b.get('work') or {}
@@ -287,6 +314,10 @@ def _pair_diagnostics(pair, a, b):
         'order': pair['order'],
         'game_ticks': _delta_pair(win_a.get('game_ticks'), win_b.get('game_ticks')),
         'bot_ticks': _delta_pair(win_a.get('bot_ticks'), win_b.get('bot_ticks')),
+        'drained_ticks': {
+            'a': {'start': win_a.get('start_drained_tick'), 'end': win_a.get('end_drained_tick')},
+            'b': {'start': win_b.get('start_drained_tick'), 'end': win_b.get('end_drained_tick')},
+        },
         'server_work': {key: _delta_pair(work_a.get(key), work_b.get(key)) for key in SERVER_WORK_FIELDS},
         'loaded_start': {'a': a.get('loaded_start'), 'b': b.get('loaded_start')},
         'loaded': {'a': a.get('loaded'), 'b': b.get('loaded')},
@@ -310,6 +341,8 @@ def compare(pairs, bounds):
         for key in ('loaded_start', 'loaded'):
             if (a.get(key) or {}).get('players') != (b.get(key) or {}).get('players'):
                 problems.append(f'{label} differs in {key}.players')
+        problems.extend(_check_tick_boundaries(a, f'{label} arm a'))
+        problems.extend(_check_tick_boundaries(b, f'{label} arm b'))
         problems.extend(_check_per_bot_workload(a, b, label))
         for arm, run in (('a', a), ('b' if pair['stage'] == 'ab' else 'a', b)):
             for key in ('server_binary', 'engine_binary', 'bot_binary', 'resources_manifest', 'world_sha256'):

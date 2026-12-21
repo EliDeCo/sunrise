@@ -479,12 +479,24 @@ class BotDriver:
         return self.wait_timed(lambda e: e.get('reset') is True and 'boundary' in e, cursor, timeout,
                                'reset-window')
 
+    @staticmethod
+    def _validate_tick_boundary(event, expected_bot_tick=None):
+        if event.get('boundary_error'):
+            raise RuntimeError(event['boundary_error'])
+        tick = event.get('game_tick')
+        drained = event.get('drained_game_tick')
+        if not isinstance(tick, int) or not isinstance(drained, int) or drained >= tick:
+            raise RuntimeError(
+                f'invalid tick boundary fence: drained_game_tick={drained!r}, game_tick={tick!r}')
+        if expected_bot_tick is not None and event.get('bot_tick') != expected_bot_tick:
+            raise RuntimeError(
+                f'expected boundary at bot_tick {expected_bot_tick}, got {event.get("bot_tick")}')
+
     def start_tick_boundary(self, timeout=30):
         cursor = len(self.events)
         self.send('start-tick')
         index, event, received_at = self.wait_timed(lambda e: 'game_tick' in e, cursor, timeout, 'start-tick')
-        if event.get('boundary_error'):
-            raise RuntimeError(event['boundary_error'])
+        self._validate_tick_boundary(event)
         return index, event, received_at
 
     def begin_run(self, target_tick):
@@ -504,10 +516,7 @@ class BotDriver:
     def await_tick_boundary(self, cursor, target_tick, timeout=120):
         index, event, received_at = self.wait_timed(lambda e: 'game_tick' in e, cursor, timeout,
                                                     f'game_tick at bot_tick {target_tick}')
-        if event.get('boundary_error'):
-            raise RuntimeError(event['boundary_error'])
-        if event.get('bot_tick') != target_tick:
-            raise RuntimeError(f'expected end boundary at bot_tick {target_tick}, got {event.get("bot_tick")}')
+        self._validate_tick_boundary(event, expected_bot_tick=target_tick)
         return index, event, received_at
 
     def finish(self):

@@ -985,29 +985,35 @@ hashes, source commit labels when supplied, and the start and end game ticks. Or
 remains available for ad hoc runs. `--save-world DIR` exports a successful single run after the server
 stops and requires a fresh destination. Use `--scratch-dir` to place the temporary copies on a suitable disk.
 
-The spread preset subscribes one local bot to the dedicated server's tick debug packets and paces all
-bots in lockstep at 20 Hz over a fixed warmup tick count followed by a fixed window tick count. At both
-window boundaries, all bots pause at the exact boundary tick while the observer bot queries the server's
-game time on that same connection; when the game-time reply arrives in the debug stream, the driver emits
-one atomic boundary event containing both the `game_tick` and the per-bot snapshot. This prevents bot
-actions from slipping between the tick marker and counter snapshot and stops rolling `tick query` console
-commands from delaying the end boundary. Runs with missing samples or a tick-count mismatch are rejected.
-The raw nanoseconds measure the tick method, including level and player ticking and idle-player handling.
-The whole-window figures use the median and nearest-rank p95 and p99. The separate rolling MSPT figures
-are means of the server's `tick query` observations and the worst observed rolling p99. They cover a
-different interval within each tick and can include samples from before the window. Performance capture
-is off by default. For diagnostic runs, `--profile SECONDS` targets the window midpoint and saves a
-separate `.hzperf` recording.
+The spread preset subscribes `Bot0` to the dedicated server's tick debug packets, ops all bots so each
+connection can query `time query gametime`, and paces all bots in strict lockstep at 20 Hz (tick `t + 1`
+is never released until every live bot has completed tick `t`) over a fixed warmup tick count followed by
+a fixed window tick count. At both window boundaries, all bots pause at the exact boundary tick while a
+two-phase fence runs: first, every bot sends `time query gametime` on its own TCP connection so all
+in-flight inputs for ticks `<= bot_tick` are processed in server ticks `<= drained_game_tick`; second,
+`Bot0` queries `time query gametime` until it receives a `game_tick > drained_game_tick`, ensuring the
+end-of-tick `DebugSample` for `drained_game_tick` has already arrived before `Bot0`'s reader emits one
+atomic JSON event containing `game_tick`, `drained_game_tick`, `bot_tick`, and the per-bot snapshot.
+Rolling `tick query` console probes stop before the window deadline so they do not delay the end boundary.
+Runs with `drained_game_tick >= game_tick`, missing samples, or a sample-count mismatch against
+`end_tick - start_tick` are rejected. The raw nanoseconds measure the tick method, including level and
+player ticking and idle-player handling. The whole-window figures use the median and nearest-rank p95 and
+p99. The separate rolling MSPT figures are means of the server's `tick query` observations and the worst
+observed rolling p99. They cover a different interval within each tick and can include samples from before
+the window. Performance capture is off by default. For diagnostic runs, `--profile SECONDS` targets the
+window midpoint and saves a separate `.hzperf` recording.
 
 The report retains per-second online samples and the atomic start and end boundary snapshots, including
 both aggregate and per-bot window deltas. For each bot, the driver records executed bot ticks, sent
 movement, hotbar, attack and placement packets, movement corrections, ticks blocked by missing chunks,
 per-activity tick counts, start and end chunk coordinates, chunk transition counts, and deterministic
-digests of visited chunk coordinates and movement/interaction targets. Server-dependent counters (chunk
-arrivals, unique arrivals, resends, unloads, and the server's loaded entity and item counts around the
-boundaries) are also recorded per run and surfaced in paired diagnostics to help explain performance
-differences. Packet sends and loaded populations measure observable work. The server does not expose
-which moves, attacks or placements committed inside this window.
+digests of visited chunk coordinates (`chunks_digest`), every successful movement send (`moves_digest`:
+bot tick, XYZ, yaw/pitch, and ground flag), and movement/interaction targets (`targets_digest`).
+Server-dependent counters (chunk arrivals, unique arrivals, resends, unloads, and the server's loaded
+entity and item counts around the boundaries) are also recorded per run and surfaced in paired
+diagnostics to help explain performance differences. Packet sends and loaded populations measure
+observable work. The server does not expose which moves, attacks or placements committed inside this
+window.
 
 For the paired gate, declare a maximum A/A delta in milliseconds for each whole-window metric before
 the cohort, and qualify the workload on an identical-binary A/A control in both execution orders before

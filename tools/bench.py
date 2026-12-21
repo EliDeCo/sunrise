@@ -207,13 +207,15 @@ def measure_window(server, supports, seconds, profile=None, start_profile_fn=Non
             first_time = None
         if on_window_started is not None:
             on_window_started()
+        sample_step = min(1.0, seconds / 2.0)
+        tick_margin = min(1.0, seconds / 2.0)
         rss, cpu = [], []
         ticks = [] if supports['tick_query'] else None
         usage = usage_fn(server.process.pid)
         last_cpu, last_time = (usage[1] if usage else 0), clock()
         next_query = clock()
         deadline = began + seconds
-        next_sample = began + min(1, seconds)
+        next_sample = began + sample_step
         while clock() < deadline and not (window_done and window_done()):
             now = clock()
             if profile_at is not None and profile_proc is None and profile_start_error is None:
@@ -230,14 +232,18 @@ def measure_window(server, supports, seconds, profile=None, start_profile_fn=Non
             now = clock()
             if now >= deadline or (window_done and window_done()):
                 break
-            next_sample = now + 1
+            next_sample = now + sample_step
             if usage and (u := usage_fn(server.process.pid)):
-                rss.append(u[0])
-                cpu.append((u[1] - last_cpu) / (now - last_time) * 100)
-                last_cpu, last_time = u[1], now
-            if ticks is not None and now >= next_query and deadline - now >= 1.0:
+                sampled_at = clock()
+                if sampled_at > last_time:
+                    rss.append(u[0])
+                    cpu.append((u[1] - last_cpu) / (sampled_at - last_time) * 100)
+                    last_cpu, last_time = u[1], sampled_at
+            now = clock()
+            if (ticks is not None and now >= next_query and deadline - now >= tick_margin
+                    and not (window_done and window_done())):
                 ticks.append(server.ask('tick query', parse_tick_query, timeout=30))
-                next_query = now + 5
+                next_query = clock() + 5
         if read_end is not None:
             last, ended = _unwrap_boundary(read_end(), clock)
         elif supports['gametime']:
@@ -294,8 +300,16 @@ def run_once(kind, args, out, profile_seconds=None):
             if args.spread:
                 result['spread_positions'] = spread(server, bots, args)
             if args.raw_ticks:
-                server.ask('op Bot0', lambda ls: next((True for line in ls if 'Made Bot0 a server operator' in line
-                                                       or 'Nothing changed' in line), None), timeout=30)
+                for i in range(args.bots):
+                    name = f'Bot{i}'
+                    server.ask(
+                        f'op {name}',
+                        lambda ls, n=name: next(
+                            (True for line in ls if f'Made {n} a server operator' in line or 'Nothing changed' in line),
+                            None,
+                        ),
+                        timeout=30,
+                    )
                 bots.send('debug')
                 bots.wait('tick_method_ns', 0, 30)
             warmup_ticks = round(args.warmup * 20)
@@ -357,6 +371,8 @@ def run_once(kind, args, out, profile_seconds=None):
             result['window'] = {
                 'start_tick': gametime[0],
                 'end_tick': gametime[1],
+                'start_drained_tick': first.get('drained_game_tick'),
+                'end_drained_tick': last.get('drained_game_tick'),
                 'game_ticks': None if None in gametime else gametime[1] - gametime[0],
                 'start_bot_tick': first.get('bot_tick'),
                 'end_bot_tick': last.get('bot_tick'),

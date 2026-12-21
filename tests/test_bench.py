@@ -214,11 +214,16 @@ class TableTests(unittest.TestCase):
 class ReferenceTests(unittest.TestCase):
     def test_complete_tick_window_uses_only_enclosed_samples(self):
         events = [
-            {'tick_method_ns': 80_000_000}, {'game_tick': 10}, {'tick_method_ns': 1_000_000},
-            {'online': 3}, {'tick_method_ns': 2_000_000}, {'tick_method_ns': 3_000_000},
-            {'tick_method_ns': 10_000_000}, {'game_tick': 14}, {'tick_method_ns': 50_000_000},
+            {'tick_method_ns': 80_000_000}, {'game_tick': 10, 'drained_game_tick': 9},
+            {'tick_method_ns': 1_000_000}, {'online': 3}, {'tick_method_ns': 2_000_000},
+            {'tick_method_ns': 3_000_000}, {'tick_method_ns': 10_000_000},
+            {'game_tick': 14, 'drained_game_tick': 13}, {'tick_method_ns': 50_000_000},
         ]
         self.assertEqual(bench.tick_window(events, 1, 7)['mspt'], {'median': 2.5, 'p95': 10, 'p99': 10})
+        events[1]['drained_game_tick'] = 10
+        with self.assertRaisesRegex(RuntimeError, 'start boundary fence failed'):
+            bench.tick_window(events, 1, 7)
+        events[1]['drained_game_tick'] = 9
         events[7]['game_tick'] = 15
         with self.assertRaisesRegex(RuntimeError, '4 samples for ticks 10 to 15'):
             bench.tick_window(events, 1, 7)
@@ -282,7 +287,8 @@ class ReferenceTests(unittest.TestCase):
                 'attacks': 0, 'moves': moves, 'hotbar': 1, 'placements': 1,
                 'activity_ticks': {'wander': 2, 'travel': 1, 'stand': 1, 'hotbar': 1, 'hunt': 0, 'build': 1},
                 'start_chunk': [0, 0], 'end_chunk': [1, 0], 'chunk_transitions': 1,
-                'chunks_digest': '0123456789abcdef', 'targets_digest': 'fedcba9876543210',
+                'chunks_digest': '0123456789abcdef', 'moves_digest': '1122334455667788',
+                'targets_digest': 'fedcba9876543210',
             }
             return base | extra
 
@@ -295,8 +301,9 @@ class ReferenceTests(unittest.TestCase):
                         'activity_ticks': {'wander': 4, 'travel': 2, 'stand': 2, 'hotbar': 2, 'hunt': 0, 'build': 2}}
                 if 'work' in extra:
                     work = extra.pop('work')
-                return {'raw_ticks': {'mspt': dict.fromkeys(bench.METRICS, ms)},
-                        'window': {'game_ticks': 1200, 'bot_ticks': 12},
+                return {'raw_ticks': {'mspt': dict.fromkeys(bench.METRICS, ms), 'method_ns': [int(ms * 1e6)] * 4},
+                        'window': {'start_tick': 100, 'end_tick': 104, 'start_drained_tick': 99,
+                                   'end_drained_tick': 103, 'game_ticks': 4, 'bot_ticks': 12},
                         'world_sha256': 'world', 'spread_positions': [],
                         'work': work, 'per_bot_work': per_bot,
                         'loaded_start': {'players': 2, 'entities': 50, 'items': 0},
@@ -339,6 +346,11 @@ class ReferenceTests(unittest.TestCase):
                                per_bot_work=[bot_work('Bot0', moves=8), bot_work('Bot1', moves=4)])],
              'differs in per_bot_work (Bot0: moves; Bot1: moves)'),
             # Identical counts with different chunk path or interaction target digest must be rejected.
+            # Different within-chunk moves (same counts, chunks and targets) must be rejected via moves_digest.
+            (aa + [ab[0], pair('ab', 2, 'ba', 10, 12,
+                               per_bot_work=[bot_work('Bot0', moves_digest='9988776655443322'),
+                                             bot_work('Bot1')])],
+             'differs in per_bot_work (Bot0: moves_digest)'),
             (aa + [ab[0], pair('ab', 2, 'ba', 10, 12,
                                per_bot_work=[bot_work('Bot0', targets_digest='1111111111111111'),
                                              bot_work('Bot1')])],
@@ -346,6 +358,13 @@ class ReferenceTests(unittest.TestCase):
             (aa + [ab[0], pair('ab', 2, 'ba', 10, 12,
                                per_bot_work=[bot_work('Bot0', end_chunk=[2, 0]), bot_work('Bot1')])],
              'differs in per_bot_work (Bot0: end_chunk)'),
+            (aa + [ab[0], pair('ab', 2, 'ba', 10, 12,
+                               window={'start_tick': 100, 'end_tick': 104, 'start_drained_tick': 100,
+                                       'end_drained_tick': 103, 'game_ticks': 4, 'bot_ticks': 12})],
+             'start boundary fence invalid'),
+            (aa + [ab[0], pair('ab', 2, 'ba', 10, 12,
+                               raw_ticks={'mspt': dict.fromkeys(bench.METRICS, 12), 'method_ns': [12_000_000] * 3})],
+             'raw_ticks count (3) disagrees with tick span (100..104)'),
             (aa + [ab[0], pair('ab', 2, 'ba', 10, 12, per_bot_work=None)], 'missing per_bot_work'),
             (aa + [ab[0], pair('ab', 2, 'ba', 10, 12, loaded={'players': 1, 'entities': 50, 'items': 0})],
              'differs in loaded.players'),
@@ -366,14 +385,15 @@ class ReferenceTests(unittest.TestCase):
                 'activity_ticks': [ticks, 0, 0, 0, 0, 0],
                 'chunks': chunks, 'unique': chunks, 'forgotten': 0, 'resent': 0,
                 'start_chunk': [0, 0], 'end_chunk': end_chunk, 'chunk_transitions': 1,
-                'chunks_digest': digest, 'targets_digest': 'aaaaaaaaaaaaaaaa',
+                'chunks_digest': digest, 'moves_digest': '3333333333333333', 'targets_digest': 'aaaaaaaaaaaaaaaa',
             } | extra
 
         first = {'per_bot': [bot('Bot0', 10, 10, 50, [0, 0], '0000'), bot('Bot1', 10, 10, 40, [0, 0], '0000')]}
         last = {'per_bot': [bot('Bot0', 30, 30, 65, [2, 0], '1111'), bot('Bot1', 30, 29, 52, [0, 2], '2222')]}
         client, server = bench.measured_per_bot_work(first, last, 2)
         self.assertEqual((client[0]['moves'], client[1]['moves']), (20, 19))
-        self.assertEqual((client[0]['end_chunk'], client[1]['chunks_digest']), ([2, 0], '2222'))
+        self.assertEqual((client[0]['end_chunk'], client[1]['chunks_digest'], client[0]['moves_digest']),
+                         ([2, 0], '2222', '3333333333333333'))
         self.assertEqual((server[0]['chunks'], server[1]['chunks']), (15, 12))
         with self.assertRaisesRegex(RuntimeError, 'not healthy'):
             bench.measured_per_bot_work(first, {'per_bot': [bot('Bot0', 30, 30, 65, [2, 0], '1111', online=False),
@@ -419,10 +439,49 @@ class ReferenceTests(unittest.TestCase):
         self.assertTrue(all(t <= 112.0 for t in tick_query_times), tick_query_times)
         self.assertEqual(len(ticks), 2)
 
+    def test_measure_window_refreshes_clock_after_usage_and_samples_one_second_window(self):
+        # Delayed usage_fn advances clock past deadline (103.0): must skip rolling tick query.
+        now = [100.0]
+        asked = []
+
+        class FakeServer:
+            process = types.SimpleNamespace(pid=1234)
+
+            def ask(self, command, parse, timeout=5):
+                asked.append((now[0], command))
+                if command == 'time query gametime':
+                    return int((now[0] - 100.0) * 20)
+                return {'average': 10.0, 'p50': 9.0, 'p95': 15.0, 'p99': 20.0}
+
+        def slow_usage(pid):
+            if now[0] >= 101.0:
+                now[0] += 3.0
+            return (100_000_000, now[0] - 100.0)
+
+        _, _, ticks, rss, cpu, _, _ = bench.measure_window(
+            FakeServer(), bench.SERVERS['sunrise'], 3, clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt), usage_fn=slow_usage,
+        )
+        self.assertEqual(ticks, [])
+        self.assertEqual(len(rss), 1)
+        self.assertEqual(len(cpu), 1)
+        self.assertFalse(any(cmd == 'tick query' for _, cmd in asked))
+
+        # A 1-second window still collects RSS/CPU and rolling MSPT without exceeding deadline.
+        now_1s = [200.0]
+        _, window_1s, ticks_1s, rss_1s, cpu_1s, _, _ = bench.measure_window(
+            FakeServer(), bench.SERVERS['sunrise'], 1, clock=lambda: now_1s[0],
+            sleep=lambda dt: now_1s.__setitem__(0, now_1s[0] + dt),
+            usage_fn=lambda pid: (50_000_000, (now_1s[0] - 200.0) * 0.5),
+        )
+        self.assertEqual(window_1s, 1.0)
+        self.assertEqual((len(rss_1s), len(cpu_1s), len(ticks_1s)), (1, 1, 1))
+
     def test_run_once_ties_atomic_boundaries_without_separate_window_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)
             commands = []
+            opped = []
 
             class FakeServer:
                 process = types.SimpleNamespace(pid=1234)
@@ -431,7 +490,8 @@ class ReferenceTests(unittest.TestCase):
                     pass
 
                 def ask(self, command, parse, timeout=5):
-                    if command == 'op Bot0':
+                    if command.startswith('op '):
+                        opped.append(command)
                         return True
                     if command.startswith('execute if entity'):
                         return 2 if '@a' in command else 20
@@ -450,13 +510,15 @@ class ReferenceTests(unittest.TestCase):
                     'activity_ticks': [ticks, 0, 0, 0, 0, 0],
                     'chunks': 10, 'unique': 10, 'forgotten': 0, 'resent': 0,
                     'start_chunk': [0, 0], 'end_chunk': end_chunk, 'chunk_transitions': 0,
-                    'chunks_digest': 'aaaaaaaaaaaaaaaa', 'targets_digest': 'bbbbbbbbbbbbbbbb',
+                    'chunks_digest': 'aaaaaaaaaaaaaaaa', 'moves_digest': 'cccccccccccccccc',
+                    'targets_digest': 'bbbbbbbbbbbbbbbb',
                 }
 
-            def atomic_snap(bot_tick, game_tick, moves):
+            def atomic_snap(bot_tick, game_tick, drained_game_tick, moves):
                 return {
                     't': bot_tick // 20, 'online': 2, 'joined': 2, 'failed': 0, 'snapshot': True,
-                    'bot_tick': bot_tick, 'game_tick': game_tick, 'bot_ticks': bot_tick * 2,
+                    'bot_tick': bot_tick, 'game_tick': game_tick, 'drained_game_tick': drained_game_tick,
+                    'bot_ticks': bot_tick * 2,
                     'chunks': 20, 'unique': 20, 'forgotten': 0, 'resent': 0,
                     'pulled_back': 0, 'waited_ticks': 0, 'attacks': 0,
                     'moves': moves * 2, 'hotbar': 0, 'placements': 0,
@@ -482,13 +544,13 @@ class ReferenceTests(unittest.TestCase):
 
                 def run_to(self, target_tick, timeout=120):
                     commands.append(f'run {target_tick}')
-                    ev = atomic_snap(target_tick, 100, target_tick) | {'boundary': target_tick}
+                    ev = atomic_snap(target_tick, 100, 99, target_tick) | {'boundary': target_tick}
                     self.events.append(ev)
                     return len(self.events) - 1, ev, 10.0
 
                 def start_tick_boundary(self, timeout=30):
                     commands.append('start-tick')
-                    ev = atomic_snap(20, 200, 20)
+                    ev = atomic_snap(20, 200, 199, 20)
                     self.events.append(ev)
                     return len(self.events) - 1, ev, 100.0
 
@@ -497,7 +559,7 @@ class ReferenceTests(unittest.TestCase):
                     cursor = len(self.events)
                     # Two exact debug tick samples enclosed by game_tick 200..202.
                     self.events.extend([{'tick_method_ns': 2_000_000}, {'tick_method_ns': 4_000_000}])
-                    self.events.append(atomic_snap(target_tick, 202, target_tick))
+                    self.events.append(atomic_snap(target_tick, 202, 201, target_tick))
                     return cursor
 
                 def has_event(self, pred, after):
@@ -525,10 +587,13 @@ class ReferenceTests(unittest.TestCase):
                 result = bench.run_once('sunrise', args(bots=2, warmup=1, seconds=1, raw_ticks=True,
                                                         scratch_dir=out), out)
             self.assertNotIn('error', result)
+            # Every bot is opped so Phase A can drain each bot's own TCP connection.
+            self.assertEqual(opped, ['op Bot0', 'op Bot1'])
             # Only the initial wait_ready called snapshot(); boundaries came atomically with game_tick.
             self.assertEqual(driver.snapshot_calls, 1)
             self.assertEqual(commands, ['debug', 'run 20', 'start-tick', 'run-tick 40'])
             self.assertEqual(result['window']['bot_ticks'], 20)
+            self.assertEqual((result['window']['start_drained_tick'], result['window']['end_drained_tick']), (199, 201))
             self.assertEqual(result['window']['seconds'], 1.0)
             self.assertEqual([b['moves'] for b in result['per_bot_work']], [20, 20])
             self.assertEqual(result['raw_ticks']['mspt']['median'], 3.0)

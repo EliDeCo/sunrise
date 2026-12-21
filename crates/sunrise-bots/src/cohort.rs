@@ -26,6 +26,10 @@ impl Digest {
         self.mix_bytes(&v.to_le_bytes());
     }
 
+    pub(crate) fn mix_u32(&mut self, v: u32) {
+        self.mix_bytes(&v.to_le_bytes());
+    }
+
     pub(crate) fn mix_i32(&mut self, v: i32) {
         self.mix_bytes(&v.to_le_bytes());
     }
@@ -45,13 +49,14 @@ pub(crate) fn chunk_of(pos: [f64; 3]) -> [i32; 2] {
     [(pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4]
 }
 
-/// Per-bot spatial and target trace accumulated over a measurement window.
+/// Per-bot spatial, movement and target trace accumulated over a measurement window.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(crate) struct BotTrace {
     pub(crate) start_chunk: Option<[i32; 2]>,
     pub(crate) end_chunk: Option<[i32; 2]>,
     pub(crate) chunk_transitions: u64,
     pub(crate) chunks_digest: Digest,
+    pub(crate) moves_digest: Digest,
     pub(crate) targets_digest: Digest,
 }
 
@@ -65,6 +70,7 @@ impl BotTrace {
             self.chunks_digest.mix_i32(cx);
             self.chunks_digest.mix_i32(cz);
         }
+        self.moves_digest = Digest::new();
         self.targets_digest = Digest::new();
     }
 
@@ -78,6 +84,23 @@ impl BotTrace {
             self.chunks_digest.mix_i32(chunk[0]);
             self.chunks_digest.mix_i32(chunk[1]);
         }
+    }
+
+    pub(crate) fn record_move(
+        &mut self,
+        tick: u64,
+        pos: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+        on_ground: bool,
+    ) {
+        self.moves_digest.mix_u64(tick);
+        self.moves_digest.mix_u64(pos[0].to_bits());
+        self.moves_digest.mix_u64(pos[1].to_bits());
+        self.moves_digest.mix_u64(pos[2].to_bits());
+        self.moves_digest.mix_u32(yaw.to_bits());
+        self.moves_digest.mix_u32(pitch.to_bits());
+        self.moves_digest.mix_u64(u64::from(on_ground));
     }
 
     pub(crate) fn record_hotbar(&mut self, tick: u64, slot: i16) {
@@ -130,17 +153,57 @@ pub(crate) struct BoundaryRequest {
     pub(crate) reset_trace: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DrainOutcome {
+    Drained(i64),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FenceStep {
+    Done,
+    Retry,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GametimeAction {
+    None,
+    EmitBoundary {
+        bot_tick: u64,
+        drained_game_tick: i64,
+        game_tick: i64,
+    },
+}
+
+struct DrainState {
+    replied: Vec<bool>,
+    remaining: usize,
+    max_tick: Option<i64>,
+    error: Option<String>,
+}
+
+struct FenceState {
+    bot_tick: u64,
+    drained_game_tick: i64,
+    awaiting_reply: bool,
+    retry_ready: bool,
+    error: Option<String>,
+}
+
 #[derive(Default)]
 struct CohortState {
     released_tick: u64,
     limit_tick: u64,
+    waiting_for_all: bool,
     pending: Option<BoundaryRequest>,
-    armed_gametime: Option<u64>,
+    drain: Option<DrainState>,
+    fence: Option<FenceState>,
     trace_gen: u64,
     stopped: bool,
 }
 
-/// Synchronizes controlled bot ticks at 20 Hz and pauses all live bots at exact boundaries.
+/// Synchronizes controlled bot ticks in lockstep at 20 Hz and coordinates all-bot drain/fence boundaries.
 pub(crate) struct Cohort {
     state: Mutex<CohortState>,
     tick_cv: Condvar,
@@ -208,12 +271,207 @@ impl Cohort {
         s.trace_gen
     }
 
-    pub(crate) fn arm_gametime(&self, bot_tick: u64) {
-        self.lock().armed_gametime = Some(bot_tick);
+    pub(crate) fn begin_drain(&self, bot_count: usize) {
+        let mut s = self.lock();
+        s.fence = None;
+        s.drain = Some(DrainState {
+            replied: vec![false; bot_count],
+            remaining: bot_count,
+            max_tick: None,
+            error: None,
+        });
     }
 
-    pub(crate) fn take_armed_gametime(&self) -> Option<u64> {
-        self.lock().armed_gametime.take()
+    pub(crate) fn fail_drain(&self, reason: String) {
+        let mut s = self.lock();
+        if let Some(drain) = s.drain.as_mut()
+            && drain.error.is_none()
+        {
+            drain.error = Some(reason);
+        }
+        self.done_cv.notify_all();
+    }
+
+    pub(crate) fn wait_drain(&self, timeout: Duration) -> DrainOutcome {
+        let deadline = Instant::now() + timeout;
+        let mut s = self.lock();
+        loop {
+            if s.stopped {
+                s.drain = None;
+                return DrainOutcome::Failed("bot driver stopped during drain barrier".into());
+            }
+            let Some(drain) = s.drain.as_ref() else {
+                return DrainOutcome::Failed("drain barrier was not armed".into());
+            };
+            if let Some(err) = drain.error.clone() {
+                s.drain = None;
+                return DrainOutcome::Failed(err);
+            }
+            if drain.remaining == 0 {
+                let tick = drain.max_tick;
+                s.drain = None;
+                return match tick {
+                    Some(t) => DrainOutcome::Drained(t),
+                    None => DrainOutcome::Failed("drain barrier had zero bots".into()),
+                };
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let missing = drain.remaining;
+                s.drain = None;
+                return DrainOutcome::Failed(format!(
+                    "drain barrier timed out waiting for {missing} bot gametime replies"
+                ));
+            }
+            let (guard, _) = self
+                .done_cv
+                .wait_timeout(s, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            s = guard;
+        }
+    }
+
+    pub(crate) fn begin_fence(&self, bot_tick: u64, drained_game_tick: i64) {
+        let mut s = self.lock();
+        s.fence = Some(FenceState {
+            bot_tick,
+            drained_game_tick,
+            awaiting_reply: true,
+            retry_ready: false,
+            error: None,
+        });
+    }
+
+    pub(crate) fn arm_fence_retry(&self) {
+        let mut s = self.lock();
+        if let Some(fence) = s.fence.as_mut() {
+            fence.awaiting_reply = true;
+            fence.retry_ready = false;
+        }
+    }
+
+    pub(crate) fn fail_fence(&self, reason: String) {
+        let mut s = self.lock();
+        if let Some(fence) = s.fence.as_mut()
+            && fence.error.is_none()
+        {
+            fence.error = Some(reason);
+        }
+        self.done_cv.notify_all();
+    }
+
+    pub(crate) fn clear_fence(&self) {
+        self.lock().fence = None;
+    }
+
+    pub(crate) fn on_debug_sample(&self) {
+        let mut s = self.lock();
+        if let Some(fence) = s.fence.as_mut()
+            && !fence.awaiting_reply
+        {
+            fence.retry_ready = true;
+            self.done_cv.notify_all();
+        }
+    }
+
+    pub(crate) fn wait_fence_step(&self, backoff: Duration, deadline: Instant) -> FenceStep {
+        let mut s = self.lock();
+        let mut retry_at: Option<Instant> = None;
+        loop {
+            if s.stopped {
+                s.fence = None;
+                return FenceStep::Failed("bot driver stopped during fence barrier".into());
+            }
+            let Some(fence) = s.fence.as_ref() else {
+                return FenceStep::Done;
+            };
+            if let Some(err) = fence.error.clone() {
+                s.fence = None;
+                return FenceStep::Failed(err);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                s.fence = None;
+                return FenceStep::Failed(
+                    "fence barrier timed out waiting for server tick to advance past drain".into(),
+                );
+            }
+            if !fence.awaiting_reply {
+                if fence.retry_ready {
+                    return FenceStep::Retry;
+                }
+                let due = *retry_at.get_or_insert(now + backoff);
+                if now >= due {
+                    return FenceStep::Retry;
+                }
+                let wait = due.min(deadline) - now;
+                let (guard, _) = self
+                    .done_cv
+                    .wait_timeout(s, wait)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                s = guard;
+                continue;
+            }
+            let (guard, _) = self
+                .done_cv
+                .wait_timeout(s, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            s = guard;
+        }
+    }
+
+    pub(crate) fn on_gametime_reply(&self, bot_index: usize, tick: i64) -> GametimeAction {
+        let mut s = self.lock();
+        if let Some(drain) = s.drain.as_mut() {
+            if let Some(slot) = drain.replied.get_mut(bot_index)
+                && !*slot
+            {
+                *slot = true;
+                drain.remaining -= 1;
+                drain.max_tick = Some(drain.max_tick.map_or(tick, |m| m.max(tick)));
+                if drain.remaining == 0 {
+                    self.done_cv.notify_all();
+                }
+            }
+            return GametimeAction::None;
+        }
+        if bot_index == 0
+            && let Some(fence) = s.fence.as_mut()
+            && fence.awaiting_reply
+        {
+            if tick > fence.drained_game_tick {
+                let bot_tick = fence.bot_tick;
+                let drained_game_tick = fence.drained_game_tick;
+                s.fence = None;
+                self.done_cv.notify_all();
+                return GametimeAction::EmitBoundary {
+                    bot_tick,
+                    drained_game_tick,
+                    game_tick: tick,
+                };
+            }
+            fence.awaiting_reply = false;
+            self.done_cv.notify_all();
+        }
+        GametimeAction::None
+    }
+
+    pub(crate) fn on_bot_offline(&self, bot_index: usize) {
+        let mut s = self.lock();
+        if let Some(drain) = s.drain.as_mut()
+            && drain.replied.get(bot_index).is_some_and(|done| !*done)
+            && drain.error.is_none()
+        {
+            drain.error = Some(format!("bot {bot_index} disconnected before drain reply"));
+        }
+        if bot_index == 0
+            && let Some(fence) = s.fence.as_mut()
+            && fence.error.is_none()
+        {
+            fence.error = Some("observer disconnected before fence reply".into());
+        }
+        self.tick_cv.notify_all();
+        self.done_cv.notify_all();
     }
 
     pub(crate) fn notify_bot_change(&self) {
@@ -224,7 +482,7 @@ impl Cohort {
 
     pub(crate) fn notify_bot_completed(&self, completed_tick: u64) {
         let s = self.lock();
-        if s.pending.is_some_and(|req| completed_tick >= req.bot_tick) {
+        if s.waiting_for_all && completed_tick >= s.released_tick {
             self.done_cv.notify_all();
         }
     }
@@ -248,7 +506,7 @@ impl Cohort {
         None
     }
 
-    /// Runs the 20 Hz cohort pacer loop until `stop()`, invoking `on_boundary` at each completed barrier.
+    /// Runs the 20 Hz lockstep pacer until `stop()`, never releasing tick `t + 1` before all live bots finish `t`.
     pub(crate) fn run_pacer(
         &self,
         tick_interval: Duration,
@@ -264,6 +522,20 @@ impl Cohort {
                         return;
                     }
                     if s.released_tick < s.limit_tick {
+                        while !s.stopped && !all_reached(s.released_tick) {
+                            s.waiting_for_all = true;
+                            s = self
+                                .done_cv
+                                .wait(s)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        s.waiting_for_all = false;
+                        if s.stopped {
+                            return;
+                        }
+                        if s.released_tick >= s.limit_tick {
+                            continue;
+                        }
                         let now = Instant::now();
                         let due = match next_tick_at {
                             Some(t)
@@ -299,11 +571,13 @@ impl Cohort {
             {
                 let mut s = self.lock();
                 while !s.stopped && !all_reached(boundary.bot_tick) {
+                    s.waiting_for_all = true;
                     s = self
                         .done_cv
                         .wait(s)
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
+                s.waiting_for_all = false;
                 if s.stopped {
                     return;
                 }
@@ -328,7 +602,7 @@ mod tests {
     use std::thread;
 
     #[test]
-    fn trace_distinguishes_chunk_paths_and_interaction_targets() {
+    fn trace_distinguishes_chunk_paths_within_chunk_moves_and_targets() {
         let mut a = BotTrace::default();
         let mut b = BotTrace::default();
         a.reset(Some([1, 2]));
@@ -343,6 +617,22 @@ mod tests {
         assert_eq!(a.chunk_transitions, b.chunk_transitions);
         assert_ne!(a.chunks_digest, b.chunks_digest);
 
+        let mut m1 = BotTrace::default();
+        let mut m2 = BotTrace::default();
+        m1.reset(Some([0, 0]));
+        m2.reset(Some([0, 0]));
+        m1.record_heading(0, 1.0);
+        m2.record_heading(0, 1.0);
+        m1.record_move(1, [2.0, 70.0, 2.0], 0.0, 0.0, false);
+        m1.record_move(2, [3.0, 70.0, 2.0], 0.0, 0.0, false);
+        m2.record_move(1, [2.5, 70.0, 2.0], 0.0, 0.0, false);
+        m2.record_move(2, [3.0, 70.0, 2.0], 0.0, 0.0, false);
+        m1.record_chunk(2, [0, 0]);
+        m2.record_chunk(2, [0, 0]);
+        assert_eq!(m1.chunks_digest, m2.chunks_digest);
+        assert_eq!(m1.targets_digest, m2.targets_digest);
+        assert_ne!(m1.moves_digest, m2.moves_digest);
+
         let mut c = BotTrace::default();
         let mut d = BotTrace::default();
         c.reset(Some([0, 0]));
@@ -353,23 +643,35 @@ mod tests {
     }
 
     #[test]
-    fn pacer_pauses_all_bots_at_exact_boundary_before_emitting() {
+    fn pacer_never_releases_next_tick_until_all_peers_finish_current_tick() {
         let cohort = Arc::new(Cohort::default());
-        let done: Vec<Arc<AtomicU64>> = (0..4).map(|_| Arc::new(AtomicU64::new(0))).collect();
-        let bots: Vec<_> = done
-            .iter()
-            .map(|counter| {
-                let (c, counter) = (cohort.clone(), counter.clone());
-                thread::spawn(move || {
-                    let mut tick = 0;
-                    while let Some((next, _)) = c.wait_for_tick(tick, || true) {
-                        tick = next;
-                        counter.store(tick, Ordering::Release);
-                        c.notify_bot_completed(tick);
-                    }
-                })
+        let done: Vec<Arc<AtomicU64>> = (0..2).map(|_| Arc::new(AtomicU64::new(0))).collect();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let fast = {
+            let (c, counter) = (cohort.clone(), done[0].clone());
+            thread::spawn(move || {
+                let mut tick = 0;
+                while let Some((next, _)) = c.wait_for_tick(tick, || true) {
+                    tick = next;
+                    counter.store(tick, Ordering::Release);
+                    c.notify_bot_completed(tick);
+                }
             })
-            .collect();
+        };
+        let slow = {
+            let (c, counter) = (cohort.clone(), done[1].clone());
+            thread::spawn(move || {
+                let mut tick = 0;
+                while let Some((next, _)) = c.wait_for_tick(tick, || true) {
+                    if next == 1 {
+                        let _ = release_rx.recv();
+                    }
+                    tick = next;
+                    counter.store(tick, Ordering::Release);
+                    c.notify_bot_completed(tick);
+                }
+            })
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         let pacer = {
             let (c, done) = (cohort.clone(), done.clone());
@@ -385,27 +687,79 @@ mod tests {
                 );
             })
         };
-        cohort.schedule(Some(5), BoundaryKind::Snapshot, false);
+        cohort.schedule(Some(4), BoundaryKind::Snapshot, false);
+        thread::sleep(Duration::from_millis(20));
+        // Fast peer finished tick 1, slow peer is still on tick 0; tick 2 must not be released.
+        assert_eq!(done[0].load(Ordering::Acquire), 1);
+        assert_eq!(done[1].load(Ordering::Acquire), 0);
+        release_tx.send(()).unwrap();
         let (req, counts) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(req.bot_tick, 5);
-        assert_eq!(counts, vec![5, 5, 5, 5]);
-        // Bots remain paused at tick 5 until the next schedule.
-        thread::sleep(Duration::from_millis(15));
-        assert_eq!(
-            done.iter()
-                .map(|d| d.load(Ordering::Acquire))
-                .collect::<Vec<_>>(),
-            vec![5, 5, 5, 5]
-        );
-        cohort.schedule(Some(9), BoundaryKind::GameTime, false);
-        let (req2, counts2) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(req2.bot_tick, 9);
-        assert_eq!(req2.kind, BoundaryKind::GameTime);
-        assert_eq!(counts2, vec![9, 9, 9, 9]);
+        assert_eq!(req.bot_tick, 4);
+        assert_eq!(counts, vec![4, 4]);
         cohort.stop();
         pacer.join().unwrap();
-        for b in bots {
-            b.join().unwrap();
-        }
+        fast.join().unwrap();
+        slow.join().unwrap();
+    }
+
+    #[test]
+    fn drain_waits_for_all_bots_and_fence_retries_until_strictly_after_drain() {
+        let cohort = Arc::new(Cohort::default());
+        cohort.begin_drain(2);
+        assert_eq!(cohort.on_gametime_reply(0, 100), GametimeAction::None);
+        assert_eq!(cohort.on_gametime_reply(1, 102), GametimeAction::None);
+        assert_eq!(
+            cohort.wait_drain(Duration::from_secs(1)),
+            DrainOutcome::Drained(102)
+        );
+
+        cohort.begin_fence(20, 102);
+        // First fence probe lands in the same tick 102: must retry instead of emitting.
+        assert_eq!(cohort.on_gametime_reply(0, 102), GametimeAction::None);
+        assert_eq!(
+            cohort.wait_fence_step(
+                Duration::from_millis(1),
+                Instant::now() + Duration::from_secs(1),
+            ),
+            FenceStep::Retry
+        );
+        cohort.arm_fence_retry();
+        assert_eq!(
+            cohort.on_gametime_reply(0, 103),
+            GametimeAction::EmitBoundary {
+                bot_tick: 20,
+                drained_game_tick: 102,
+                game_tick: 103,
+            }
+        );
+        assert_eq!(
+            cohort.wait_fence_step(
+                Duration::from_millis(1),
+                Instant::now() + Duration::from_secs(1),
+            ),
+            FenceStep::Done
+        );
+    }
+
+    #[test]
+    fn drain_and_fence_fail_cleanly_on_disconnect_without_deadlock() {
+        let cohort = Arc::new(Cohort::default());
+        cohort.begin_drain(2);
+        assert_eq!(cohort.on_gametime_reply(0, 50), GametimeAction::None);
+        cohort.on_bot_offline(1);
+        assert!(matches!(
+            cohort.wait_drain(Duration::from_secs(1)),
+            DrainOutcome::Failed(msg) if msg.contains("bot 1 disconnected")
+        ));
+
+        cohort.begin_fence(10, 50);
+        cohort.on_bot_offline(0);
+        assert!(matches!(
+            cohort.wait_fence_step(
+                Duration::from_millis(1),
+                Instant::now() + Duration::from_secs(1),
+            ),
+            FenceStep::Failed(msg) if msg.contains("observer disconnected")
+        ));
     }
 }
