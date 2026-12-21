@@ -1344,6 +1344,10 @@ impl crate::game::ClientGame<'_> {
                         sunrise_client::shader_pack_list::scan(&Self::shader_packs_dir());
                     // A pack may have been replaced under the same name.
                     self.client.native_shaders.pick_hdr.get_mut().forget();
+                    self.client
+                        .native_shaders
+                        .translation
+                        .pack_files_changed(self.client.renderer.0.as_deref_mut());
                     self.open_shader_options();
                 }
                 ok()

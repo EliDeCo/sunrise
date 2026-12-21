@@ -55,6 +55,10 @@ impl crate::game::ClientGame<'_> {
         self.client.destroying.clear();
         self.client.mining_crack = None;
         lp.common.pl.mining = None;
+        self.client
+            .native_shaders
+            .translation
+            .world_changed(self.client.renderer.0.as_deref_mut());
         let resolve = |name: Option<&str>| {
             self.common.ui.clocks.clock_for(name).unwrap_or_else(|_| {
                 log::error!("level {} follows unknown clock {name:?}", dim.id());

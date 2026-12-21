@@ -10,9 +10,25 @@ use std::{
 
 use sunrise_client_render::graphics::IrisCompat;
 
-/// What the loader was given of a pack and said of it: the pack's files when it was read
-/// (`fingerprint`), its Iris compatibility switch, and whether it was accepted.
-type Outcome = (Option<u64>, IrisCompat, bool);
+/// How a previously refused pack is re-checked off-frame before retrying it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::game) enum RefusedCheck {
+    Inputs(sunrise_shaders::PackInputs),
+    Hash(Option<u64>),
+}
+
+impl RefusedCheck {
+    pub(in crate::game) fn matches_disk(&self, path: &Path) -> bool {
+        match self {
+            Self::Inputs(inputs) => inputs.unchanged_on_disk(),
+            Self::Hash(saved) => fingerprint(path) == *saved,
+        }
+    }
+}
+
+/// What the loader was given of a pack and said of it: the recorded disk stamp, its Iris
+/// compatibility switch, and whether it was accepted.
+type Outcome = (RefusedCheck, IrisCompat, bool);
 
 thread_local! {
     // Loader outcomes survive renderer replacement; rejected files must not cause a rebuild loop.
@@ -44,19 +60,54 @@ pub(in crate::game) fn outcome(path: &Path, mode: IrisCompat) -> Option<bool> {
 }
 
 pub(in crate::game) fn remember(path: &Path, stamp: Option<u64>, mode: IrisCompat, accepted: bool) {
-    OUTCOMES.with_borrow_mut(|packs| packs.insert(path.to_owned(), (stamp, mode, accepted)));
+    OUTCOMES.with_borrow_mut(|packs| {
+        packs.insert(path.to_owned(), (RefusedCheck::Hash(stamp), mode, accepted))
+    });
+}
+
+/// Records an outcome keyed by the exact disk inputs read during the load (zero frame-thread I/O).
+pub(in crate::game) fn remember_inputs(
+    path: &Path,
+    inputs: Option<sunrise_shaders::PackInputs>,
+    mode: IrisCompat,
+    accepted: bool,
+) {
+    let check = match inputs {
+        Some(inputs) => RefusedCheck::Inputs(inputs),
+        None => RefusedCheck::Hash(None),
+    };
+    OUTCOMES.with_borrow_mut(|packs| packs.insert(path.to_owned(), (check, mode, accepted)));
+}
+
+/// Returns the saved refusal check for `path` and `mode` without touching disk.
+pub(in crate::game) fn refused_check(path: &Path, mode: IrisCompat) -> Option<RefusedCheck> {
+    OUTCOMES.with_borrow(|packs| {
+        let (check, was, accepted) = packs.get(path)?;
+        (!*accepted && *was == mode).then(|| check.clone())
+    })
 }
 
 /// Whether the loader refused the pack at `path` as it is now (`stamp`), with the switch `mode`:
 /// the same files with another switch are other build inputs, tried again.
+#[cfg(test)]
 pub(in crate::game) fn refused(path: &Path, stamp: Option<u64>, mode: IrisCompat) -> bool {
-    OUTCOMES.with_borrow(|packs| packs.get(path) == Some(&(stamp, mode, false)))
+    OUTCOMES.with_borrow(|packs| match packs.get(path) {
+        Some((RefusedCheck::Hash(saved), was, false)) => *was == mode && *saved == stamp,
+        Some((RefusedCheck::Inputs(inputs), was, false)) => {
+            *was == mode && inputs.fingerprint() == stamp
+        }
+        _ => false,
+    })
 }
 
 #[derive(Default)]
 pub(in crate::game) struct NativeShaders {
     /// The path of the picked pack (`game/interface/shader_packs.rs`); empty: none.
     pub picked: String,
+    /// The path of the pack currently drawn by the renderer; empty when no pack is running.
+    pub running: String,
+    /// Unified off-frame shader pack loader and worker state.
+    pub translation: super::shader_pack_load::ShaderPackLoader,
     /// The pick of a pack in the removed WGSL format that already got its note in the chat.
     pub noted: String,
     /// The pick's `sunrise.hdr` request as last read (`ClientGame::picked_pack_shape`).
@@ -72,6 +123,7 @@ pub(in crate::game) struct NativeShaders {
     pub identity_recheck: bool,
 }
 
+#[cfg(test)]
 impl NativeShaders {
     /// Whether the pack in the renderer was loaded from other inputs than the pick's now: another
     /// switch (`now`), or another identity answer than the last one read (the pack replaced under
@@ -214,5 +266,34 @@ mod tests {
         follow_device(7);
         assert!(!refused(&refused_pack, fingerprint(&refused_pack), ON));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refused_inputs_ignore_unread_files_and_invalidate_on_read_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let pack_dir = root.path().join("scoped");
+        let shaders = pack_dir.join("shaders");
+        std::fs::create_dir_all(&shaders).unwrap();
+        std::fs::write(pack_dir.join("README.md"), "before").unwrap();
+        std::fs::write(shaders.join("README.md"), "before").unwrap();
+        std::fs::write(shaders.join("final.fsh"), "void main() {}\n").unwrap();
+        let pack = sunrise_shaders::Pack::open(&pack_dir)
+            .unwrap()
+            .track_reads();
+        assert!(pack.read_text("final.fsh").is_some());
+        let inputs = pack.tracked_inputs();
+        super::remember_inputs(&pack_dir, inputs, ON, false);
+        let check = super::refused_check(&pack_dir, ON).expect("saved refusal");
+        assert!(check.matches_disk(&pack_dir));
+        assert_eq!(super::refused_check(&pack_dir, IrisCompat::Off), None);
+        std::fs::write(pack_dir.join("README.md"), "edited unread root readme").unwrap();
+        std::fs::write(shaders.join("README.md"), "edited unread shaders readme").unwrap();
+        assert!(check.matches_disk(&pack_dir));
+        std::fs::write(
+            shaders.join("final.fsh"),
+            "void main() { float x = 1.0; }\n",
+        )
+        .unwrap();
+        assert!(!check.matches_disk(&pack_dir));
     }
 }

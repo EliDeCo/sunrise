@@ -32,6 +32,7 @@ fn terrain_sources_are_kept_only_while_a_pack_is_loaded() {
     }
     with_client_game(|game| {
         game.with_here(|game, lp| {
+            sunrise_client::sprites::set_labpbr_maps(true);
             let _event_loop = frame_scene(game, lp);
             let sky = sunrise_level::environment::Sky::default();
             let camera = glam::DVec3::new(0.5, 65.5, 0.5);
@@ -53,15 +54,36 @@ fn terrain_sources_are_kept_only_while_a_pack_is_loaded() {
                     .unwrap()
                     .keeps_pack_sources()
             };
-            game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();
-            settle_shader_pack(game, lp, (0, None));
-            assert!(keeps(game), "loaded");
-            assert!(game.client.streaming.shader_pack);
-            // Dropped: the next frame unloads it, the one after meshes without sources.
-            game.client.settings.sunrise.shader_pack = String::new();
-            for _ in 0..2 {
+            let frame = |game: &mut crate::game::ClientGame<'_>,
+                         lp: &mut crate::game::ClientTurn| {
                 game.shader_pack_inputs(lp, camera, camera, 0.0, &sky);
+            };
+            game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();
+            frame(game, lp);
+            assert!(!keeps(game), "translating");
+            game.test_wait_shader_pack_load();
+            frame(game, lp);
+            assert!(keeps(game), "translated, while the pipelines build");
+            assert!(game.client.streaming.shader_pack);
+            if game
+                .client
+                .renderer
+                .0
+                .as_ref()
+                .unwrap()
+                .shader_pack_build_pending()
+            {
+                game.client
+                    .renderer
+                    .0
+                    .as_mut()
+                    .unwrap()
+                    .wait_shader_pack_build_for_test();
             }
+            frame(game, lp);
+            assert!(keeps(game), "installed");
+            game.client.settings.sunrise.shader_pack.clear();
+            frame(game, lp);
             assert!(!keeps(game), "dropped");
             assert!(!game.client.streaming.shader_pack);
             game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();

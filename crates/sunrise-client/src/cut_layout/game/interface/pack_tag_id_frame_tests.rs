@@ -247,6 +247,8 @@ fn tag_id_frames(name: &str, draws: TerrainDraws) {
             );
             game.client.settings.sunrise.shader_pack = pack.to_str().unwrap().to_owned();
             drawn_frame(game, lp);
+            game.test_wait_shader_pack_load();
+            drawn_frame(game, lp);
             assert!(game.client.pack_ids.is_some(), "the pack loads");
             assert!(
                 game.client

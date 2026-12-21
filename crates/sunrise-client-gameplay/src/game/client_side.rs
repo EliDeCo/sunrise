@@ -742,6 +742,13 @@ pub(in crate::game) mod shader_pack_display_tests;
 #[path = "interface/shader_pack_hdr_tests.rs"]
 pub(in crate::game) mod shader_pack_hdr_tests;
 #[cfg(feature = "client")]
+#[path = "interface/shader_pack_load.rs"]
+pub(in crate::game) mod shader_pack_load;
+#[cfg(feature = "client")]
+#[cfg(test)]
+#[path = "interface/shader_pack_load_tests.rs"]
+mod shader_pack_load_tests;
+#[cfg(feature = "client")]
 #[cfg(test)]
 #[path = "interface/shader_pack_switch_tests.rs"]
 pub(in crate::game) mod shader_pack_switch_tests;
@@ -1831,7 +1838,7 @@ pub struct ClientState {
     /// The item panel beside container screens (`game/modding/native_panel.rs`).
     pub panel: native_panel::Panel,
     /// Sunrise's own shader pack, while one is picked (`game/modding/native_shaders.rs`).
-    pub(in crate::game::client_side) native_shaders: native_shaders::NativeShaders,
+    pub(in crate::game) native_shaders: native_shaders::NativeShaders,
     /// Native client mods' key mappings (game/modding/native_key_mappings.rs).
     pub mod_keys: sunrise_client::keymapping::ModKeys,
     /// The mod whose own screen is open (`Screen::Mod`).

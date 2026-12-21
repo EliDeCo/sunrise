@@ -166,9 +166,8 @@ fn a_served_answer_change_drops_the_stale_build_and_loads_once() {
     });
 }
 
-/// Not served (no switch): a build for the overworld that ends refused, still waiting to be
-/// taken when the player changes dimension, is taken as before the extension: its refusal turns
-/// the pick off and is remembered, and the loader goes on to start the new dimension's build.
+/// Not served (no switch): changing dimension while an overworld build waits supersedes that
+/// build, hands off the Nether's build, and its refusal is remembered and turns the pick off.
 #[test]
 #[ignore = "daily"]
 fn an_unserved_build_is_still_taken_across_a_dimension_change() {
@@ -221,6 +220,20 @@ fn an_unserved_build_is_still_taken_across_a_dimension_change() {
                 sunrise_gameplay_common::game::clocks::ClockId::OVERWORLD,
             );
             loader_frame(game, lp);
+            game.test_wait_shader_pack_load();
+            loader_frame(game, lp);
+            assert_eq!(
+                game.client
+                    .renderer
+                    .0
+                    .as_ref()
+                    .unwrap()
+                    .test_hooks
+                    .pack_loads,
+                loads + 1
+            );
+            built(game);
+            loader_frame(game, lp);
             assert_eq!(
                 outcome(
                     &path,
@@ -235,17 +248,6 @@ fn an_unserved_build_is_still_taken_across_a_dimension_change() {
             assert!(
                 game.client.settings.sunrise.shader_pack.is_empty(),
                 "the pick is turned off"
-            );
-            // Then, in the same frame, the loader starts the Nether's build, as it always has.
-            assert_eq!(
-                game.client
-                    .renderer
-                    .0
-                    .as_ref()
-                    .unwrap()
-                    .test_hooks
-                    .pack_loads,
-                loads + 1
             );
         })
     });
