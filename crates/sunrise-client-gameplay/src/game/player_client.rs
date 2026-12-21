@@ -199,6 +199,15 @@ impl crate::game::ClientGame<'_> {
         self.client_player_ref(remote.profile())
     }
 
+    /// `ClientPayloadContext.player`: network and main payload handlers read this off the connection.
+    pub(in crate::game) fn client_publish_local_player(&self) {
+        if let Some(remote) = &self.client.remote
+            && let Some(player) = self.client_local_player()
+        {
+            remote.session.payload_transport().bind_player(player);
+        }
+    }
+
     /// The session record handle of the player with profile `uuid`; `None` before it was sighted.
     pub(in crate::game) fn client_player_ref(&self, uuid: u128) -> Option<PlayerRef> {
         let epoch = self.common.native_lifecycle.epoch()?;
@@ -325,15 +334,7 @@ impl crate::game::ClientGame<'_> {
             }
             self.pick_section_sync_id(lp, id);
         }
-        if let Some(remote) = self
-            .client
-            .remote
-            .as_ref()
-            .filter(|remote| remote.logged_in)
-            && let Some(player) = self.client_player_ref(remote.profile())
-        {
-            remote.session.payload_transport().bind_player(player);
-        }
+        self.client_publish_local_player();
     }
 
     // Aim, raycast & targeting.

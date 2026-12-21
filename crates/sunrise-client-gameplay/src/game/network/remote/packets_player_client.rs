@@ -535,6 +535,13 @@ impl crate::game::ClientGame<'_> {
                 .replicas
                 .ensure_player_record(&mut self.client.replica_serials, e.uuid);
         }
+        // A removed and re-added own entry has a new record.
+        if p.entries
+            .iter()
+            .any(|e| Some(e.uuid) == self.client_own_profile_uuid())
+        {
+            self.client_publish_local_player();
+        }
         if let Some(r) = self.client.remote.as_mut() {
             // handlePlayerInfoUpdate: new entries first, then every
             // action on every known entry.

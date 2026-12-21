@@ -183,7 +183,7 @@ fn the_local_dig_tells_its_stage_every_tick_and_its_stop() {
     );
 }
 
-fn connect_menu_test(
+pub(super) fn connect_menu_test(
     game: &mut ClientGame<'_>,
     lp: &mut crate::game::ClientTurn,
 ) -> (

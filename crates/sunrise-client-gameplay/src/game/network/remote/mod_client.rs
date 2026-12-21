@@ -1630,6 +1630,10 @@ pub(in crate::game) mod level_sound_tests;
 #[path = "client_break_progress_tests.rs"]
 mod client_break_progress_tests;
 
+#[cfg(all(test, feature = "client"))]
+#[path = "client_payload_player_tests.rs"]
+mod client_payload_player_tests;
+
 use sunrise_gameplay_common::game::side_ops::presentation::PresentationSideGameExt as _;
 
 use sunrise_gameplay_common::game::tables::GameItems as _;
