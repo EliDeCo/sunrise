@@ -9,9 +9,10 @@ pub trait ModCraftingCommandsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         ids: &[String],
     ) -> (Vec<String>, i32) {
         let (custom, ordinary): (Vec<_>, Vec<_>) = ids.iter().cloned().partition(|id| {
+            // Special ones stay with the ordinary recipes, which are never awarded when special.
             matches!(
                 crate::game::tables::GameItems::recipes(self).recipe(id),
-                Some(sunrise_sim::crafting::Recipe::Mod(_))
+                Some(sunrise_sim::crafting::Recipe::Mod(recipe)) if !give || !recipe.is_special()
             )
         });
         let mut count = 0;

@@ -69,6 +69,11 @@ pub trait CraftingRecipeKind: Send + Sync + 'static {
     /// Return `Err` to omit this recipe without disabling the writer. A panic disables this
     /// serializer's writer for the session and reports the mod by name.
     fn write(&self, value: &Self::Value) -> Result<String, String>;
+    /// `Recipe.isSpecial`, asked once per decoded value: true hides it from `/recipe` and awards.
+    fn is_special(&self, value: &Self::Value) -> bool {
+        let _ = value;
+        false
+    }
     /// Whether this value matches the owned grid snapshot. The context reads the
     /// owning frozen resource generation; unavailable tags should not match.
     fn matches(
@@ -130,8 +135,10 @@ pub struct InstalledRecipeSerializer {
 impl InstalledRecipeSerializer {
     /// Decode a compact JSON object whose type field the loader has removed.
     pub fn decode(&self, json: &str) -> Result<LoadedCraftingRecipe, String> {
+        let recipe = Arc::clone(&self.decoder).load(json)?;
         Ok(LoadedCraftingRecipe {
-            recipe: Arc::clone(&self.decoder).load(json)?,
+            special: recipe.is_special(),
+            recipe,
             writer: self.writer.clone(),
         })
     }
@@ -155,9 +162,15 @@ impl<K: CraftingRecipeKind> RecipeDecoder for K {
 pub struct LoadedCraftingRecipe {
     recipe: Arc<dyn RecipeDispatch>,
     writer: RetainedCallback,
+    special: bool,
 }
 
 impl LoadedCraftingRecipe {
+    /// The kind's `is_special` answer for this value.
+    pub fn is_special(&self) -> bool {
+        self.special
+    }
+
     /// Write the retained value for synchronization, or skip it when shared dispatch refused
     /// the invocation, reported a panic or already disabled the writer.
     pub fn write(&self) -> Result<Option<String>, String> {
@@ -190,6 +203,7 @@ impl LoadedCraftingRecipe {
 
 trait RecipeDispatch: Send + Sync {
     fn write(&self) -> Result<String, String>;
+    fn is_special(&self) -> bool;
     fn matches(&self, context: &dyn crate::LoopContext, grid: CraftingGrid) -> bool;
     fn assemble(
         &self,
@@ -211,6 +225,10 @@ struct TypedRecipe<K: CraftingRecipeKind> {
 impl<K: CraftingRecipeKind> RecipeDispatch for TypedRecipe<K> {
     fn write(&self) -> Result<String, String> {
         self.kind.write(&self.value)
+    }
+
+    fn is_special(&self) -> bool {
+        self.kind.is_special(&self.value)
     }
 
     fn matches(&self, context: &dyn crate::LoopContext, grid: CraftingGrid) -> bool {

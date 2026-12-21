@@ -228,7 +228,7 @@ pub enum Recipe {
     Mod(mod_kinds::ModRecipe),
 }
 impl Recipe {
-    /// `Recipe.isSpecial`: special recipes (e.g. firework rocket, dye) are not in the recipe book.
+    /// Craftable unlearned under limited crafting: vanilla's special recipes and every mod kind.
     pub fn is_special(&self) -> bool {
         matches!(self, Recipe::Special(_) | Recipe::Mod(_))
     }

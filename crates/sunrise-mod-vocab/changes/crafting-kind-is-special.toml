@@ -1,0 +1,3 @@
+ids = ["method:CraftingRecipeKind::is_special"]
+why = "Java's Recipe.isSpecial keeps a recipe out of /recipe and out of the awards. A mod crafting kind had no way to declare it, so /recipe give accepted recipes that vanilla refuses with \"Unknown recipe\"."
+migrate = "Nothing to change: it defaults to false. Override CraftingRecipeKind::is_special to return true for a decoded value that vanilla would treat as special."

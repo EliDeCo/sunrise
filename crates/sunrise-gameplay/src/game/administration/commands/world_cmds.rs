@@ -54,17 +54,14 @@ pub(in crate::game) fn java_double_text(v: f64) -> Text {
 impl crate::game::ServerGame<'_> {
     // ---- /recipe -----------------------------------------------------------
 
-    /// Learnable recipes and registered hidden crafting kinds for `/recipe` resolution.
+    /// Learnable recipes and non-special mod crafting recipes, for `/recipe` resolution.
     pub(in crate::game::server_side) fn learnable_recipes(&self) -> Vec<String> {
         let index = &self.stations().recipe_index;
         index
             .ids()
-            .filter(|id| {
-                !index.special(id)
-                    || matches!(
-                        self.recipes().recipe(id),
-                        Some(sunrise_sim::crafting::Recipe::Mod(_))
-                    )
+            .filter(|id| match self.recipes().recipe(id) {
+                Some(sunrise_sim::crafting::Recipe::Mod(recipe)) => !recipe.is_special(),
+                _ => !index.special(id),
             })
             .cloned()
             .collect()

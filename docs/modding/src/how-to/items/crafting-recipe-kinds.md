@@ -45,6 +45,14 @@ encode and decode it without a `Host`. A recipe that stores an ingredient in its
 `minecraft:custom_data`, or that keeps a container item's contents, uses these instead of
 copying the item NBT format.
 
+## Special recipes
+
+`is_special(value)` is Java's `Recipe.isSpecial`, asked once per decoded value. It
+defaults to `false`. A recipe that returns `true` is unknown to `/recipe give` and
+`/recipe take` (`Unknown recipe`), is left out of `*`, and awarding it to a player
+does nothing. It still matches and crafts, including under the `limited_crafting`
+game rule. Kinds that keep the default also craft under that rule, learned or not.
+
 ## Frozen tag reads and default remainders
 
 All three callbacks read the same resource generation's authoritative item tags.

@@ -15,6 +15,11 @@ impl std::fmt::Debug for ModRecipe {
             .finish_non_exhaustive()
     }
 }
+impl ModRecipe {
+    pub fn is_special(&self) -> bool {
+        self.loaded.is_special()
+    }
+}
 use sunrise_items::recipe_sources::source_path;
 /// Resolve the file's serializer before parsing, after source conditions have run.
 pub fn recipe_type(file: &str, serializer: &str) -> Result<String, String> {
