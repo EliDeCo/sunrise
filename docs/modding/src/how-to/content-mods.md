@@ -361,6 +361,12 @@ block-local; the position is applied at query time. The occlusion cache uses the
 its column offset at `(0, 0, 0)`, as vanilla's state cache does.
 This works on both sides and does not require a hook.
 
+`outline_offset: false` keeps the selection outline still under an `offset`, for a block whose model moves with its
+column but whose `getShape` ignores `getOffset`; the model, collision and interaction shapes still move. `true` makes the outline follow the offset, as a declared outline does
+by default. Unset keeps what the template does, or the declared outline's follow-the-offset default. A declared
+entity-context outline (`outline_context_shapes`) stays still too. It has no effect on a block without an offset.
+In code, `BlockProperties::outline_offset` takes the same flag.
+
 `instrument` takes any vanilla `NoteBlockInstrument` constant name (for example `HARP` or `FLUTE`);
 code declarations use `NoteInstrument`. A note block reads ordinary instruments from the block
 below it and head instruments (`ZOMBIE` through `CUSTOM_HEAD`) from the block above it. `CUSTOM_HEAD`
@@ -404,6 +410,18 @@ even over shulker-box templates) and into the spawn tables' own copy of the fact
 query. When unset, redstone and `is_redstone_conductor` follow vanilla's rule over a declared collision shape (a full
 cube conducts), else the template's answer, while the spawn tables keep the template's answer. In code,
 `BlockProperties::redstone_conductor` takes the same flag.
+
+`force_solid` takes `"on"` or `"off"`, vanilla's `forceSolidOn` and `forceSolidOff` (`BlockBehaviour.Properties`): it
+decides `BlockState.isSolid` for every state of the block whatever its declared shape, as vanilla does for a snow
+layer (on) or a full-sized block that must not count (off). `isSolid` is what fluids, fire, leaf decay and mob spawning
+read. It is written once at load into `block-behaviours.json` and the spawn tables' copy (`mob-data.json`). Unset
+keeps the template's forcing, else the declared shape's answer. In code, `BlockProperties::force_solid` takes
+`ForceSolid`.
+
+`shape_for_light` is vanilla's `useShapeForLightOcclusion`: `false` makes light pass the block by its dampening alone,
+as if it had no occlusion shape, even when a partial outline would stop it by face; `true` makes the occlusion shape
+stop it face by face. It only counts for a state that can occlude (`occludes` is not `false`). Unset keeps the
+template's answer, else the partial-outline rule above. In code, `BlockProperties::shape_for_light` takes the same flag.
 
 `destroy_overlay: false` hides the breaking crack (`destroy_stage_0` to `9`) on the block, for one broken by use
 (a feast or a cake taken apart bite by bite). It is read once at load into the block's facts, and only the overlay
