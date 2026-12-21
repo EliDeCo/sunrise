@@ -33,15 +33,22 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ inputs.tag }}
-      SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS }}
+      SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Both drafts, complete and signed as launchers check them
         id: check
+        env:
+          RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
         run: |
           set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == sunrise-org/sunrise ]] || { echo "::error::promote-dev runs only on refs/heads/main"; exit 1; }
+          if [[ "${RELEASES_PAUSED:-}" == "1" ]]; then
+            echo "::error::refused: RELEASES_PAUSED=1 — cannot promote a draft dev release to public while releases are paused"
+            exit 1
+          fi
           [[ "$TAG" =~ ^dev-[0-9]{4}-[0-9]{2}-[0-9]{2}-([0-9a-f]{7})$ ]] || { echo "::error::$TAG is not dev-<date>-<short>"; exit 1; }
           short=${BASH_REMATCH[1]}
           [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == true ]] || { echo "::error::$TAG is not a draft"; exit 1; }
@@ -54,7 +61,7 @@ jobs:
           python3 tools/ci/nightly.py verify-sums --tag "$TAG" --signature SHA256SUMS.v2.sig --publishing "$game"
           python3 tools/ci/nightly.py verify-sums --tag "sdk-$sha" --publishing "$sdk"
           python3 tools/ci/nightly.py require-sdk --draft "$sha"
-          cmp "$game/sdk.json" "$sdk/sdk.json" || { echo "::error::$TAG carries another SDK index than sdk-$sha's"; exit 1; }
+          python3 tools/ci/nightly.py sdk-index-match "$sha" "$game/sdk.json" "$sdk/sdk.json"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: The SDK public, then the game
         id: public
@@ -75,7 +82,7 @@ jobs:
   # The SDK's generated modding book, once the SDK is public (when it was public already, its publication did it).
   book:
     needs: promote
-    if: needs.promote.outputs.sdk == 'true'
+    if: needs.promote.outputs.sdk == 'true' && github.ref == 'refs/heads/main'
     permissions:
       contents: write  # the orphan branch modding-book-generated
     uses: ./.github/workflows/modding-book-generated.yml

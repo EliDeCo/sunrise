@@ -22,8 +22,6 @@
     nightly.py stable-mod-api <sha> <tag> <notes>  checks the stable mod API step and appends changed mixin targets
     nightly.py verify-sums --tag T [--signature F] [--only N]... [--key K]... [--publishing] DIR
                                          checks a release folder's signed sums with OpenSSL and main's release keys
-    nightly.py break-glass-legs <sha>    the daily legs a break-glass daily run of <sha> runs (daily.yml resolve)
-    nightly.py break-glass-notes <notes>  adds a break-glass release's section, with its verified approvals
 
 A nightly builds main plus the pull requests the trusted reviewers picked (the set: tools/ci/nightly_set.py), merged
 in their order and pushed as nightly/build-<date>-<n>; with no set, main alone. Main is the commit the
@@ -45,7 +43,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import datetime as dt
+import fnmatch
 import hashlib
 import io
 import json
@@ -56,6 +56,7 @@ import string
 import sys
 import tarfile
 import tempfile
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -280,10 +281,23 @@ SDK_CORE_ARCHIVES = (tuple(f"{kind}-{target}{side}.tar.xz" for target, side in S
                            for kind in ("runtime", "api", "engine"))
                      + tuple(f"tool-{target}.tar.xz" for target, side in SDK_CORE_LEGS if not side)
                      + ("api-source.tar.xz", SDK_BUILD_DATA, SDK_SURFACE))
+SDK_MACOS_ARCHIVES = tuple(name for name in SDK_ARCHIVES if name not in SDK_CORE_ARCHIVES)
 # Beside them in the release: the index and the signed sums (`sunrise_mod_package::sdk::BESIDE_ASSETS`).
 SDK_INDEX = "sdk.json"
 SDK_ASSETS = SDK_ARCHIVES + (SDK_INDEX, "SHA256SUMS", "SHA256SUMS.sig")
 SDK_CORE_ASSETS = SDK_CORE_ARCHIVES + (SDK_INDEX, "SHA256SUMS", "SHA256SUMS.sig")
+ATTACH_RECOVERY_ASSET = "sunrise-attach-recovery.json"
+RECOVERY_META_FILES = frozenset({SDK_INDEX, "SHA256SUMS", "SHA256SUMS.sig", "SHA256SUMS.v2.sig"})
+
+
+def decouple_macos(allow_without_macos: bool | None = None) -> bool:
+    if allow_without_macos is not None:
+        return allow_without_macos
+    return os.environ.get("SUNRISE_DECOUPLE_MACOS", "").strip().lower() == "on"
+
+
+def break_glass_present() -> bool:
+    return "BREAK_GLASS" in os.environ
 
 
 def published_releases(drafts: bool = False):
@@ -295,17 +309,15 @@ def published_releases(drafts: bool = False):
 
 def ready_sdk_shas(drafts: bool = False, allow_without_macos: bool | None = None) -> set[str]:
     """Snapshot of the complete published `sdk-<sha>` releases (and drafts, with `drafts`); API failures fail closed."""
-    if allow_without_macos is None:
-        allow_without_macos = os.environ.get("SUNRISE_DECOUPLE_MACOS") == "on"
-    required = set(SDK_CORE_ASSETS if allow_without_macos else SDK_ASSETS)
+    required = set(SDK_CORE_ASSETS if decouple_macos(allow_without_macos) else SDK_ASSETS)
     return {release["tag_name"].removeprefix("sdk-")
             for release in published_releases(drafts) if re.fullmatch(r"sdk-[0-9a-f]{40}", release["tag_name"])
             and required <= {asset["name"] for asset in release["assets"]}}
 
 
-def sdk_ready(sha: str, drafts: bool = False) -> bool:
+def sdk_ready(sha: str, drafts: bool = False, allow_without_macos: bool | None = None) -> bool:
     """A fresh check, never cached across selection and publication."""
-    return sha in ready_sdk_shas(drafts)
+    return sha in ready_sdk_shas(drafts, allow_without_macos=allow_without_macos)
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -475,7 +487,7 @@ def released(sha: str, name: str) -> bytes:
     return released_assets(sha, name)[name]
 
 
-def checked_index(sha: str, index: bytes) -> dict:
+def checked_index(sha: str, index: bytes, allow_without_macos: bool | None = None) -> dict:
     """sdk-<sha>'s sdk.json, once it names this build, this package format and every asset the release must hold;
     anything else stops the Nightly, naming why."""
     try:
@@ -487,10 +499,540 @@ def checked_index(sha: str, index: bytes) -> dict:
         raise SystemExit(f"sdk-{sha}'s {SDK_INDEX} is for build {commit}")
     if layout != package_format():
         raise SystemExit(f"sdk-{sha}'s {SDK_INDEX} has package format {layout}, not this source's {package_format()}")
-    missing = sorted(set(SDK_ARCHIVES) - assets)
+    required = SDK_CORE_ARCHIVES if decouple_macos(allow_without_macos) else SDK_ARCHIVES
+    missing = sorted(set(required) - assets)
     if missing:
         raise SystemExit(f"sdk-{sha}'s {SDK_INDEX} does not list {', '.join(missing)}")
     return document
+
+
+def _safe_asset_name(name: object) -> str:
+    if (not isinstance(name, str) or not name or "/" in name or "\\" in name
+            or "\x00" in name or name in (".", "..") or ".." in name):
+        raise SystemExit(f"::error::unsafe release asset name: {name!r}")
+    return name
+
+
+def _download_asset(repo: str, asset_id: int, dest: Path) -> None:
+    if type(asset_id) is not int or asset_id <= 0:
+        raise SystemExit(f"::error::invalid asset id: {asset_id!r}")
+    try:
+        with dest.open("wb") as out_file:
+            done = subprocess.run(
+                ["gh", "api", "-H", "Accept: application/octet-stream",
+                 f"repos/{repo}/releases/assets/{asset_id}"],
+                stdout=out_file, stderr=subprocess.PIPE,
+            )
+    except OSError:
+        dest.unlink(missing_ok=True)
+        raise
+    if done.returncode != 0:
+        dest.unlink(missing_ok=True)
+        err = (done.stderr or b"").decode(errors="replace").strip()
+        raise SystemExit(f"::error::gh api download asset {asset_id} failed: {err}")
+
+
+def _download_asset_bytes(repo: str, asset_id: int) -> bytes:
+    if type(asset_id) is not int or asset_id <= 0:
+        raise SystemExit(f"::error::invalid asset id: {asset_id!r}")
+    with tempfile.TemporaryDirectory() as directory:
+        dest = Path(directory) / "asset"
+        _download_asset(repo, asset_id, dest)
+        return dest.read_bytes()
+
+
+def _upload_priority(path: Path) -> tuple[int, str]:
+    name = path.name
+    if name in ("SHA256SUMS.sig", "SHA256SUMS.v2.sig") or (name.startswith("SHA256SUMS.") and name.endswith(".sig")):
+        return (3, name)
+    if name == "SHA256SUMS":
+        return (2, name)
+    if name == SDK_INDEX:
+        return (1, name)
+    return (0, name)
+
+
+def _upload_url(repo: str, release_id: int, name: str, label: str | None = None) -> str:
+    url = (f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets"
+           f"?name={urllib.parse.quote(name, safe='')}")
+    if label:
+        url += f"&label={urllib.parse.quote(label, safe='')}"
+    return url
+
+
+def _upload_asset(url: str, file: Path, token: str) -> dict | None:
+    if not token or "\n" in token or "\r" in token:
+        raise SystemExit("::error::invalid GitHub token for release asset upload")
+    escaped = token.replace("\\", "\\\\").replace('"', '\\"')
+    config = f'header = "Authorization: Bearer {escaped}"\n'.encode()
+    done = subprocess.run(
+        [
+            "curl", "-fsS", "-K", "-", "-X", "POST",
+            "-H", "Accept: application/vnd.github+json",
+            "-H", "Content-Type: application/octet-stream",
+            "--data-binary", f"@{file}",
+            url,
+        ],
+        input=config, capture_output=True,
+    )
+    if done.returncode != 0:
+        err = (done.stderr or b"").decode(errors="replace").strip()
+        raise SystemExit(f"::error::upload failed for {file.name}: {err}")
+    raw = (done.stdout or b"").strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def release_by_id(release_id: int, repo: str = "sunrise-org/sunrise") -> dict:
+    """Fetch a release record pinned by numeric release ID."""
+    if type(release_id) is not int or release_id <= 0:
+        raise SystemExit(f"::error::release_id must be a positive integer, got {release_id!r}")
+    data = json.loads(gh("api", f"repos/{repo}/releases/{release_id}"))
+    if not isinstance(data, dict):
+        raise SystemExit(f"::error::release {release_id} response is not a JSON object")
+    return data
+
+
+def download_release_by_id(release_id: int, dest: Path, patterns: tuple[str, ...] = (),
+                           expect_tag: str | None = None, repo: str = "sunrise-org/sunrise") -> dict:
+    """Download assets from the exact release `release_id`, refusing if its tag moved or an asset name is unsafe."""
+    release = release_by_id(release_id, repo)
+    if expect_tag is not None and release.get("tag_name") != expect_tag:
+        raise SystemExit(
+            f"::error::release {release_id} now has tag {release.get('tag_name')!r}, expected {expect_tag!r}"
+        )
+    dest.mkdir(parents=True, exist_ok=True)
+    for asset in release.get("assets", []):
+        if not isinstance(asset, dict):
+            raise SystemExit(f"::error::release {release_id} has malformed asset entry")
+        name = _safe_asset_name(asset.get("name"))
+        if patterns and not any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns):
+            continue
+        _download_asset(repo, asset.get("id"), dest / name)
+    return release
+
+
+def _parse_recovery_bundle(raw: bytes, release_id: int, tag: str, *, require_v2_sig: bool = False) -> dict[str, bytes]:
+    """Validate and decode a `sunrise-attach-recovery.json` payload."""
+    try:
+        doc = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise SystemExit(f"::error::invalid recovery bundle {ATTACH_RECOVERY_ASSET}: {error}")
+    if not isinstance(doc, dict):
+        raise SystemExit(f"::error::invalid recovery bundle {ATTACH_RECOVERY_ASSET}: expected JSON object")
+    if type(doc.get("version")) is not int or doc.get("version") != 1:
+        raise SystemExit(f"::error::unsupported recovery bundle version: {doc.get('version')!r}")
+    if type(doc.get("release_id")) is not int or doc.get("release_id") != release_id:
+        raise SystemExit(
+            f"::error::recovery bundle release_id {doc.get('release_id')!r} does not match {release_id!r}"
+        )
+    if doc.get("tag") != tag:
+        raise SystemExit(f"::error::recovery bundle tag {doc.get('tag')!r} does not match {tag!r}")
+    files_map = doc.get("files")
+    if not isinstance(files_map, dict) or not files_map:
+        raise SystemExit("::error::recovery bundle files must be a non-empty JSON object")
+    unexpected = sorted(set(files_map) - RECOVERY_META_FILES)
+    if unexpected:
+        raise SystemExit(f"::error::recovery bundle contains disallowed files: {', '.join(unexpected)}")
+    required = {"SHA256SUMS", "SHA256SUMS.sig"} | ({"SHA256SUMS.v2.sig"} if require_v2_sig else set())
+    missing = sorted(required - set(files_map))
+    if missing:
+        raise SystemExit(f"::error::recovery bundle missing required files: {', '.join(missing)}")
+    decoded: dict[str, bytes] = {}
+    for name, encoded in files_map.items():
+        if not isinstance(encoded, str):
+            raise SystemExit(f"::error::recovery bundle entry {name} must be base64 text")
+        try:
+            decoded[name] = base64.b64decode(encoded, validate=True)
+        except ValueError as error:
+            raise SystemExit(f"::error::recovery bundle entry {name} is not valid base64: {error}")
+    return decoded
+
+
+def upload_release_by_id(release_id: int, files: list[Path], expect_tag: str | None = None,
+                         check_paused: bool = True, labels: dict[str, str] | None = None,
+                         recovery_bundle: bool = True, resume_recovery: bool = False,
+                         repo: str = "sunrise-org/sunrise") -> None:
+    """Upload assets to `release_id` in deterministic order with WAL recovery metadata and preserved labels."""
+    if not files and not resume_recovery:
+        raise SystemExit("::error::upload-release-by-id requires at least one file unless --resume-recovery is set")
+    if resume_recovery and not recovery_bundle:
+        raise SystemExit("::error::--resume-recovery cannot be combined with --no-recovery")
+    ordered = sorted((Path(file) for file in files), key=_upload_priority)
+    seen_names: set[str] = set()
+    for file in ordered:
+        name = _safe_asset_name(file.name)
+        if name == ATTACH_RECOVERY_ASSET:
+            raise SystemExit(f"::error::reserved recovery asset cannot be uploaded directly: {name}")
+        if name in seen_names:
+            raise SystemExit(f"::error::duplicate upload asset name: {name}")
+        seen_names.add(name)
+        if not file.is_file():
+            raise SystemExit(f"::error::missing file to upload: {file}")
+    binary_files = [file for file in ordered if file.name not in RECOVERY_META_FILES]
+    meta_files = [file for file in ordered if file.name in RECOVERY_META_FILES]
+    if resume_recovery and binary_files:
+        raise SystemExit("::error::--resume-recovery only uploads metadata files; already-verified binaries stay untouched")
+    release = release_by_id(release_id, repo)
+    if expect_tag is not None and release.get("tag_name") != expect_tag:
+        raise SystemExit(
+            f"::error::release {release_id} moved to tag {release.get('tag_name')!r}, expected {expect_tag!r}"
+        )
+    if check_paused and not release.get("draft") and os.environ.get("RELEASES_PAUSED") == "1":
+        raise SystemExit(
+            f"::error::refused: RELEASES_PAUSED=1 — cannot modify public release {release_id} "
+            f"({release.get('tag_name')})"
+        )
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    if not token:
+        raise SystemExit("::error::GH_TOKEN or GITHUB_TOKEN is required to upload release assets")
+    release_assets_list = release.get("assets", [])
+    existing_assets_by_name = {
+        asset["name"]: asset for asset in release_assets_list
+        if isinstance(asset, dict) and isinstance(asset.get("name"), str) and "id" in asset
+    }
+    existing_by_name = {name: asset["id"] for name, asset in existing_assets_by_name.items()}
+    existing_labels = {
+        name: asset["label"] for name, asset in existing_assets_by_name.items()
+        if isinstance(asset.get("label"), str) and asset["label"]
+    }
+    has_existing_recovery = any(
+        isinstance(asset, dict) and asset.get("name") == ATTACH_RECOVERY_ASSET
+        for asset in release_assets_list
+    )
+    old_recovery_id = existing_by_name.get(ATTACH_RECOVERY_ASSET)
+    if not resume_recovery and (has_existing_recovery or old_recovery_id is not None):
+        raise SystemExit(
+            f"::error::release {release_id} already has {ATTACH_RECOVERY_ASSET}; "
+            "resume from the authenticated recovery bundle instead of overwriting it"
+        )
+    if resume_recovery:
+        if old_recovery_id is None:
+            raise SystemExit(
+                f"::error::--resume-recovery requested but {ATTACH_RECOVERY_ASSET} is absent on release {release_id}"
+            )
+        if type(old_recovery_id) is not int or old_recovery_id <= 0:
+            raise SystemExit(f"::error::invalid recovery asset id on release {release_id}: {old_recovery_id!r}")
+
+    def upload_one(file: Path) -> None:
+        if file.name in existing_by_name:
+            gh("api", "-X", "DELETE", f"repos/{repo}/releases/assets/{existing_by_name[file.name]}")
+        label = (labels or {}).get(file.name) or existing_labels.get(file.name)
+        _upload_asset(_upload_url(repo, release_id, file.name, label), file, token)
+
+    for file in binary_files:
+        live = existing_assets_by_name.get(file.name)
+        if live is not None:
+            local_size = file.stat().st_size
+            with file.open("rb") as handle:
+                local_sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
+            if (type(live.get("size")) is int and live["size"] == local_size
+                    and live.get("digest") == f"sha256:{local_sha256}"):
+                continue
+        upload_one(file)
+
+    recovery_asset_id: int | None = old_recovery_id if resume_recovery else None
+    if not resume_recovery and recovery_bundle and meta_files:
+        bundle = {
+            "version": 1,
+            "release_id": release_id,
+            "tag": expect_tag or release.get("tag_name", ""),
+            "files": {
+                file.name: base64.b64encode(file.read_bytes()).decode("ascii")
+                for file in meta_files
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            bundle_path = Path(directory) / ATTACH_RECOVERY_ASSET
+            bundle_path.write_text(json.dumps(bundle, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+            resp = _upload_asset(_upload_url(repo, release_id, ATTACH_RECOVERY_ASSET), bundle_path, token)
+        if isinstance(resp, dict) and type(resp.get("id")) is int and resp["id"] > 0:
+            recovery_asset_id = resp["id"]
+
+    for file in meta_files:
+        upload_one(file)
+
+    if resume_recovery or (recovery_bundle and meta_files):
+        if meta_files:
+            expected_meta = {file.name: file.read_bytes() for file in meta_files}
+        else:
+            raw_bundle = _download_asset_bytes(repo, recovery_asset_id)
+            expected_meta = _parse_recovery_bundle(
+                raw_bundle, release_id, expect_tag or release.get("tag_name", ""),
+            )
+        refreshed = release_by_id(release_id, repo)
+        if expect_tag is not None and refreshed.get("tag_name") != expect_tag:
+            raise SystemExit(
+                f"::error::release {release_id} moved to tag {refreshed.get('tag_name')!r}, expected {expect_tag!r}"
+            )
+        refreshed_by_name = {
+            asset["name"]: asset for asset in refreshed.get("assets", [])
+            if isinstance(asset, dict) and isinstance(asset.get("name"), str)
+        }
+        source = "local upload" if meta_files else "recovery bundle"
+        for name, expected_bytes in expected_meta.items():
+            live = refreshed_by_name.get(name)
+            if live is None:
+                raise SystemExit(
+                    f"::error::release {release_id} is missing uploaded metadata asset {name}; "
+                    f"keeping {ATTACH_RECOVERY_ASSET}"
+                )
+            expected_size = len(expected_bytes)
+            expected_sha256 = hashlib.sha256(expected_bytes).hexdigest()
+            if type(live.get("size")) is not int or live["size"] != expected_size:
+                raise SystemExit(
+                    f"::error::release {release_id} asset {name} size {live.get('size')!r} != {expected_size}; "
+                    f"keeping {ATTACH_RECOVERY_ASSET}"
+                )
+            live_digest = live.get("digest")
+            if isinstance(live_digest, str) and live_digest and live_digest != f"sha256:{expected_sha256}":
+                raise SystemExit(
+                    f"::error::release {release_id} asset {name} digest {live_digest!r} != sha256:{expected_sha256}; "
+                    f"keeping {ATTACH_RECOVERY_ASSET}"
+                )
+            if _download_asset_bytes(repo, live.get("id")) != expected_bytes:
+                raise SystemExit(
+                    f"::error::release {release_id} asset {name} bytes do not match {source}; "
+                    f"keeping {ATTACH_RECOVERY_ASSET}"
+                )
+        if recovery_asset_id is None:
+            live_recovery = refreshed_by_name.get(ATTACH_RECOVERY_ASSET)
+            if (isinstance(live_recovery, dict)
+                    and type(live_recovery.get("id")) is int and live_recovery["id"] > 0):
+                recovery_asset_id = live_recovery["id"]
+        if recovery_asset_id is not None:
+            gh("api", "-X", "DELETE", f"repos/{repo}/releases/assets/{recovery_asset_id}")
+
+
+def recover_release_dir(folder: Path, release_id: int, tag: str, *, sign_for: str | None = None,
+                        also_for: str | None = None, only: list[str] | tuple[str, ...] = (),
+                        publishing: bool = True) -> bool:
+    """Verify `folder` or restore authenticated signed metadata from `sunrise-attach-recovery.json`."""
+    if type(release_id) is not int or release_id <= 0:
+        raise SystemExit(f"::error::release_id must be a positive integer, got {release_id!r}")
+    recovery_path = folder / ATTACH_RECOVERY_ASSET
+
+    def check_dir(target: Path) -> None:
+        verify_sums(target, sign_for or tag, only=only, publishing=publishing)
+        if also_for:
+            verify_sums(target, also_for, only=only, signature="SHA256SUMS.v2.sig", publishing=publishing)
+
+    if not recovery_path.is_file():
+        check_dir(folder)
+        return False
+
+    try:
+        raw_bundle = recovery_path.read_bytes()
+    except OSError as error:
+        raise SystemExit(f"::error::invalid recovery bundle {ATTACH_RECOVERY_ASSET}: {error}")
+    decoded = _parse_recovery_bundle(raw_bundle, release_id, tag, require_v2_sig=bool(also_for))
+
+    with tempfile.TemporaryDirectory() as directory:
+        staged = Path(directory)
+        for item in folder.iterdir():
+            if not item.is_file() or item.name == ATTACH_RECOVERY_ASSET or item.name in decoded:
+                continue
+            os.symlink(item.resolve(), staged / item.name)
+        for name, data in decoded.items():
+            (staged / name).write_bytes(data)
+        try:
+            check_dir(staged)
+        except (SystemExit, OSError) as error:
+            raise SystemExit(f"::error::recovery bundle failed verification for {tag}: {error}")
+
+    if all((folder / name).is_file() and (folder / name).read_bytes() == data for name, data in decoded.items()):
+        check_dir(folder)
+        recovery_path.unlink(missing_ok=True)
+        return False
+
+    for name, data in decoded.items():
+        (folder / name).write_bytes(data)
+    recovery_path.unlink(missing_ok=True)
+    return True
+
+
+def merge_macos_sdk_index(sha: str, existing_index: bytes, generated_index: bytes) -> bytes:
+    """Copy only macOS archive records from `generated_index` into `existing_index`, preserving all other fields."""
+    existing_doc = checked_index(sha, existing_index, allow_without_macos=True)
+    generated_doc = checked_index(sha, generated_index, allow_without_macos=False)
+    existing_assets = existing_doc.get("assets")
+    generated_assets = generated_doc.get("assets")
+    if not isinstance(existing_assets, dict) or not isinstance(generated_assets, dict):
+        raise SystemExit(f"::error::sdk-{sha}'s {SDK_INDEX} assets must be JSON objects")
+    for name, meta in existing_assets.items():
+        if name not in generated_assets or json_text(meta) != json_text(generated_assets[name]):
+            raise SystemExit(
+                f"::error::generated {SDK_INDEX} altered existing asset entry {name} for sdk-{sha}"
+            )
+    merged = copy.deepcopy(existing_doc)
+    merged_assets = copy.deepcopy(existing_assets)
+    for name in SDK_MACOS_ARCHIVES:
+        entry = generated_assets.get(name)
+        if not isinstance(entry, dict):
+            raise SystemExit(f"::error::generated {SDK_INDEX} has invalid macOS asset entry {name}")
+        merged_assets[name] = copy.deepcopy(entry)
+    merged["assets"] = {name: merged_assets[name] for name in sorted(merged_assets)}
+    merged_bytes = (json.dumps(merged, indent=2) + "\n").encode("utf-8")
+    checked_index(sha, merged_bytes, allow_without_macos=False)
+    sdk_index_match(sha, existing_index, merged_bytes, allow_without_macos=True)
+    return merged_bytes
+
+
+def verify_retained(existing_dir: Path, dist_dir: Path, names: list[str] | tuple[str, ...] = ()) -> None:
+    """Verify retained release files in `dist_dir` match `existing_dir` by SHA-256."""
+    if names:
+        targets = [_safe_asset_name(name) for name in names]
+    else:
+        sums_path = existing_dir / "SHA256SUMS"
+        if not sums_path.is_file():
+            raise SystemExit(f"::error::missing {sums_path}")
+        rows = sums_rows("existing", sums_path.read_bytes())
+        targets = list(dict.fromkeys(
+            name for name, _ in rows if name != SDK_INDEX and not name.startswith("SHA256SUMS")
+        ))
+        if not targets:
+            raise SystemExit(f"::error::no retained files listed in {sums_path}")
+    for name in targets:
+        old_path, new_path = existing_dir / name, dist_dir / name
+        if not old_path.is_file():
+            raise SystemExit(f"::error::retained file missing from existing dir: {name}")
+        if not new_path.is_file():
+            raise SystemExit(f"::error::retained file missing from dist dir: {name}")
+        with old_path.open("rb") as old_file, new_path.open("rb") as new_file:
+            old_digest = hashlib.file_digest(old_file, "sha256").hexdigest()
+            new_digest = hashlib.file_digest(new_file, "sha256").hexdigest()
+        if old_digest != new_digest:
+            raise SystemExit(f"::error::retained file {name} changed ({old_digest} != {new_digest})")
+
+
+def sdk_complete_meta(sha: str, repo: str = "sunrise-org/sunrise") -> bool:
+    """Verify sdk-<sha> is complete and cryptographically signed without downloading large archives."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        print(f"sdk-complete-meta: invalid commit SHA {sha!r}", file=sys.stderr)
+        return False
+    tag = f"sdk-{sha}"
+    try:
+        raw = gh("api", f"repos/{repo}/releases/tags/{tag}", check=False)
+        if not raw:
+            print(f"{tag}: release not found", file=sys.stderr)
+            return False
+        release = json.loads(raw)
+        if not isinstance(release, dict) or release.get("draft"):
+            print(f"{tag}: release is draft or invalid", file=sys.stderr)
+            return False
+        assets = release.get("assets")
+        if not isinstance(assets, list):
+            print(f"{tag}: release has no assets list", file=sys.stderr)
+            return False
+        by_name: dict[str, dict] = {}
+        for asset in assets:
+            if isinstance(asset, dict) and isinstance(asset.get("name"), str):
+                by_name[asset["name"]] = asset
+        if ATTACH_RECOVERY_ASSET in by_name:
+            print(f"{tag}: interrupted upload recovery asset {ATTACH_RECOVERY_ASSET} still present", file=sys.stderr)
+            return False
+        for name in SDK_ASSETS:
+            asset = by_name.get(name)
+            if not asset or type(asset.get("size")) is not int or asset["size"] <= 0 or type(asset.get("id")) is not int:
+                print(f"{tag}: missing or empty asset {name}", file=sys.stderr)
+                return False
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for name in (SDK_INDEX, "SHA256SUMS", "SHA256SUMS.sig"):
+                _download_asset(repo, by_name[name]["id"], folder / name)
+            verify_sums(folder, tag, only=(SDK_INDEX,), publishing=True)
+            rows = sums_rows(tag, (folder / "SHA256SUMS").read_bytes())
+            sums_by_name: dict[str, str] = {}
+            for name, digest in rows:
+                if name in sums_by_name and sums_by_name[name] != digest:
+                    print(f"{tag}: SHA256SUMS has conflicting digests for {name}", file=sys.stderr)
+                    return False
+                sums_by_name[name] = digest
+            missing_sums = sorted((set(SDK_ARCHIVES) | {SDK_INDEX}) - set(sums_by_name))
+            if missing_sums:
+                print(f"{tag}: SHA256SUMS omits {', '.join(missing_sums)}", file=sys.stderr)
+                return False
+            doc = checked_index(sha, (folder / SDK_INDEX).read_bytes(), allow_without_macos=False)
+            doc_assets = doc.get("assets")
+            if not isinstance(doc_assets, dict):
+                print(f"{tag}: {SDK_INDEX} assets is not a JSON object", file=sys.stderr)
+                return False
+            for name in SDK_ARCHIVES:
+                entry = doc_assets.get(name)
+                if not isinstance(entry, dict):
+                    print(f"{tag}: {SDK_INDEX} asset {name} is not a JSON object", file=sys.stderr)
+                    return False
+                size = entry.get("size")
+                entry_sha = entry.get("sha256")
+                if type(size) is not int or size <= 0:
+                    print(f"{tag}: {SDK_INDEX} asset {name} has invalid size {size!r}", file=sys.stderr)
+                    return False
+                if not isinstance(entry_sha, str) or len(entry_sha) != 64:
+                    print(f"{tag}: {SDK_INDEX} asset {name} has invalid sha256 {entry_sha!r}", file=sys.stderr)
+                    return False
+                if entry_sha != sums_by_name[name]:
+                    print(f"{tag}: {SDK_INDEX} asset {name} sha256 {entry_sha!r} != SHA256SUMS {sums_by_name[name]!r}", file=sys.stderr)
+                    return False
+                if by_name[name]["size"] != size:
+                    print(f"{tag}: asset {name} size {by_name[name]['size']!r} != {SDK_INDEX} size {size!r}", file=sys.stderr)
+                    return False
+            for name in (*SDK_ARCHIVES, SDK_INDEX):
+                live_digest = by_name[name].get("digest")
+                if isinstance(live_digest, str) and live_digest:
+                    expected_digest = f"sha256:{sums_by_name[name]}"
+                    if live_digest != expected_digest:
+                        print(f"{tag}: asset {name} digest {live_digest!r} != {expected_digest!r}", file=sys.stderr)
+                        return False
+    except (SystemExit, OSError, ValueError, KeyError, TypeError) as error:
+        if str(error):
+            print(f"{tag}: {error}", file=sys.stderr)
+        return False
+    return True
+
+
+def sdk_index_match(sha: str, game_index: bytes, sdk_index: bytes, allow_without_macos: bool | None = None) -> None:
+    """Verify a game release's sdk.json matches sdk-<sha>'s (allowing only macOS archive additions when decoupled)."""
+    decoupled = decouple_macos(allow_without_macos)
+    game_doc = checked_index(sha, game_index, allow_without_macos=decoupled)
+    sdk_doc = checked_index(sha, sdk_index, allow_without_macos=decoupled)
+    if game_index == sdk_index:
+        return
+    if not decoupled:
+        raise SystemExit(f"::error::game sdk.json differs from sdk-{sha}'s sdk.json")
+    game_meta = {k: v for k, v in game_doc.items() if k != "assets"}
+    sdk_meta = {k: v for k, v in sdk_doc.items() if k != "assets"}
+    if json_text(game_meta) != json_text(sdk_meta):
+        diff_keys = sorted(
+            k for k in (game_meta.keys() | sdk_meta.keys())
+            if k not in game_meta or k not in sdk_meta or json_text(game_meta[k]) != json_text(sdk_meta[k])
+        )
+        raise SystemExit(
+            f"::error::game sdk.json metadata differs from sdk-{sha}'s sdk.json in: {', '.join(diff_keys)}"
+        )
+    game_assets, sdk_assets = game_doc["assets"], sdk_doc["assets"]
+    if not isinstance(game_assets, dict) or not isinstance(sdk_assets, dict):
+        raise SystemExit(f"::error::sdk-{sha}'s sdk.json assets must be JSON objects")
+    missing_in_sdk = sorted(set(game_assets) - set(sdk_assets))
+    if missing_in_sdk:
+        raise SystemExit(
+            f"::error::game sdk.json lists assets absent from sdk-{sha}'s sdk.json: {', '.join(missing_in_sdk)}"
+        )
+    altered = sorted(k for k in game_assets if json_text(game_assets[k]) != json_text(sdk_assets[k]))
+    if altered:
+        raise SystemExit(
+            f"::error::game sdk.json asset entries differ from sdk-{sha}'s sdk.json: {', '.join(altered)}"
+        )
+    extra = set(sdk_assets) - set(game_assets)
+    unexpected = sorted(extra - set(SDK_MACOS_ARCHIVES))
+    if unexpected:
+        raise SystemExit(
+            f"::error::sdk-{sha}'s sdk.json has unexpected extra non-macOS assets: {', '.join(unexpected)}"
+        )
 
 
 # GitHub refuses a release body longer than this many characters (its documented limit, not ours).
@@ -583,10 +1125,10 @@ def sdk_body(index: dict, previous_surface: dict | None = None, current_surface:
     return body
 
 
-def published_index(sha: str) -> bytes:
+def published_index(sha: str, allow_without_macos: bool | None = None) -> bytes:
     """sdk-<sha>'s sdk.json as published, checked ([`released`], [`checked_index`])."""
     index = released(sha, SDK_INDEX)
-    checked_index(sha, index)
+    checked_index(sha, index, allow_without_macos=allow_without_macos)
     return index
 
 
@@ -600,14 +1142,17 @@ def previous_sdk(sha: str) -> str:
     return min(behind, key=behind.get) if behind else ""
 
 
-def require_sdk(sha: str, drafts: bool = False) -> None:
+def require_sdk(sha: str, drafts: bool = False, allow_without_macos: bool | None = None) -> None:
     """Refuse before rotating/publishing Nightly if its SDK disappeared or its index is not this build's. A Dev build's
     game draft takes its SDK's draft (`drafts`); promote-dev.yml makes the SDK public first."""
     if os.environ.get("GITHUB_REPOSITORY") == "sunrise-org/sunrise":
-        if not sdk_ready(sha, drafts):
+        if not sdk_ready(sha, drafts, allow_without_macos=allow_without_macos):
             raise SystemExit(f"Nightly publication refused: {sha} has no complete sdk-{sha} release"
                              + (" or draft" if drafts else ""))
-        published_index(sha)
+        if allow_without_macos is None:
+            published_index(sha)
+        else:
+            published_index(sha, allow_without_macos=allow_without_macos)
 
 
 def green_base(repo: str, issue: str) -> Ref:
@@ -698,17 +1243,18 @@ def pick_stable() -> None:
     RELEASES_PAUSED and an open release-blocker hold it, as they hold the Nightly; a dry run only warns, and takes any
     NIGHTLY_BASE while the branch does not exist yet. The publish job checks it all again (reserve_stable_tag)."""
     require_ref("stable")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if break_glass_present():
+        stop(repo, "", "the release stopped: break-glass releases are disabled; run a full daily")
     git("fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main")
-    repo, dry_run = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("DRY_RUN") == "true"
+    dry_run = os.environ.get("DRY_RUN") == "true"
     held = (["RELEASES_PAUSED is set"] if os.environ.get("RELEASES_PAUSED") == "1" else []) + [
         f"release-blocker #{number}" for number in train.open_blockers()]
     if held:
         if not dry_run:
             stop(repo, "", f"the release stopped: held by {', '.join(held)}.")
         print(f"::warning::held by {', '.join(held)}: a real release would stop here")
-    # A break-glass patch release (docs/release-flow.md "Break-glass patch releases"): why, in the dispatcher's words.
-    reason = " ".join(os.environ.get("BREAK_GLASS", "").split())
-    sha = train.release_head(os.environ.get("NIGHTLY_BASE", "").strip(), dry_run, daily=not reason)
+    sha = train.release_head(os.environ.get("NIGHTLY_BASE", "").strip(), dry_run, daily=True)
     sdk = repo != "sunrise-org/sunrise" or sdk_ready(sha)
     if not sdk:
         if not dry_run:
@@ -738,28 +1284,6 @@ def pick_stable() -> None:
         if not dry_run:
             stop(repo, "", f"the release stopped: {wrong}.")
         print(f"::warning::a real release would stop here: {wrong}")
-    legs = []
-    if reason:
-        problems, legs = train.break_glass_problems(sha, tag, parent)
-        attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
-        if attempt != "1":
-            # Only a run's first attempt's approvals count (release_train.break_glass_approvals): refuse before
-            # either person is asked.
-            problems.append(f"a break-glass release runs only as its run's first attempt, not attempt {attempt}: "
-                            "dispatch a new run")
-        # What the two approvers approve, shown before their environments ask.
-        line = (f"### Break-glass release {tag} at {sha}\n"
-                + (f"Patches {parent.tag} ({parent.sha}) on the daily legs {', '.join(legs) or '(none)'}.\n"
-                   if parent else "No published stable release to patch.\n"))
-        print(line)
-        if os.environ.get("GITHUB_STEP_SUMMARY"):
-            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-                summary.write(line)
-        if problems:
-            text = "the break-glass release stopped: " + "; ".join(problems) + "."
-            if not dry_run:
-                stop(repo, "", text)
-            print(f"::warning::{text}")
     today = dt.datetime.now(dt.timezone.utc).date().isoformat()
     parts = [f"Sunrise {tag}: the stable release for Minecraft {train.TARGET}, commit {sha} of "
              f"`{train.RELEASE_BRANCH}`. sunrise-source.tar.gz is its tree; native mods built for it pin that commit, "
@@ -775,16 +1299,13 @@ def pick_stable() -> None:
     with open("nightly-notes.md", "w") as f:
         f.write("\n\n".join(parts) + "\n")
     output(build="true", sha=sha, short=sha[:7], source=train.RELEASE_BRANCH, date=today, version=tag, nightly="",
-           source_tag="", tag=tag, sdk=str(sdk).lower(), break_glass=str(bool(reason)).lower(),
-           parent_sha=parent.sha if parent else "", parent_tag=parent.tag if parent else "",
-           break_glass_legs=" ".join(legs))
+           source_tag="", tag=tag, sdk=str(sdk).lower(),
+           parent_sha=parent.sha if parent else "", parent_tag=parent.tag if parent else "")
     print(f"build: {tag} {sha}")
 
 
 # The facts a launcher reads from a game build, in every release's signed sums (tools/release_file.py).
 RELEASE_FILE = "sunrise-release.json"
-# A break-glass release's own section of its notes (break_glass_notes): a record for readers, never read back.
-BREAK_GLASS_SECTION = "### Break-glass release"
 
 
 def stable_parent(tag: str = "", verify: bool = True) -> train.Release | None:
@@ -836,47 +1357,6 @@ def stable_step(tag: str, parent: train.Release | None) -> str:
         return ""
     return (f"{tag} does not follow {parent.tag}: a patch keeps {major}.{minor}, a minor is {major}.N.0 and a major "
             "N.0.0")
-
-
-def break_glass_legs(sha: str) -> None:
-    """The legs a break-glass daily run of `sha` runs (daily.yml's resolve: `legs`, a JSON list), against the newest
-    published stable release. Refuses a commit that is not a new
-    descendant of it, or whose changes need the full daily."""
-    parent = stable_parent(verify=True)
-    if not parent:
-        raise SystemExit(f"::error::no published stable release on {train.TARGET}: run the full daily")
-    if sha == parent.sha or not is_ancestor(parent.sha, sha):
-        raise SystemExit(f"::error::{sha} is not a new commit descending from {parent.tag} ({parent.sha})")
-    plain, special = train.changed_since(parent.sha, sha)
-    legs, unmapped = train.break_glass_legs(plain)
-    if unmapped or special:
-        raise SystemExit("::error::these changes need the full daily: "
-                         + ", ".join(f"`{path!r}`" for path in unmapped + special))
-    line = f"Break-glass legs of {sha[:9]} against {parent.tag}: {', '.join(legs)}"
-    print(line)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-            summary.write(f"### {line}\n")
-    output(legs=json.dumps(legs))
-
-
-def break_glass_notes(notes: Path) -> None:
-    """Adds a break-glass release's own section to its notes, above the closing disclaimer: the tag and commit, its
-    parent, the legs it passed, why (BREAK_GLASS_REASON) and the approvals the break-glass job verified
-    (BREAK_GLASS_APPROVALS), which must be there."""
-    env = os.environ
-    approvals = env.get("BREAK_GLASS_APPROVALS", "")
-    if not approvals:
-        raise SystemExit("::error::refused: a break-glass release without its verified approvals")
-    text = notes.read_text()
-    head, disclaimer, tail = text.rpartition(train.DISCLAIMER)
-    if not disclaimer:
-        raise SystemExit("::error::the notes end without their disclaimer")
-    section = (f"{BREAK_GLASS_SECTION}\n{env['TAG']} (commit {env['SHA']}) patches {env['PARENT_TAG']} on the daily "
-               f"legs its changes select ({', '.join(env['LEGS'].split())}) and dyna-checks' gate on its commit, "
-               "instead of the full daily, which runs on it after publishing.\n\n"
-               f"Why: {' '.join(env.get('BREAK_GLASS_REASON', '').split())}\n\nApproved by: {approvals}\n\n")
-    notes.write_text(head + section + disclaimer + tail)
 
 
 # The build-data header shared with sunrise_mod_surface::build_data.
@@ -1057,25 +1537,22 @@ def canonical_surface(surface: dict) -> dict:
 def stable_mod_api(sha: str, tag: str, notes: Path) -> None:
     """Compare to the latest published stable release (stable_parent, its tag checked against its signed release
     file), not sdk.json's previous SDK or a reserved tag; judged by the parent's own sunrise-stage."""
+    if break_glass_present():
+        raise SystemExit("::error::refused: break-glass releases are disabled")
     parsed = train.stable_version(tag)
     if not parsed or parsed[0] != train.TARGET:
         raise SystemExit(f"::error::refused: {tag} is not a stable tag on {train.TARGET}")
     target, version = parsed
-    break_glass = os.environ.get("BREAK_GLASS") == "true"
     parent = stable_parent(tag, verify=True)
     if wrong := stable_step(tag, parent):
         raise SystemExit(f"::error::refused: {wrong}")
     if parent is None:
-        if break_glass:
-            raise SystemExit(f"::error::refused: a break-glass release needs a published stable release to compare with")
         with notes.open("a", encoding="utf-8") as out:
             out.write("\n### Changed mixin targets\n\nNo earlier stable release to compare.\n")
         return
     old_tag, old_sha = parent.tag, parent.sha
     old_version = train.stable_version(old_tag)[1]
     same_line = old_version[0] == version[0]
-    if break_glass and old_version[:2] != version[:2]:
-        raise SystemExit(f"::error::refused: a break-glass release is a patch of {old_tag}, not {tag}")
     if same_line:
         require_stable_lineage(sha, tag, old_sha, old_tag)
     with tempfile.TemporaryDirectory() as directory:
@@ -1088,9 +1565,6 @@ def stable_mod_api(sha: str, tag: str, notes: Path) -> None:
             published = {}
             for name, file in ((old_tag, before), (tag, after)):
                 published[name] = signed_surface(name, file.read_bytes())
-            if break_glass and json_text(published[old_tag]) != json_text(published[tag]):
-                raise SystemExit(f"::error::refused: {tag} changes surface.json from {old_tag}'s; a break-glass "
-                                 "release never does")
             # No candidate code judges the candidate: the parent's own sunrise-stage, built from the parent's tree
             # alone, exports both trees and diffs them. Its export of the parent must be the parent's signed surface.
             stage = parent_stage(old_sha, work)
@@ -1107,9 +1581,6 @@ def stable_mod_api(sha: str, tag: str, notes: Path) -> None:
             if canonical_surface(exported["parent"]) != canonical_surface(published[old_tag]):
                 raise SystemExit(f"::error::refused: {old_tag}'s own sunrise-stage does not export its published "
                                  "surface.json from its tree")
-            if break_glass and json_text(exported["candidate"]) != json_text(exported["parent"]):
-                raise SystemExit(f"::error::refused: {old_tag}'s sunrise-stage exports a different surface from "
-                                 f"{tag}'s tree; a break-glass release never changes it")
             # Both files are plain SDK surfaces: no native internals, loops, or change-note waivers.
             subprocess.run([stage, "surface-diff", str(work / "parent.json"), str(work / "candidate.json"), "--json",
                             str(report)], cwd=work, env=isolated_env(), check=True)
@@ -1169,11 +1640,12 @@ def reserve_stable_tag(sha: str, tag: str) -> None:
     created at that commit in one write, which GitHub refuses when the tag exists. A tag found at another commit is
     refused, never reused; one already at this commit (an earlier attempt's) is kept."""
     train.require_ref(os.environ.get("GITHUB_REF", ""), "stable")
+    if break_glass_present():
+        raise SystemExit("::error::refused: break-glass releases are disabled")
     found = train.stable_version(tag)
     if not found or found[0] != train.TARGET:
         raise SystemExit(f"::error::refused: {tag} is not a stable tag on {train.TARGET}")
-    break_glass = os.environ.get("BREAK_GLASS") == "true"
-    if train.release_head(sha, daily=not break_glass) != sha:
+    if train.release_head(sha, daily=True) != sha:
         raise SystemExit(f"::error::refused: {sha} is no longer the approved release head")
     tags = train.origin_tags()
     # The parent the pick judged it against and its version step again; its surface was checked by the stable-mod-api
@@ -1184,12 +1656,6 @@ def reserve_stable_tag(sha: str, tag: str) -> None:
         raise SystemExit(f"::error::refused: the parent release changed since the pick ({parent})")
     if wrong := stable_step(tag, parent):
         raise SystemExit(f"::error::refused: {wrong}")
-    if break_glass:
-        # Its rules and both approvals again.
-        problems, _ = train.break_glass_problems(sha, tag, parent)
-        if problems:
-            raise SystemExit("::error::refused: " + "; ".join(problems))
-        train.break_glass_approvals(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
     there = tags.get(tag)
     if there and there != sha:
         raise SystemExit(f"::error::refused: the tag {tag} already names {there}, not {sha}")
@@ -1323,6 +1789,45 @@ def main() -> None:
     require = sub.add_parser("require-sdk")
     require.add_argument("sha")
     require.add_argument("--draft", action="store_true", help="a draft sdk-<sha> counts (a Dev build's)")
+    require.add_argument("--without-macos", action="store_true")
+    ready = sub.add_parser("sdk-ready")
+    ready.add_argument("sha")
+    ready.add_argument("--draft", action="store_true")
+    complete_meta = sub.add_parser("sdk-complete-meta")
+    complete_meta.add_argument("sha")
+    idx_match = sub.add_parser("sdk-index-match")
+    idx_match.add_argument("sha")
+    idx_match.add_argument("game_path", type=Path)
+    idx_match.add_argument("sdk_path", type=Path)
+    dl_by_id = sub.add_parser("download-release-by-id")
+    dl_by_id.add_argument("release_id", type=int)
+    dl_by_id.add_argument("dest", type=Path)
+    dl_by_id.add_argument("--expect-tag")
+    dl_by_id.add_argument("--pattern", action="append", default=[])
+    ul_by_id = sub.add_parser("upload-release-by-id")
+    ul_by_id.add_argument("release_id", type=int)
+    ul_by_id.add_argument("--expect-tag")
+    ul_by_id.add_argument("--label", action="append", default=[])
+    ul_by_id.add_argument("--no-recovery", action="store_true")
+    ul_by_id.add_argument("--resume-recovery", action="store_true")
+    ul_by_id.add_argument("files", nargs="*", type=Path)
+    recover = sub.add_parser("recover-release")
+    recover.add_argument("folder", type=Path)
+    recover.add_argument("--release-id", type=int, required=True)
+    recover.add_argument("--tag", required=True)
+    recover.add_argument("--sign-for")
+    recover.add_argument("--also-for")
+    recover.add_argument("--only", action="append", default=[])
+    recover.add_argument("--publishing", action="store_true")
+    merge_idx = sub.add_parser("merge-macos-index")
+    merge_idx.add_argument("sha")
+    merge_idx.add_argument("existing_path", type=Path)
+    merge_idx.add_argument("generated_path", type=Path)
+    merge_idx.add_argument("out", type=Path)
+    retained = sub.add_parser("verify-retained")
+    retained.add_argument("existing_dir", type=Path)
+    retained.add_argument("dist_dir", type=Path)
+    retained.add_argument("names", nargs="*")
     reserve = sub.add_parser("reserve-stable-tag")
     reserve.add_argument("sha")
     reserve.add_argument("tag")
@@ -1332,6 +1837,7 @@ def main() -> None:
     index = sub.add_parser("sdk-index")
     index.add_argument("sha")
     index.add_argument("out", type=Path)
+    index.add_argument("--without-macos", action="store_true")
     previous = sub.add_parser("sdk-previous")
     previous.add_argument("sha")
     previous.add_argument("out", type=Path)
@@ -1347,8 +1853,6 @@ def main() -> None:
     sums.add_argument("--key", action="append")
     sums.add_argument("--publishing", action="store_true")
     sums.add_argument("folder", type=Path)
-    sub.add_parser("break-glass-legs").add_argument("sha")
-    sub.add_parser("break-glass-notes").add_argument("notes", type=Path)
     stable_api = sub.add_parser("stable-mod-api")
     stable_api.add_argument("sha")
     stable_api.add_argument("tag")
@@ -1368,7 +1872,47 @@ def main() -> None:
         else:
             pick(args.force)
     elif args.cmd == "require-sdk":
-        require_sdk(args.sha, args.draft)
+        require_sdk(args.sha, args.draft, allow_without_macos=True if args.without_macos else None)
+    elif args.cmd == "sdk-ready":
+        if not sdk_ready(args.sha, drafts=args.draft):
+            sys.exit(1)
+    elif args.cmd == "sdk-complete-meta":
+        if not sdk_complete_meta(args.sha, repo=os.environ.get("GITHUB_REPOSITORY") or "sunrise-org/sunrise"):
+            sys.exit(1)
+    elif args.cmd == "sdk-index-match":
+        sdk_index_match(args.sha, args.game_path.read_bytes(), args.sdk_path.read_bytes())
+    elif args.cmd == "download-release-by-id":
+        rel = download_release_by_id(
+            args.release_id, args.dest, patterns=tuple(args.pattern), expect_tag=args.expect_tag,
+            repo=os.environ.get("GITHUB_REPOSITORY") or "sunrise-org/sunrise",
+        )
+        print(json.dumps({k: rel.get(k) for k in ("id", "tag_name", "draft", "target_commitish")}, separators=(",", ":")))
+    elif args.cmd == "upload-release-by-id":
+        parsed_labels: dict[str, str] = {}
+        for item in args.label:
+            name, sep, text = item.partition("=")
+            if not sep or not name or not text:
+                raise SystemExit(f"::error::--label must be in 'name=Label text' format, got {item!r}")
+            parsed_labels[_safe_asset_name(name)] = text
+        upload_release_by_id(
+            args.release_id, args.files, expect_tag=args.expect_tag,
+            labels=parsed_labels or None, recovery_bundle=not args.no_recovery,
+            resume_recovery=args.resume_recovery,
+            repo=os.environ.get("GITHUB_REPOSITORY") or "sunrise-org/sunrise",
+        )
+    elif args.cmd == "recover-release":
+        recovered = recover_release_dir(
+            args.folder, args.release_id, args.tag,
+            sign_for=args.sign_for, also_for=args.also_for,
+            only=args.only, publishing=args.publishing,
+        )
+        print("recovered" if recovered else "clean")
+    elif args.cmd == "merge-macos-index":
+        args.out.write_bytes(
+            merge_macos_sdk_index(args.sha, args.existing_path.read_bytes(), args.generated_path.read_bytes())
+        )
+    elif args.cmd == "verify-retained":
+        verify_retained(args.existing_dir, args.dist_dir, args.names)
     elif args.cmd == "reserve-stable-tag":
         reserve_stable_tag(args.sha, args.tag)
     elif args.cmd == "sdk-archives":
@@ -1376,7 +1920,7 @@ def main() -> None:
     elif args.cmd == "sdk-assets":
         print("\n".join(SDK_CORE_ASSETS if args.without_macos else SDK_ASSETS))
     elif args.cmd == "sdk-index":
-        args.out.write_bytes(published_index(args.sha))
+        args.out.write_bytes(published_index(args.sha, allow_without_macos=True if args.without_macos else None))
     elif args.cmd == "sdk-body":
         surfaces = (json.loads(args.previous_surface.read_text()), json.loads(args.surface.read_text())) \
             if args.previous_surface and args.surface else (None, None)
@@ -1387,10 +1931,6 @@ def main() -> None:
             print(build)
     elif args.cmd == "verify-sums":
         verify_sums(args.folder, args.tag, args.only, args.signature, args.key, args.publishing)
-    elif args.cmd == "break-glass-legs":
-        break_glass_legs(args.sha)
-    elif args.cmd == "break-glass-notes":
-        break_glass_notes(args.notes)
     elif args.cmd == "stable-mod-api":
         if not train.FULL_SHA.fullmatch(args.sha):
             stable_api.error("sha must be a full lowercase commit SHA")

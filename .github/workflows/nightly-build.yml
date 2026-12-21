@@ -46,9 +46,6 @@ run-name: ${{ inputs.kind == 'dev' && format('dev build {0}', inputs.base) || in
 # that built, the SDK's and the game's, stays built, and a published sdk-<sha> or dev tag is never built again.
 # The newest Dev build and all Dev builds from the last 7 days stay (nightly.py prune-dev).
 # kind=stable on release/26.3 publishes the full release 26.3-<semver>; only main and the two branches publish (docs/release-flow.md "Release branches").
-# With `break_glass` (why), a stable patch release ships on the daily legs its changes select instead of the full daily,
-# once the people of both break-glass environments approved; the full daily runs on it after publishing
-# (docs/release-flow.md "Break-glass patch releases").
 on:
   workflow_dispatch:
     inputs:
@@ -99,12 +96,6 @@ on:
         description: A release's semver within 26.3 (0.2.0); default the patch after the newest, 0.1.0 first
         type: string
         default: ''
-      break_glass:
-        description: >-
-          A stable patch release on the daily legs its changes select, not the full daily: why (it goes in the notes).
-          It waits for both break-glass environments' approvals; empty for every other release
-        type: string
-        default: ''
 permissions:
   contents: read
 concurrency:
@@ -138,11 +129,11 @@ jobs:
       nightly: ${{ steps.pick.outputs.nightly }}
       source_tag: ${{ steps.pick.outputs.source_tag }}
       tag: ${{ inputs.kind == 'nightly' && 'nightly' || steps.pick.outputs.tag }}
-      break_glass: ${{ steps.pick.outputs.break_glass == 'true' && 'true' || 'false' }}
-      # The published stable release a break-glass release patches, and the daily legs it passed (nightly.py pick).
+      sdk: ${{ steps.pick.outputs.sdk }}
+      # The published stable release a stable release builds on (nightly.py pick).
       parent_sha: ${{ steps.pick.outputs.parent_sha }}
       parent_tag: ${{ steps.pick.outputs.parent_tag }}
-      break_glass_legs: ${{ steps.pick.outputs.break_glass_legs }}
+      attach_ref: ${{ steps.attach-ref.outputs.ref }}
       # Exactly authorize's `publish`; every signing and publishing gate reads it, so a missing output signs and writes nothing.
       publish: ${{ steps.mode.outputs.publish }}
       dry_run: ${{ steps.mode.outputs.publish == 'true' && 'false' || 'true' }}
@@ -173,13 +164,38 @@ jobs:
           NIGHTLY_EXCEPTION: ${{ inputs.exception }}
           NIGHTLY_URGENT: ${{ inputs.urgent }}
           RELEASE_VERSION: ${{ inputs.release_version }}
-          BREAK_GLASS: ${{ inputs.kind == 'stable' && inputs.break_glass || '' }}
           RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
+          SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
           KIND: ${{ inputs.kind }}
         run: |
           set -euo pipefail
           python3 tools/ci/nightly.py pick --kind "$KIND" ${FORCE:+--force} | tee -a "$GITHUB_STEP_SUMMARY"
           { echo; cat nightly-notes.md; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Resolve the branch ref for decoupled macOS attachment
+        id: attach-ref
+        if: steps.pick.outputs.build == 'true' && steps.mode.outputs.publish == 'true'
+        env:
+          SHA: ${{ steps.pick.outputs.sha }}
+          KIND: ${{ inputs.kind }}
+        run: |
+          set -euo pipefail
+          ref="$GITHUB_REF_NAME"
+          git fetch -q --no-tags --filter=blob:none origin "+refs/heads/$ref:refs/remotes/origin/$ref"
+          if ! git merge-base --is-ancestor "$SHA" "refs/remotes/origin/$ref"; then
+            if [ "$KIND" = nightly ]; then
+              git fetch -q --no-tags --filter=blob:none origin "+refs/heads/main:refs/remotes/origin/main"
+              if git merge-base --is-ancestor "$SHA" refs/remotes/origin/main; then
+                ref=main
+              else
+                echo "::error::$SHA is neither on $GITHUB_REF_NAME nor on main"
+                exit 1
+              fi
+            else
+              echo "::error::$SHA is not on $GITHUB_REF_NAME"
+              exit 1
+            fi
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
       - name: Old nightly/build-* branches deleted (real runs only)
         # Ludovic, 2026-10-27: older than 7 days, but never the newest build or one a published nightly points to;
         # nothing but nightly/build-* (nightly.py stale_builds, tests/test_nightly.py).
@@ -247,6 +263,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.pick.outputs.sha }}
+          SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
         run: python3 tools/ci/nightly.py sdk-index "$SHA" sdk.json
       - uses: actions/upload-artifact@v7
         if: >-
@@ -257,9 +274,8 @@ jobs:
           path: sdk.json
           if-no-files-found: error
           retention-days: 3
-      # A stable release's mod API rules before anything is approved, built or signed, judged by the published parent's
-      # own sunrise-stage: the version step, and the surface diff its step allows (a break-glass release's surface
-      # unchanged). Publish checks them again before the tag.
+      # A stable release's mod API rules before anything is built or signed, judged by the published parent's
+      # own sunrise-stage: the version step, and the surface diff its step allows. Publish checks them again before the tag.
       - name: A stable release keeps its line's mod API promise (stable-mod-api)
         if: >-
           inputs.kind == 'stable' && steps.pick.outputs.build == 'true' &&
@@ -269,71 +285,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.pick.outputs.sha }}
           TAG: ${{ steps.pick.outputs.tag }}
-          BREAK_GLASS: ${{ steps.pick.outputs.break_glass }}
         run: |
           : > "$RUNNER_TEMP/mod-api.md"
           python3 tools/ci/nightly.py stable-mod-api "$SHA" "$TAG" "$RUNNER_TEMP/mod-api.md"
 
-  # A break-glass release builds nothing until both people approved: one job bound to each break-glass environment,
-  # each of which has that one person as its required reviewer (GitHub lets any one reviewer of an environment
-  # approve). `break-glass` then reads the first attempt's recorded approvals and refuses unless each environment was
-  # approved once, by its own approver (release_train.BREAK_GLASS_APPROVERS), and by nobody else. A dry run binds none.
-  break-glass-umceko:
-    needs: pick
-    if: needs.pick.outputs.break_glass == 'true' && github.run_attempt == '1'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    environment: ${{ needs.pick.outputs.publish == 'true' && 'break-glass-umceko' || '' }}
-    permissions: {}
-    steps:
-      - env:
-          SAID: ${{ needs.pick.outputs.publish == 'true' && 'approved' || 'not bound, as a dry run approves nothing' }}
-        run: echo "### break-glass-umceko $SAID" >> "$GITHUB_STEP_SUMMARY"
-  break-glass-aria:
-    needs: pick
-    if: needs.pick.outputs.break_glass == 'true' && github.run_attempt == '1'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    environment: ${{ needs.pick.outputs.publish == 'true' && 'break-glass-aria' || '' }}
-    permissions: {}
-    steps:
-      - env:
-          SAID: ${{ needs.pick.outputs.publish == 'true' && 'approved' || 'not bound, as a dry run approves nothing' }}
-        run: echo "### break-glass-aria $SAID" >> "$GITHUB_STEP_SUMMARY"
-  break-glass:
-    needs: [pick, break-glass-umceko, break-glass-aria]
-    # Only a run's first attempt's approvals count: a re-run (of failed jobs too) never reuses them.
-    if: >-
-      !cancelled() && needs.pick.outputs.break_glass == 'true' && github.run_attempt == '1' &&
-      needs.break-glass-umceko.result == 'success' && needs.break-glass-aria.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read  # this run's environment approvals
-    outputs:
-      note: ${{ steps.approvals.outputs.note }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          sparse-checkout: tools/release_train.py
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - id: approvals
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PUBLISH: ${{ needs.pick.outputs.publish }}
-          BREAK_GLASS_REASON: ${{ inputs.break_glass }}
-        run: python3 tools/release_train.py break-glass-approvals
-
   exporters:
-    needs: [pick, break-glass]
-    # A break-glass release only once `break-glass` found both approvals; every build (a Dev build's SDK too) and so
-    # sign and publish wait for this job: its determinism check fails a release in minutes, before any platform leg.
+    needs: pick
+    # Every build (a Dev build's SDK too) and so sign and publish wait for this job: its determinism check fails a
+    # release in minutes, before any platform leg.
     if: >-
-      !cancelled() && needs.pick.result == 'success' && needs.pick.outputs.build == 'true' &&
-      (needs.pick.outputs.break_glass == 'false' ||
-      (needs.break-glass.result == 'success' && github.run_attempt == '1'))
+      !cancelled() && needs.pick.result == 'success' && needs.pick.outputs.build == 'true'
     uses: ./.github/workflows/exporters.yml
     with:
       commit: ${{ needs.pick.outputs.sha }}
@@ -341,12 +302,8 @@ jobs:
 
   build:
     needs: [pick, exporters]
-    # A break-glass release builds only in its run's first attempt, whose approvals it has. The status check is
-    # explicit: break-glass and its approvals are skipped on every ordinary release, and GitHub's implicit success()
-    # skips a job when any job upstream of it, however far, was skipped.
     if: >-
-      !cancelled() && needs.exporters.result == 'success' &&
-      (needs.pick.outputs.break_glass == 'false' || github.run_attempt == '1')
+      !cancelled() && needs.exporters.result == 'success'
     uses: ./.github/workflows/game-build.yml
     with:
       ref: ${{ needs.pick.outputs.sha }}
@@ -355,7 +312,7 @@ jobs:
       developer_id: false
       trusted: false  # it can hold unreviewed pull requests: their own cache key, never saved
       dev: ${{ inputs.kind == 'dev' }}
-      include_macos: ${{ inputs.kind == 'stable' || vars.DECOUPLE_MACOS != 'on' }}
+      include_macos: ${{ vars.DECOUPLE_MACOS != 'on' }}
 
   # A Dev build's SDK, from the same commit, beside the game legs (which never read it). Its `fresh` job skips the
   # legs when sdk-<sha> is already published. Only a Dev build: a gate-green commit of main alone, as release.yml
@@ -410,6 +367,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.pick.outputs.sha }}
           OWN: ${{ needs.sdk.outputs.needed == 'true' && 'yes' || '' }}
+          SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
         run: |
           if [[ -n "$OWN" ]]; then
             cp "$RUNNER_TEMP/sdk-release/sdk.json" sdk.json
@@ -442,13 +400,11 @@ jobs:
           path: ${{ runner.temp }}/build-complete
 
   sign:
-    needs: [pick, build, complete, break-glass, sdk-index]
+    needs: [pick, build, complete, sdk-index]
     # A Dev build's game is signed only with its SDK's index, so only once sdk-<sha> is published.
     if: >-
       !cancelled() && needs.complete.outputs.complete == 'true' &&
-      (inputs.kind != 'dev' || needs.sdk-index.result == 'success') &&
-      (needs.pick.outputs.break_glass == 'false' ||
-      (needs.break-glass.result == 'success' && github.run_attempt == '1'))
+      (inputs.kind != 'dev' || needs.sdk-index.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # Main's sign_release.sh hashes the archives and signs with the runner's OpenSSL.
@@ -474,7 +430,7 @@ jobs:
           EPHEMERAL: ${{ needs.pick.outputs.publish != 'true' && 'yes' || '' }}
           # The channel (nightly or dev) and the build's version on it: sign_release.sh refuses a mismatch.
           KIND: ${{ inputs.kind }}
-          DECOUPLE_MACOS: ${{ inputs.kind != 'stable' && vars.DECOUPLE_MACOS || '' }}
+          DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
           # A stable release signs both files for its own tag (horizon release 26.3-0.1.0), as signed_digest checks.
           SIGN_FOR: ${{ inputs.kind == 'stable' && needs.pick.outputs.tag || inputs.kind }}
           ALSO_FOR: ${{ inputs.kind == 'stable' && needs.pick.outputs.tag || format('{0}-{1}-{2}', inputs.kind, needs.pick.outputs.date, needs.pick.outputs.short) }}
@@ -501,22 +457,24 @@ jobs:
           retention-days: 3
 
   publish:
-    needs: [pick, build, complete, sign, break-glass, sdk-index]
+    needs: [pick, build, complete, sign, sdk-index]
     if: >-
       !cancelled() && needs.complete.outputs.complete == 'true' && needs.sign.result == 'success' &&
-      (inputs.kind != 'dev' || needs.sdk-index.result == 'success') &&
-      (needs.pick.outputs.break_glass == 'false' ||
-      (needs.break-glass.result == 'success' && github.run_attempt == '1'))
+      (inputs.kind != 'dev' || needs.sdk-index.result == 'success')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
+    concurrency:
+      group: ${{ inputs.kind == 'nightly' && 'nightly-release-write' || format('{0}-release-write', inputs.kind) }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: write
       issues: read          # the open release-blocker issues (gate)
-      actions: read         # a stable release's daily run and a break-glass one's approvals, checked again before its tag
+      actions: read         # a stable release's daily run, checked again before its tag
     steps:
       - uses: actions/checkout@v7
         with:
-          # The whole history: a break-glass release's checks diff it against its parent release (reserve-stable-tag).
+          # The whole history: a stable release's checks diff it against its parent release (reserve-stable-tag).
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@v8
@@ -561,7 +519,7 @@ jobs:
           SHORT: ${{ needs.pick.outputs.short }}
           DATE: ${{ needs.pick.outputs.date }}
           SOURCE_TAG: ${{ needs.pick.outputs.source_tag }}
-          SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS }}
+          SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
         run: |
           set -euo pipefail
           # Never a Nightly without its SDK (sdk-<sha>, published first): refused here before anything rotates.
@@ -596,7 +554,7 @@ jobs:
           SHORT: ${{ needs.pick.outputs.short }}
           DATE: ${{ needs.pick.outputs.date }}
           TAG: ${{ needs.pick.outputs.tag }}
-          SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS }}
+          SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
         run: |
           set -euo pipefail
           # The SDK's draft (sdk-publish, `draft`) or its public release: promote-dev.yml makes both public, SDK first.
@@ -620,14 +578,24 @@ jobs:
             echo "then \`SUNRISE_LAUNCHER_DRAFTS=drafts sunrise-launcher install $TAG\` (mod tools: \`SUNRISE_SDK_BASE=drafts\`)."
             echo "Make them public with \`gh workflow run promote-dev.yml -R $GITHUB_REPOSITORY -f tag=$TAG\`."
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: The pinned Rust, for the parent's sunrise-stage
+        if: inputs.kind == 'stable' && github.repository == 'sunrise-org/sunrise' && needs.pick.outputs.sdk != 'false'
+        run: |
+          set -euo pipefail
+          if ! command -v rustup > /dev/null; then
+            home=${CARGO_HOME:-$HOME/.cargo}
+            [ -x "$home/bin/rustup" ] || curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
+            export PATH="$home/bin:$PATH"
+            echo "$home/bin" >> "$GITHUB_PATH"
+          fi
+          bash tools/ci/rustup_install.sh --profile minimal
       - name: Check stable mod API compatibility and list changed mixin targets
         # Run before tag reservation, including publish-only retries and dry runs.
-        if: inputs.kind == 'stable' && github.repository == 'sunrise-org/sunrise'
+        if: inputs.kind == 'stable' && github.repository == 'sunrise-org/sunrise' && needs.pick.outputs.sdk != 'false'
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.pick.outputs.sha }}
           TAG: ${{ needs.pick.outputs.tag }}
-          BREAK_GLASS: ${{ needs.pick.outputs.break_glass }}
         run: python3 tools/ci/nightly.py stable-mod-api "$SHA" "$TAG" dist/nightly-notes.md
       - name: Publish as the stable release <target>-<semver>
         if: needs.pick.outputs.publish == 'true' && inputs.kind == 'stable'
@@ -636,21 +604,13 @@ jobs:
           SHA: ${{ needs.pick.outputs.sha }}
           SHORT: ${{ needs.pick.outputs.short }}
           TAG: ${{ needs.pick.outputs.tag }}
-          # A break-glass release: reserve-stable-tag checks its parent, rules and approvals again, and its notes get its
-          # own section with the verified approvals.
-          BREAK_GLASS: ${{ needs.pick.outputs.break_glass }}
-          BREAK_GLASS_APPROVALS: ${{ needs.break-glass.outputs.note }}
-          BREAK_GLASS_REASON: ${{ inputs.break_glass }}
           PARENT_SHA: ${{ needs.pick.outputs.parent_sha }}
           PARENT_TAG: ${{ needs.pick.outputs.parent_tag }}
-          LEGS: ${{ needs.pick.outputs.break_glass_legs }}
+          SUNRISE_DECOUPLE_MACOS: ${{ vars.DECOUPLE_MACOS == 'on' && 'on' || 'off' }}
         run: |
           set -euo pipefail
           python3 tools/ci/nightly.py require-sdk "$SHA"
           [[ "${SHA:0:7}" == "$SHORT" ]] || { echo "::error::the build's commit isn't the one signed"; exit 1; }
-          if [[ "${BREAK_GLASS:-}" == true ]]; then
-            python3 tools/ci/nightly.py break-glass-notes dist/nightly-notes.md
-          fi
           # The approved head, its daily run and the version again, then the tag at that commit in one write.
           python3 tools/ci/nightly.py reserve-stable-tag "$SHA" "$TAG"
           files=(); while read -r _ name; do files+=("dist/${name#\*}"); done < dist/SHA256SUMS
@@ -668,7 +628,7 @@ jobs:
   # Dispatch decoupled macOS build + attach on free macos-15 runners once Linux+Windows published.
   dispatch-macos:
     needs: [pick, publish]
-    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.pick.outputs.publish == 'true' && inputs.kind != 'stable' && vars.DECOUPLE_MACOS == 'on' }}
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.pick.outputs.publish == 'true' && vars.DECOUPLE_MACOS == 'on' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -683,15 +643,17 @@ jobs:
           NIGHTLY: ${{ needs.pick.outputs.nightly }}
           DATE: ${{ needs.pick.outputs.date }}
           SHORT: ${{ needs.pick.outputs.short }}
+          ATTACH_REF: ${{ needs.pick.outputs.attach_ref }}
         run: |
-          gh workflow run macos-attach.yml --repo "$GITHUB_REPOSITORY" --ref main \
+          set -euo pipefail
+          [[ -n "$ATTACH_REF" ]] || { echo "::error::missing attach_ref output from pick"; exit 1; }
+          gh workflow run macos-attach.yml --repo "$GITHUB_REPOSITORY" --ref "$ATTACH_REF" \
             -f commit="$SHA" -f release_tag="$TAG" -f kind="$KIND" \
             -f version="$VERSION" -f nightly="$NIGHTLY" -f date="$DATE" -f short="$SHORT"
-          echo "### Dispatched decoupled macOS attach for $TAG ($SHA)" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Dispatched decoupled macOS attach for $TAG ($SHA) on $ATTACH_REF" >> "$GITHUB_STEP_SUMMARY"
 
   # Every stable release gets a full daily after publishing: a real run on the release branch, for exactly its commit,
-  # whose reds file `Daily (release/26.3): …` issues. A break-glass patch of it needs that run, created after the
-  # publication, to have passed (release_train.break_glass_problems).
+  # whose reds file `Daily (release/26.3): …` issues.
   full-daily:
     needs: [pick, publish]
     if: ${{ !cancelled() && needs.publish.result == 'success' && inputs.kind == 'stable' && needs.pick.outputs.publish == 'true' }}
