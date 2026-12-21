@@ -7,13 +7,14 @@ const TEST_NAME: &str =
     "client_perf::tests::gpu_env::startup_capture_ignores_inherited_gpu_pass_and_detail_env_vars";
 
 #[test]
+#[ignore = "daily"]
 fn startup_capture_ignores_inherited_gpu_pass_and_detail_env_vars() {
     if std::env::var_os(CHILD_ENV).is_none() {
         let output = Command::new(std::env::current_exe().unwrap())
             .env(CHILD_ENV, "1")
             .env(ENV_PASS_TIMING, "1")
             .env(ENV_PASS_DETAIL, "1")
-            .args(["--exact", TEST_NAME, "--nocapture"])
+            .args(["--exact", TEST_NAME, "--include-ignored", "--nocapture"])
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
