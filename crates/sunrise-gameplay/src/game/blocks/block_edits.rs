@@ -175,11 +175,25 @@ pub(in crate::game::server_side) fn record_bulk_edit(
     publication: BulkPublication,
     tracked: Vec<Tracked>,
     watched: Vec<WatchedWrite>,
+    steps: &StrictBlockSteps,
+    entity_replaced: impl Fn(&World, (i32, i32, i32)) -> bool,
 ) {
     world.publish_bulk(publication);
     world.watched_writes.extend(watched);
     for (pos, old, new) in tracked {
-        world.block_entities.state_changed(pos, old, new);
+        let (entity_old, entity_new) = if entity_replaced(world, pos)
+            || steps
+                .get(&pos)
+                .is_some_and(|step| step.created_generation.is_some())
+        {
+            let now = world.block(pos.0, pos.1, pos.2).0;
+            (now, now)
+        } else {
+            (old, new)
+        };
+        world
+            .block_entities
+            .state_changed(pos, entity_old, entity_new);
     }
 }
 

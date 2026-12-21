@@ -2585,6 +2585,7 @@ mod tests {
             last_tag: None,
             floor_bounds: [None; 9],
             shape_capture: Default::default(),
+            ore_scratch: None,
         };
         let mut place_random = LegacyRandom::new(1);
         assert!(

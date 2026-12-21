@@ -407,6 +407,13 @@ fn reinstate(world: &mut World, pos: Pos, row: BlockEntity, generation: u64) {
     entities.reattach_retired(pos, generation);
 }
 
+fn block_entity_replaced(journal: &LevelJournal, world: &World, pos: Pos) -> bool {
+    journal
+        .block_entities
+        .get(&pos)
+        .is_some_and(|kept| kept.generation != world.block_entities.generation(&pos))
+}
+
 impl crate::game::ServerGame<'_> {
     /// Closes the innermost transaction: commit merges outward or settles at the root, abort restores every storage.
     pub(in crate::game) fn server_tx_close_storage_transaction(
@@ -1896,7 +1903,7 @@ impl crate::game::ServerGame<'_> {
         for journal in journals.iter_mut() {
             runs.push(self.finalize_level(lp, journal));
         }
-        self.finalize_bulk_edits(lp, &mut frame.after);
+        self.finalize_bulk_edits(lp, journals, &mut frame.after);
         for (id, data) in std::mem::take(&mut frame.new_maps) {
             self.publish_map(id, data);
         }
@@ -2142,14 +2149,28 @@ impl crate::game::ServerGame<'_> {
                 }
             }
             if now != was {
+                let entity_old = if block_entity_replaced(journal, world, pos) {
+                    now
+                } else {
+                    was
+                };
                 if let Some(write) = retired_watch {
                     let loaded = world.chunks.contains_key(&(pos.0 >> 4, pos.2 >> 4));
-                    world.record_stored_write(pos, was, now, false, &[]);
+                    world.record_stored_write_with_entity_old(
+                        pos,
+                        was,
+                        now,
+                        entity_old,
+                        false,
+                        &[],
+                    );
                     if loaded {
                         world.watched_writes.push(write);
                     }
                 } else {
-                    world.record_stored_write(pos, was, now, false, &watched);
+                    world.record_stored_write_with_entity_old(
+                        pos, was, now, entity_old, false, &watched,
+                    );
                 }
             }
         }
@@ -2171,10 +2192,11 @@ impl crate::game::ServerGame<'_> {
     fn finalize_bulk_edits(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
+        journals: &[Box<LevelJournal>],
         after: &mut [Tagged],
     ) {
         for tagged in after {
-            let (AfterAt::Level(key), After::BulkBlocks(publication, tracked, watched, ..)) =
+            let (AfterAt::Level(key), After::BulkBlocks(publication, tracked, watched, _, steps)) =
                 (tagged.at, &mut tagged.after)
             else {
                 continue;
@@ -2184,11 +2206,16 @@ impl crate::game::ServerGame<'_> {
                 log::error!("Sunrise: a level left a transaction before its bulk edit committed");
                 continue;
             };
+            let journal = journals.iter().find(|journal| journal.key == key);
             crate::game::server_side::block_edits::record_bulk_edit(
                 &mut level.world,
                 std::mem::take(publication),
                 std::mem::take(tracked),
                 std::mem::take(watched),
+                steps,
+                |world, pos| {
+                    journal.is_some_and(|journal| block_entity_replaced(journal, world, pos))
+                },
             );
         }
     }

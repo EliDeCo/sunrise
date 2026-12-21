@@ -1235,10 +1235,17 @@ impl GameLevel<'_> {
             return RemovingBlockEntity::Saved;
         }
         // Sculk blocks notice their removal on their own tick.
-        if matches!(
-            from.row(&self.world.block_entities, key),
-            Some(BlockEntity::Sculk(_))
-        ) {
+        if let Some(BlockEntity::Sculk(e)) = from.row(&self.world.block_entities, key) {
+            if side_effects
+                && e.kind == sunrise_level::sculk::SculkKind::Shrieker
+                && self.is_shrieking_shrieker(old)
+            {
+                self.events.push(LevelEvent::SculkShriekerRemoved {
+                    pos,
+                    old,
+                    warning_level: e.warning_level,
+                });
+            }
             return RemovingBlockEntity::OwnTick;
         }
         let generation = from.generation(&self.world.block_entities, key);
@@ -1586,11 +1593,31 @@ impl GameLevel<'_> {
                 }
                 return;
             }
+            PreRemove::SculkShrieker => {
+                if self.is_shrieking_shrieker(old)
+                    && let Some((_, BlockEntity::Sculk(e))) =
+                        sunrise_sim::save::decode_block_entity(&tag)
+                    && e.kind == sunrise_level::sculk::SculkKind::Shrieker
+                {
+                    self.events.push(LevelEvent::SculkShriekerRemoved {
+                        pos,
+                        old,
+                        warning_level: e.warning_level,
+                    });
+                }
+                return;
+            }
             _ => return,
         };
         for stack in items {
             self.drop_item_stack(pos, stack);
         }
+    }
+    fn is_shrieking_shrieker(&self, state: BlockStateId) -> bool {
+        self.registry
+            .state(state)
+            .and_then(|s| s.properties.get("shrieking"))
+            .is_some_and(|v| v == "true")
     }
     /// `Containers.dropItemStack` of one slot (an empty one still draws its spot).
     pub fn drop_item_stack(&mut self, pos: BlockPos, stack: Option<ItemStack>) {

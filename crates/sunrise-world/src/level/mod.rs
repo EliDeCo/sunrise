@@ -394,6 +394,12 @@ pub enum LevelEvent {
         pos: BlockPos,
         creaking: (Option<u32>, [i32; 4]),
     },
+    /// A shrieking sculk shrieker was removed with side effects.
+    SculkShriekerRemoved {
+        pos: BlockPos,
+        old: BlockStateId,
+        warning_level: i32,
+    },
     /// `Block.dropResources(state, level, pos)`: the caller evaluates the
     /// block's loot table (no tool, no breaker) and pops the items.
     DropResources { pos: BlockPos, state: BlockStateId },

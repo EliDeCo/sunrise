@@ -280,18 +280,17 @@ pub struct WorldDomainRevisions {
     pub air: BlockStateId,
 }
 
-/// One write to a sculk-watched block state with the retiring sculk row's identity and shrieker warning level.
+/// One write to a sculk-watched block state with the retiring sculk row's identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WatchedWrite {
     pub pos: (i32, i32, i32),
     pub old: u32,
     pub new: u32,
     pub retired_generation: Option<u64>,
-    pub retired_shrieker_warning: Option<i32>,
 }
 
 impl WatchedWrite {
-    /// Captures retiring sculk identity and shrieker warning level from a known pre-write row.
+    /// Captures retiring sculk identity from a known pre-write row.
     pub fn from_retiring(
         pos: (i32, i32, i32),
         old: u32,
@@ -300,21 +299,17 @@ impl WatchedWrite {
         row: Option<&crate::containers::BlockEntity>,
         generation: Option<u64>,
     ) -> Self {
-        let (retired_generation, retired_shrieker_warning) =
-            if old_watched && let Some(crate::containers::BlockEntity::Sculk(e)) = row {
-                (
-                    generation,
-                    (e.kind == crate::sculk::SculkKind::Shrieker).then_some(e.warning_level),
-                )
+        let retired_generation =
+            if old_watched && matches!(row, Some(crate::containers::BlockEntity::Sculk(_))) {
+                generation
             } else {
-                (None, None)
+                None
             };
         Self {
             pos,
             old,
             new,
             retired_generation,
-            retired_shrieker_warning,
         }
     }
 }
@@ -389,7 +384,7 @@ pub struct World {
     pub chest_openers: FxHashMap<(i32, i32, i32), (i32, f64)>, // LOOKUP
     /// `BaseContainerBlockEntity.name`: custom names of container block entities.
     pub block_names: FxHashMap<(i32, i32, i32), sunrise_core::nbt::Tag>, // LOOKUP
-    /// Writes of watched states (`set_watching`): position, previous/new state and retiring sculk facts.
+    /// Writes of watched states (`set_watching`): position, previous/new state and retiring sculk identity.
     pub watched_writes: Vec<WatchedWrite>,
     /// `ChunkAccess.inhabitedTime` of resident chunks: ticks a player spent
     /// within spawning range (local difficulty).
@@ -1137,7 +1132,7 @@ impl World {
                 .blocks_changed(BlockPos::new(x, y, z), min_section, sections);
         }
     }
-    /// Captures the retiring sculk row's generation and shrieker warning level before replacement.
+    /// Captures the retiring sculk row's generation before replacement.
     pub fn capture_watched_write(
         &self,
         pos: (i32, i32, i32),
@@ -1157,9 +1152,28 @@ impl World {
     /// The bookkeeping of a write storage already holds, without storing it again: metadata, save mark, remesh, light and watched writes.
     pub fn record_stored_write(
         &mut self,
+        pos: (i32, i32, i32),
+        previous: BlockStateId,
+        state: BlockStateId,
+        notify: bool,
+        sculk_watched: &[bool],
+    ) {
+        self.record_stored_write_with_entity_old(
+            pos,
+            previous,
+            state,
+            previous,
+            notify,
+            sculk_watched,
+        );
+    }
+    /// Like [`Self::record_stored_write`], passing `entity_old` as the prior block state for `block_entities.state_changed`.
+    pub fn record_stored_write_with_entity_old(
+        &mut self,
         (x, y, z): (i32, i32, i32),
         previous: BlockStateId,
         state: BlockStateId,
+        entity_old: BlockStateId,
         notify: bool,
         sculk_watched: &[bool],
     ) {
@@ -1169,7 +1183,7 @@ impl World {
         let (min_y, sections) = (chunk.min_y(), chunk.sections.len() as i32);
         let (previous, state) = (previous.0, state.0);
         self.block_entities
-            .state_changed((x, y, z), previous, state);
+            .state_changed((x, y, z), entity_old.0, state);
         let watches = |id: u32| sculk_watched.get(id as usize).copied().unwrap_or(false);
         if watches(previous) || watches(state) {
             let watched = self.capture_watched_write((x, y, z), previous, state, watches(previous));
