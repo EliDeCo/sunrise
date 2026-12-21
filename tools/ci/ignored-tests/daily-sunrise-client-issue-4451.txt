@@ -1990,6 +1990,8 @@ sunrise-client cut_layout::game::server_side::piston_push_server::lid_push_tests
 sunrise-client cut_layout::game::server_side::piston_push_server::order_tests::a_pushed_entity_meets_the_other_moving_blocks_as_they_are_at_its_push lib daily resources
 sunrise-client cut_layout::game::server_side::piston_push_server::order_tests::a_pushed_tnt_bounces_on_slime lib daily resources
 sunrise-client cut_layout::game::server_side::piston_push_server::order_tests::a_pushed_tnt_loses_velocity_into_a_wall lib daily resources
+sunrise-client cut_layout::game::server_side::place_feature_tests::a_template_feature_placing_nbt_free_suspicious_sand_over_a_sculk_sensor_keeps_the_brushable_entity lib daily resources
+sunrise-client cut_layout::game::server_side::place_feature_tests::a_template_feature_replacing_a_chest_with_suspicious_sand_loads_the_brushable_entity lib daily resources
 sunrise-client cut_layout::game::server_side::place_feature_tests::an_inline_feature_draws_the_level_random_as_its_named_twin lib daily resources
 sunrise-client cut_layout::game::server_side::place_feature_tests::an_inline_simple_block_feature_places_like_a_named_one lib daily resources
 sunrise-client cut_layout::game::server_side::place_feature_tests::inline_and_named_features_fail_and_succeed_alike lib daily resources

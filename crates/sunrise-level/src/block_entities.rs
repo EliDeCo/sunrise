@@ -1064,6 +1064,7 @@ impl BlockEntities {
         let new_is_mod = matches!(entity, BlockEntity::Mod(_));
         let same_type = |old: &BlockEntity| match (old, &entity) {
             (BlockEntity::Mod(old), BlockEntity::Mod(new)) => old.id() == new.id(),
+            (BlockEntity::Sculk(old), BlockEntity::Sculk(new)) => old.kind == new.kind,
             (old, new) => std::mem::discriminant(old) == std::mem::discriminant(new),
         };
         let new_identity = replace_identity || !self.map.get(&pos).is_some_and(same_type);

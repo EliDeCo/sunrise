@@ -350,8 +350,8 @@ pub struct World {
     pub chest_openers: FxHashMap<(i32, i32, i32), (i32, f64)>, // LOOKUP
     /// `BaseContainerBlockEntity.name`: custom names of container block entities.
     pub block_names: FxHashMap<(i32, i32, i32), sunrise_core::nbt::Tag>, // LOOKUP
-    /// Writes of watched states (`set_watching`): position, previous and new state.
-    pub watched_writes: Vec<((i32, i32, i32), u32, u32)>,
+    /// Writes of watched states (`set_watching`): position, previous/new state and block-entity generation.
+    pub watched_writes: Vec<((i32, i32, i32), u32, u32, Option<u64>)>,
     /// `ChunkAccess.inhabitedTime` of resident chunks: ticks a player spent
     /// within spawning range (local difficulty).
     pub inhabited: FxHashMap<(i32, i32), i64>, // LOOKUP
@@ -1116,7 +1116,9 @@ impl World {
             .state_changed((x, y, z), previous, state);
         let watches = |id: u32| sculk_watched.get(id as usize).copied().unwrap_or(false);
         if watches(previous) || watches(state) {
-            self.watched_writes.push(((x, y, z), previous, state));
+            let generation = self.block_entities.generation(&(x, y, z));
+            self.watched_writes
+                .push(((x, y, z), previous, state, generation));
         }
         self.revision = self.revision.wrapping_add(1);
         if notify && let Some(log) = &mut self.block_log {

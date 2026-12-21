@@ -265,7 +265,8 @@ fn publish_tracked(
     new: u32,
 ) {
     if level_data.sculk_watches(old) || level_data.sculk_watches(new) {
-        world.watched_writes.push((pos, old, new));
+        let generation = world.block_entities.generation(&pos);
+        world.watched_writes.push((pos, old, new, generation));
     }
     world.block_entities.state_changed(pos, old, new);
 }

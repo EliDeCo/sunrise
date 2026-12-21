@@ -1600,32 +1600,48 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
     ) {
         let writes = std::mem::take(&mut lp.common.lv.world.watched_writes);
-        for (key, old, new) in writes {
+        for (i, (key, old, new, generation)) in writes.iter().copied().enumerate() {
             let (old_kind, new_kind) = (self.kind_of_state(old), self.kind_of_state(new));
             if old_kind == new_kind {
                 continue;
             }
+            let same_row = lp.common.lv.world.block_entities.generation(&key) == generation;
             // SculkShriekerBlockEntity.preRemoveSideEffects.
-            if old_kind == KIND_SHRIEKER
+            if same_row
+                && old_kind == KIND_SHRIEKER
                 && let Some(BlockEntity::Sculk(e)) = lp.common.lv.world.block_entities.get(&key)
+                && e.kind == SculkKind::Shrieker
                 && self.shrieker_shrieking(BlockStateId(old))
             {
                 let warning = e.warning_level;
                 self.shrieker_respond(lp, key, BlockStateId(old), warning);
             }
-            if matches!(
-                lp.common.lv.world.block_entities.get(&key),
-                Some(BlockEntity::Sculk(_))
-            ) {
+            if same_row
+                && matches!(
+                    lp.common.lv.world.block_entities.get(&key),
+                    Some(BlockEntity::Sculk(_))
+                )
+            {
                 lp.common.lv.world.block_entities.remove(&key);
             }
             lp.lv.sculk.index.remove(&key);
-            if let Some(e) = Self::entity_for_kind(new_kind) {
-                lp.common
-                    .lv
-                    .world
-                    .block_entities
-                    .insert(key, BlockEntity::Sculk(Box::new(e)));
+            let has_later = writes[i + 1..].iter().any(|(later, _, _, _)| *later == key);
+            if !has_later
+                && new_kind != 0
+                && self.kind_of_state(lp.common.lv.world.block(key.0, key.1, key.2).0) == new_kind
+                && let Some(e) = Self::entity_for_kind(new_kind)
+            {
+                let already_placed = matches!(
+                    lp.common.lv.world.block_entities.get(&key),
+                    Some(BlockEntity::Sculk(existing)) if existing.kind == e.kind
+                );
+                if !already_placed {
+                    lp.common
+                        .lv
+                        .world
+                        .block_entities
+                        .insert(key, BlockEntity::Sculk(Box::new(e)));
+                }
                 lp.lv.sculk.index.insert(key);
             }
         }

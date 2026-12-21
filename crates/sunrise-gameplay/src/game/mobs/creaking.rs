@@ -354,6 +354,12 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         key: Pos,
     ) -> Result<()> {
+        if !matches!(
+            lp.common.lv.world.block_entities.get(&key),
+            Some(BlockEntity::CreakingHeart(_))
+        ) {
+            return Ok(());
+        }
         let Some((lease, BlockEntity::CreakingHeart(mut heart))) =
             lp.common.lv.world.block_entities.take(&key)
         else {

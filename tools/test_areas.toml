@@ -91,6 +91,8 @@ cargo = [
   { package = "sunrise-world", target = "lib", filter = "piston_" },
   { package = "sunrise-world", target = "lib", filter = "fluid" },
   { package = "sunrise-client", target = "lib", filter = "cut_layout::game::server_side::maps_server::tests::" },
+  { package = "sunrise-gameplay-common", target = "lib", filter = "game::level_access::placed_block_entity_type_tests::" },
+  { package = "sunrise-client", target = "lib", filter = "cut_layout::game::server_side::place_feature_tests::" },
   { package = "sunrise-gameplay", target = "lib", filter = "game::server_side::dispenser::tests::a_dispenser_keeps_the_egg_if_its_type_cannot_spawn_in_peaceful" },
 ]
 harnesses = [

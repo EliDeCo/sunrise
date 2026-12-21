@@ -1680,6 +1680,14 @@ mod tests {
             block_entity_type("minecraft:red_shulker_box"),
             Some("minecraft:shulker_box")
         );
+        assert_eq!(
+            block_entity_type("minecraft:copper_chest"),
+            Some("minecraft:chest")
+        );
+        assert_eq!(
+            block_entity_type("minecraft:waxed_oxidized_copper_chest"),
+            Some("minecraft:chest")
+        );
         assert_eq!(block_entity_type("minecraft:stone"), None);
     }
 

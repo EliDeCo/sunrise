@@ -112,7 +112,11 @@ fn generated_block_entity(block: &str, nbt: &Compound) -> Option<BlockEntity> {
             None
         }
     });
-    let id = declared.or_else(|| fallback.as_ref().map(BlockEntity::id))?;
+    let id = declared.or_else(|| {
+        fallback
+            .as_ref()
+            .map(|entity| crate::save::block_entity_id(entity, block))
+    })?;
     // A mod container loads as a saved one does: its declared slots, its table before
     // its items.
     if declared.is_some() && crate::save::block_mod_item_slots(block) > 0 {
@@ -127,13 +131,16 @@ fn generated_block_entity(block: &str, nbt: &Compound) -> Option<BlockEntity> {
     }
     let mut tag = nbt.clone();
     // RandomizableContainer.tryLoadLootTable: with a table the items are not read.
-    if declared.is_none() && text(&tag, "LootTable").is_some() {
+    if declared.is_none()
+        && fallback
+            .as_ref()
+            .is_some_and(|entity| crate::save::randomizable_container(entity, block))
+        && text(&tag, "LootTable").is_some()
+    {
         tag.remove(&JavaString::from("Items"));
     }
-    // The declaration owns identity; structures supply its payload, not a factory call.
-    if declared.is_some() || !tag.contains_key(&JavaString::from("id")) {
-        tag.insert("id".into(), Tag::String(id.into()));
-    }
+    // The placed block owns entity identity, overwriting any foreign processor `id`.
+    tag.insert("id".into(), Tag::String(id.into()));
     for axis in ["x", "y", "z"] {
         tag.insert(axis.into(), Tag::Int(0));
     }
@@ -517,5 +524,112 @@ mod tests {
             panic!("a banner block makes a banner block entity");
         };
         assert!(bare.layers.is_empty());
+    }
+
+    /// Chunk promotion derives entity identity from the placed block state for both ID-less and foreign-ID NBT.
+    #[test]
+    fn promoted_block_entities_derive_identity_from_placed_block() {
+        let Tag::Compound(idless_sand) = Tag::compound([(
+            "LootTable",
+            Tag::String("minecraft:archaeology/desert_well".into()),
+        )]) else {
+            unreachable!()
+        };
+        let Tag::Compound(foreign_sand) = Tag::compound([
+            ("id", Tag::String("minecraft:chest".into())),
+            (
+                "LootTable",
+                Tag::String("minecraft:archaeology/desert_well".into()),
+            ),
+            (
+                "Items",
+                Tag::List(vec![Tag::compound([
+                    ("Slot", Tag::Byte(0)),
+                    ("id", Tag::String("minecraft:stick".into())),
+                    ("count", Tag::Int(1)),
+                ])]),
+            ),
+        ]) else {
+            unreachable!()
+        };
+        let Tag::Compound(foreign_stone) = Tag::compound([
+            ("id", Tag::String("minecraft:chest".into())),
+            (
+                "LootTable",
+                Tag::String("minecraft:chests/igloo_chest".into()),
+            ),
+        ]) else {
+            unreachable!()
+        };
+        let Tag::Compound(foreign_container) = Tag::compound([
+            ("id", Tag::String("minecraft:brushable_block".into())),
+            (
+                "LootTable",
+                Tag::String("minecraft:chests/igloo_chest".into()),
+            ),
+        ]) else {
+            unreachable!()
+        };
+        let Tag::Compound(foreign_pot) = Tag::compound([
+            ("id", Tag::String("minecraft:chest".into())),
+            (
+                "LootTable",
+                Tag::String("minecraft:pots/trial_chambers/corridor".into()),
+            ),
+        ]) else {
+            unreachable!()
+        };
+        let pending = vec![
+            ([1, 64, 1], idless_sand),
+            ([2, 64, 1], foreign_sand),
+            ([3, 64, 1], foreign_stone),
+            ([4, 64, 1], foreign_container.clone()),
+            ([5, 64, 1], foreign_container),
+            ([6, 64, 1], foreign_pot),
+        ];
+        let promoted = promote(&pending, |pos| match pos[0] {
+            1 | 2 => "minecraft:suspicious_sand",
+            3 => "minecraft:stone",
+            4 => "minecraft:copper_chest",
+            5 => "minecraft:barrel",
+            6 => "minecraft:decorated_pot",
+            _ => "minecraft:air",
+        });
+        assert_eq!(promoted.modelled.len(), 4);
+        for x in [1, 2] {
+            let entity = promoted
+                .modelled
+                .iter()
+                .find(|(pos, _)| *pos == (x, 64, 1))
+                .map(|(_, entity)| entity)
+                .unwrap_or_else(|| panic!("missing brushable at x={x}"));
+            let BlockEntity::Brushable(brushable) = entity else {
+                panic!("expected Brushable at x={x}, got {entity:?}");
+            };
+            assert_eq!(
+                brushable.loot_table,
+                Some(Tag::String("minecraft:archaeology/desert_well".into()))
+            );
+            assert!(!promoted.pending_loot.contains_key(&(x, 64, 1)));
+        }
+        assert!(
+            !promoted.modelled.iter().any(|(pos, _)| *pos == (3, 64, 1)),
+            "stone must drop foreign block entity NBT"
+        );
+        for x in [4, 5] {
+            let entity = promoted
+                .modelled
+                .iter()
+                .find(|(pos, _)| *pos == (x, 64, 1))
+                .map(|(_, entity)| entity)
+                .unwrap_or_else(|| panic!("missing chest container at x={x}"));
+            assert!(matches!(entity, BlockEntity::Chest(slots) if slots.len() == 27));
+            assert!(promoted.pending_loot.contains_key(&(x, 64, 1)));
+        }
+        assert_eq!(promoted.unmodelled.len(), 1);
+        assert_eq!(
+            promoted.unmodelled[0].get("id"),
+            Some(&Tag::String("minecraft:decorated_pot".into()))
+        );
     }
 }

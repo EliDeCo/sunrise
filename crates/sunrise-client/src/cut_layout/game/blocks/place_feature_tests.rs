@@ -244,4 +244,142 @@ fn an_inline_feature_draws_the_level_random_as_its_named_twin() {
     });
 }
 
+/// Live `/place feature` with a foreign `id: "minecraft:chest"` on `suspicious_sand` loads onto `Brushable`.
+#[test]
+#[ignore = "daily"]
+fn a_template_feature_replacing_a_chest_with_suspicious_sand_loads_the_brushable_entity() {
+    use sunrise_core::nbt::Tag;
+    use sunrise_level::containers::BlockEntity;
+
+    let mut game_resources = None;
+    let mut game = game(&mut game_resources);
+    game.with_turn(|game, lp| {
+        let feature = r#"{type:"minecraft:template",templates:[{weight:1,data:{id:"minecraft:igloo/bottom",rotations:["none"]}}],processors:{processors:[{processor_type:"minecraft:rule",rules:[{input_predicate:{predicate_type:"minecraft:block_match",block:"minecraft:chest"},location_predicate:{predicate_type:"minecraft:always_true"},output_state:{id:"minecraft:suspicious_sand"},block_entity_modifier:{type:"minecraft:append_static",data:{id:"minecraft:chest",LootTable:"minecraft:archaeology/desert_well"}}}]}]}}"#;
+        let (ok, message) = run(game, lp, &format!("place feature {feature} 8 100 8"));
+        assert!(ok, "place feature failed: {message:?}");
+
+        let suspicious = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:suspicious_sand")
+            .expect("suspicious_sand state");
+        let mut found = Vec::new();
+        for x in 0..=16 {
+            for y in 95..=115 {
+                for z in 0..=16 {
+                    if lp.common.lv.world.block(x, y, z) == suspicious {
+                        found.push((x, y, z));
+                    }
+                }
+            }
+        }
+        assert!(
+            !found.is_empty(),
+            "expected the replaced chest to place suspicious_sand in the template volume"
+        );
+        for pos in found {
+            let entity = lp
+                .common
+                .lv
+                .world
+                .block_entities
+                .get(&pos)
+                .unwrap_or_else(|| panic!("expected a brushable block entity at {pos:?}"));
+            let BlockEntity::Brushable(brushable) = entity else {
+                panic!("expected Brushable block entity at {pos:?}, got {entity:?}");
+            };
+            assert_eq!(
+                brushable.loot_table,
+                Some(Tag::String("minecraft:archaeology/desert_well".into())),
+                "expected processor-preserved loot table on brushable block at {pos:?}"
+            );
+        }
+    });
+}
+
+/// NBT-free template suspicious sand over a sculk sensor or creaking heart survives deferred cleanup.
+#[test]
+#[ignore = "daily"]
+fn a_template_feature_placing_nbt_free_suspicious_sand_over_a_sculk_sensor_keeps_the_brushable_entity()
+{
+    use sunrise_level::containers::BlockEntity;
+
+    let mut game_resources = None;
+    let mut game = game(&mut game_resources);
+    game.with_turn(|game, lp| {
+        game.sculk_prepare(lp);
+        assert!(game.run_command(lp, "setblock 6 100 6 minecraft:sculk_sensor"));
+        assert!(matches!(
+            lp.common.lv.world.block_entities.get(&(6, 100, 6)),
+            Some(BlockEntity::Sculk(_))
+        ));
+
+        let nbt_free = r#"{type:"minecraft:template",templates:[{weight:1,data:{id:"minecraft:empty",rotations:["none"]}}],processors:{processors:[{processor_type:"minecraft:rule",rules:[{input_predicate:{predicate_type:"minecraft:block_match",block:"minecraft:air"},location_predicate:{predicate_type:"minecraft:always_true"},output_state:{id:"minecraft:suspicious_sand"},block_entity_modifier:{type:"minecraft:passthrough"}}]}]}}"#;
+        let (ok, message) = run(game, lp, &format!("place feature {nbt_free} 6 100 6"));
+        assert!(ok, "place feature failed: {message:?}");
+        assert!(block_is(game, lp, "6 100 6", "minecraft:suspicious_sand"));
+        assert!(
+            !lp.common.lv.world.watched_writes.is_empty(),
+            "expected deferred sculk cleanup to be queued"
+        );
+        assert!(
+            matches!(
+                lp.common.lv.world.block_entities.get(&(6, 100, 6)),
+                Some(BlockEntity::Brushable(_))
+            ),
+            "expected default Brushable entity immediately after replacing sculk sensor"
+        );
+
+        // Replacing a sculk sensor with an NBT-bearing sculk shrieker must survive sculk_sync_writes too.
+        assert!(game.run_command(lp, "setblock 7 100 6 minecraft:sculk_sensor"));
+        let shrieker_nbt = r#"{type:"minecraft:template",templates:[{weight:1,data:{id:"minecraft:empty",rotations:["none"]}}],processors:{processors:[{processor_type:"minecraft:rule",rules:[{input_predicate:{predicate_type:"minecraft:block_match",block:"minecraft:air"},location_predicate:{predicate_type:"minecraft:always_true"},output_state:{id:"minecraft:sculk_shrieker"},block_entity_modifier:{type:"minecraft:append_static",data:{warning_level:3}}}]}]}}"#;
+        let (ok, message) = run(game, lp, &format!("place feature {shrieker_nbt} 7 100 6"));
+        assert!(ok, "shrieker place feature failed: {message:?}");
+
+        // Deferred sculk cleanup must retire the old sensor without deleting the replacement entities.
+        game.sculk_sync_index(lp);
+        game.tick_sculk_entities(lp);
+        assert!(lp.common.lv.world.watched_writes.is_empty());
+        assert!(
+            matches!(
+                lp.common.lv.world.block_entities.get(&(6, 100, 6)),
+                Some(BlockEntity::Brushable(_))
+            ),
+            "expected Brushable entity to survive deferred sculk cleanup"
+        );
+        let (ok, data) = run(game, lp, "data get block 6 100 6 id");
+        assert!(ok, "data get block failed: {data:?}");
+        assert!(
+            data.as_deref()
+                .is_some_and(|line| line.contains("minecraft:brushable_block")),
+            "unexpected brushable id output: {data:?}"
+        );
+        let Some(BlockEntity::Sculk(shrieker)) =
+            lp.common.lv.world.block_entities.get(&(7, 100, 6))
+        else {
+            panic!("expected sculk shrieker at (7, 100, 6)");
+        };
+        assert_eq!(shrieker.warning_level, 3);
+        assert_eq!(shrieker.id(), "minecraft:sculk_shrieker");
+
+        // Replacing a creaking heart with NBT-free suspicious sand must also survive its deferred tick.
+        assert!(game.run_command(lp, "setblock 8 100 6 minecraft:creaking_heart"));
+        assert!(matches!(
+            lp.common.lv.world.block_entities.get(&(8, 100, 6)),
+            Some(BlockEntity::CreakingHeart(_))
+        ));
+        let (ok, message) = run(game, lp, &format!("place feature {nbt_free} 8 100 6"));
+        assert!(ok, "place feature over creaking heart failed: {message:?}");
+        game.tick_creaking_heart(lp, (8, 100, 6)).unwrap();
+        assert!(
+            matches!(
+                lp.common.lv.world.block_entities.get(&(8, 100, 6)),
+                Some(BlockEntity::Brushable(_))
+            ),
+            "expected Brushable entity to survive creaking heart tick"
+        );
+    });
+}
+
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

@@ -1434,8 +1434,25 @@ impl PlacementContext for World<'_> {
     fn set_block_entity(
         &mut self,
         position: [i32; 3],
-        nbt: sunrise_core::nbt::Compound,
+        mut nbt: sunrise_core::nbt::Compound,
     ) -> Result<(), PlacementQueryError> {
+        if self.is_full_chunk(position) {
+            return Ok(());
+        }
+        // Derive entity ownership from the placed block state (`WorldGenRegion.getBlockEntity`).
+        if let Ok(state) = self.read_block(position)
+            && let Some(id) = self
+                .decoration
+                .bindings
+                .structures
+                .as_deref()
+                .and_then(|s| s.transforms.entity_type(state))
+        {
+            nbt.insert(
+                "id".into(),
+                sunrise_core::nbt::Tag::String(id.as_ref().into()),
+            );
+        }
         self.block_entities.retain(|(p, _)| *p != position);
         self.block_entities.push((position, nbt));
         Ok(())
@@ -1925,10 +1942,13 @@ mod tests {
             "minecraft:air",
             "minecraft:cave_air",
             "minecraft:void_air",
+            "minecraft:barrier",
             "minecraft:stone",
             "minecraft:cobblestone",
             "minecraft:end_stone",
             "minecraft:obsidian",
+            "minecraft:sand",
+            "minecraft:suspicious_sand",
             "minecraft:chest",
             "minecraft:dispenser",
             "minecraft:hopper",
@@ -2358,5 +2378,242 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// Template decoration normalizes foreign and missing block entity IDs to the placed state.
+    #[test]
+    fn template_decoration_derives_block_entity_id_from_placed_state() {
+        use crate::compression::Compression;
+        use crate::worldgen::structure::{
+            StateTransforms, StructureResources, features::TemplateFeature,
+        };
+        use sunrise_core::nbt::{Limits, NamedTag, Tag, write_named};
+
+        let registry = registry();
+        let blocks = FeatureBlocks::from_registry(registry).unwrap();
+        let suspicious = state("minecraft:suspicious_sand");
+        let chest = state("minecraft:chest");
+        let properties = GenBlockStates::new(
+            (0..registry.len())
+                .map(|id| {
+                    let name = registry
+                        .state(BlockStateId(id as u32))
+                        .unwrap()
+                        .name
+                        .as_str();
+                    let air = name.ends_with("air");
+                    GenBlockState {
+                        air,
+                        air_block: name == "minecraft:air",
+                        motion: !air,
+                        no_leaves: !air,
+                        fluid: false,
+                    }
+                })
+                .collect(),
+        );
+        let states = registry.len();
+        let transforms_json = serde_json::json!({
+            "rotate": vec![serde_json::json!([0, 0, 0]); states],
+            "mirror": vec![serde_json::json!([0, 0]); states],
+            "full_block": vec![serde_json::json!(false); states],
+            "block_entities": {
+                "minecraft:brushable_block": [suspicious.0],
+                "minecraft:chest": [chest.0],
+            },
+        });
+        let transforms = StateTransforms::from_json(&transforms_json.to_string(), states).unwrap();
+        let template_bytes = Compression::Gzip
+            .encode(
+                &write_named(
+                    &NamedTag {
+                        name: "".into(),
+                        tag: Tag::compound([
+                            (
+                                "size",
+                                Tag::List(vec![Tag::Int(2), Tag::Int(1), Tag::Int(1)]),
+                            ),
+                            (
+                                "palette",
+                                Tag::List(vec![
+                                    Tag::compound([("id", Tag::String("minecraft:chest".into()))]),
+                                    Tag::compound([("id", Tag::String("minecraft:sand".into()))]),
+                                ]),
+                            ),
+                            (
+                                "blocks",
+                                Tag::List(vec![
+                                    Tag::compound([
+                                        (
+                                            "pos",
+                                            Tag::List(vec![Tag::Int(0), Tag::Int(0), Tag::Int(0)]),
+                                        ),
+                                        ("state", Tag::Int(0)),
+                                        (
+                                            "nbt",
+                                            Tag::compound([
+                                                ("id", Tag::String("minecraft:chest".into())),
+                                                (
+                                                    "LootTable",
+                                                    Tag::String(
+                                                        "minecraft:archaeology/desert_well".into(),
+                                                    ),
+                                                ),
+                                            ]),
+                                        ),
+                                    ]),
+                                    Tag::compound([
+                                        (
+                                            "pos",
+                                            Tag::List(vec![Tag::Int(1), Tag::Int(0), Tag::Int(0)]),
+                                        ),
+                                        ("state", Tag::Int(1)),
+                                    ]),
+                                ]),
+                            ),
+                        ]),
+                    },
+                    Limits::templates(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let resources = Arc::new(
+            StructureResources::new(
+                registry,
+                transforms,
+                std::path::Path::new("/nonexistent"),
+                Default::default(),
+                &Default::default(),
+            )
+            .with_pack_templates([("p:both".to_owned(), template_bytes.into())].into()),
+        );
+        let bindings = FeatureBlockBindings::new(registry, BTreeSet::new())
+            .unwrap()
+            .with_structures(resources);
+        let feature = TemplateFeature::decode(
+            r#"{
+                "templates": [{"weight": 1, "data": {"id": "p:both", "rotations": ["none"]}}],
+                "processors": {
+                    "processors": [{
+                        "processor_type": "minecraft:rule",
+                        "rules": [
+                            {
+                                "input_predicate": {"predicate_type": "minecraft:block_match", "block": "minecraft:chest"},
+                                "location_predicate": {"predicate_type": "minecraft:always_true"},
+                                "output_state": {"id": "minecraft:suspicious_sand"},
+                                "block_entity_modifier": {"type": "minecraft:passthrough"}
+                            },
+                            {
+                                "input_predicate": {"predicate_type": "minecraft:block_match", "block": "minecraft:sand"},
+                                "location_predicate": {"predicate_type": "minecraft:always_true"},
+                                "output_state": {"id": "minecraft:suspicious_sand"},
+                                "block_entity_modifier": {
+                                    "type": "minecraft:append_loot",
+                                    "loot_table": "minecraft:archaeology/desert_well"
+                                }
+                            }
+                        ]
+                    }]
+                }
+            }"#,
+            &bindings,
+        )
+        .unwrap();
+        let decoration = Decoration {
+            plan: FeatureDecorationPlan::new(vec![]).unwrap(),
+            names: Vec::new(),
+            features: Vec::new(),
+            biome_features: Vec::new(),
+            bindings,
+            weather: None,
+            blocks,
+            catalog: FeatureCatalog::from_resources(
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &TagDefinitions::default(),
+            )
+            .unwrap(),
+            named: Default::default(),
+            postprocess_self: Vec::new(),
+            postprocess_above: Vec::new(),
+            top_layers: Vec::new(),
+        };
+        let mut chunks = Vec::new();
+        let mut biomes = Vec::new();
+        for z in -1..=1 {
+            for x in -1..=1 {
+                let pos = ChunkPos::new(x, z);
+                let mut chunk =
+                    TerrainChunk::new(pos, -64, 128, registry, properties.clone()).unwrap();
+                chunk.set_generation_stage(PreLightChunkStage::Terrain);
+                chunks.push(chunk);
+                biomes.push(BiomeChunk::new(pos, -64, 128, BiomeId(0)).unwrap());
+            }
+        }
+        let center = ChunkPos::new(0, 0);
+        let biome_quarts = biomes[4].quart_range();
+        let mut random = LegacyRandom::new(7);
+        let biome_keys = Arc::new(mod_api::__private::BiomeKeys::new(0, []));
+        let region = TerrainRegion::new(chunks, WorldGenerationContext::new(-64, 128, 0))
+            .unwrap()
+            .with_block_bindings(&decoration.bindings)
+            .unwrap();
+        let mut world = World {
+            full: vec![ChunkPos::new(-1, 0)],
+            dependencies: None,
+            block_entities: Vec::new(),
+            entities: Vec::new(),
+            level_random: &mut random,
+            structure_mobs: None,
+            starts: Vec::new(),
+            biome_names: &[],
+            biome_keys,
+            monster_room_mobs: None,
+            blocks: None,
+            region,
+            biomes: BiomeRegion::new(biomes, obfuscate_seed(0)).unwrap(),
+            zone: GenerationWriteZone::new(center, FEATURES_WRITE_RADIUS),
+            center,
+            uniform_biomes: Vec::new(),
+            biome_quarts,
+            decoration: &decoration,
+            temperatures: &mut [],
+            behaviours: None,
+            build: (-64, 64),
+            shape_ticks: std::cell::RefCell::new(crate::level::Ticks::new(0)),
+            last_tag: None,
+            floor_bounds: [None; 9],
+            shape_capture: Default::default(),
+        };
+        let mut place_random = LegacyRandom::new(1);
+        assert!(
+            feature
+                .place(&mut world, &mut place_random, [5, 0, 4])
+                .unwrap()
+        );
+        assert_eq!(world.block([4, 0, 4]).unwrap(), suspicious);
+        assert_eq!(world.block([5, 0, 4]).unwrap(), suspicious);
+        assert_eq!(world.block_entities.len(), 2);
+        for expected_pos in [[4, 0, 4], [5, 0, 4]] {
+            let (_, nbt) = world
+                .block_entities
+                .iter()
+                .find(|(pos, _)| *pos == expected_pos)
+                .unwrap_or_else(|| panic!("missing block entity at {expected_pos:?}"));
+            assert_eq!(
+                nbt.get(&"id".into()),
+                Some(&Tag::String("minecraft:brushable_block".into()))
+            );
+            assert_eq!(
+                nbt.get(&"LootTable".into()),
+                Some(&Tag::String("minecraft:archaeology/desert_well".into()))
+            );
+        }
+        // Full neighbor chunks drop pending block entity writes just like block writes.
+        world
+            .set_block_entity([-1, 0, 0], sunrise_core::nbt::Compound::new())
+            .unwrap();
+        assert_eq!(world.block_entities.len(), 2);
     }
 }

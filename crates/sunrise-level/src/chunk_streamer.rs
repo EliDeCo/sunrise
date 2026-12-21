@@ -1338,7 +1338,10 @@ impl ChunkState {
                 .is_ok()
                 && previous != state
             {
-                world.watched_writes.push(((bx, by, bz), previous, state));
+                let generation = world.block_entities.generation(&(bx, by, bz));
+                world
+                    .watched_writes
+                    .push(((bx, by, bz), previous, state, generation));
             }
         }
         for (i, proto) in region.into_iter().enumerate() {
