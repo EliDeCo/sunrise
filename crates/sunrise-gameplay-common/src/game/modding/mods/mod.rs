@@ -2071,7 +2071,9 @@ pub trait ModGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             .iter()
             .map(|path| {
                 let file = path.file_name().unwrap_or_default().to_string_lossy();
-                let package = match sunrise_mod_package::Package::read(path) {
+                // This game's line only: a package for another one is a row naming both lines,
+                // and none of its content is read.
+                let package = match sunrise_mod_package::Package::read_for_game(path) {
                     Ok(package) => package,
                     Err(e) => {
                         return Installed {

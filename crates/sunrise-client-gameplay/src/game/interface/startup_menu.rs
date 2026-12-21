@@ -1673,7 +1673,7 @@ fn list_menu_mods(mods: &mut sunrise_mod_package::mod_list::ModList) {
     mods.installed.clear();
     mods.info.clear();
     for path in sunrise_mod_package::find(&sunrise_gameplay_common::game::game_dir().join(DIR)) {
-        let Ok(package) = sunrise_mod_package::Package::read(&path) else {
+        let Ok(package) = sunrise_mod_package::Package::read_for_game(&path) else {
             continue;
         };
         let m = &package.manifest;

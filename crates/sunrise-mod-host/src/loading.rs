@@ -582,8 +582,9 @@ mod tests {
         // - `sunrise_lib` (a default-off built-in that must be auto-selected)
         let addon_dir = mods_dir.join("addon");
         fs::create_dir_all(&addon_dir).unwrap();
-        fs::write(
-            addon_dir.join("sunrise-mod.toml"),
+        let line = sunrise_core::version::VERSION_ID;
+        let manifest = format!(
+            "game='{line}'\n{}",
             concat!(
                 "id='addon'\n",
                 "name='Addon'\n",
@@ -594,8 +595,8 @@ mod tests {
                 "srv_only = { version = '>=1.0.0', side = 'server' }\n",
                 "sunrise_lib = '>=0.1.0'\n",
             ),
-        )
-        .unwrap();
+        );
+        fs::write(addon_dir.join("sunrise-mod.toml"), manifest).unwrap();
 
         let builtins = [BuiltInMod {
             manifest_toml: "id='sunrise_lib'\nname='Lib'\nversion='0.1.0'\nside='client'\nbuiltin=true\ndefault_enabled=false\n",
