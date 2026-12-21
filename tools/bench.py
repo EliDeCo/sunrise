@@ -14,17 +14,14 @@ Use --profile SECONDS to request a separate performance capture.
 
 import argparse
 import datetime
-import hashlib
-import math
 import json
+import math
 import os
 from pathlib import Path
 import platform
 import random
 import re
 import shutil
-import socket
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -34,389 +31,74 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from tools import lab, process_tree
+from tools import bench_compare, bench_runtime, lab, process_tree
+from tools.bench_compare import (
+    ACTIVITIES,
+    CLIENT_WORK_FIELDS,
+    METRICS,
+    PER_BOT_CLIENT_FIELDS,
+    PER_BOT_SERVER_FIELDS,
+    PER_BOT_TRACE_FIELDS,
+    SERVER_WORK_FIELDS,
+    UNSUPPORTED,
+    WORK_FIELDS,
+    bytes_per_player_second,
+    compare,
+    comparison_settings,
+    export_world,
+    file_identity,
+    format_profile,
+    measured_per_bot_work,
+    measured_work,
+    percentile,
+    require_online,
+    run_comparison,
+    run_failed,
+    summarize,
+    table,
+    tick_window,
+    tps,
+    world_digest,
+)
+from tools.bench_runtime import (
+    DONE,
+    EXE,
+    GAMETIME,
+    PROFILE_MAX_SECONDS,
+    PROPERTIES,
+    PUMPKIN_CONFIGURATION,
+    PUMPKIN_FEATURES,
+    SERVERS,
+    BotDriver,
+    Server,
+    bots_command,
+    cpu_seconds,
+    find_capture,
+    finish_profile,
+    free_port,
+    parse_count,
+    parse_gametime,
+    parse_profile_output,
+    parse_tick_query,
+    prepare,
+    profile_delay,
+    report_command,
+    resolve_profile,
+    split_bot_output,
+    start_profile,
+    stop_process,
+    tree_usage,
+    wait_for_port,
+)
 
-EXE = '.exe' if os.name == 'nt' else ''
-# Which console queries each server has; a figure it lacks is reported as UNSUPPORTED, one it has but never answers fails the run.
-SERVERS = {
-    'sunrise': {'gametime': True, 'tick_query': True},
-    'vanilla': {'gametime': True, 'tick_query': True},
-    'pumpkin': {'gametime': True, 'tick_query': False},
-}
-UNSUPPORTED = 'unsupported'
-
-PROPERTIES = {
-    'level-seed': '12345',
-    'view-distance': '10',
-    'simulation-distance': '10',
-    'online-mode': 'false',
-    'white-list': 'false',
-    'gamemode': 'creative',
-    'force-gamemode': 'true',
-    'spawn-protection': '0',
-    'max-players': '200',
-    'difficulty': 'easy',
-    'server-ip': '127.0.0.1',
-    'enable-query': 'false',
-    'enable-rcon': 'false',
-}
-
-# Pumpkin's two config files. Bedrock, LAN broadcast and telemetry (plugins' included) are off.
-PUMPKIN_CONFIGURATION = '''\
-server_address = "127.0.0.1:{port}"
-seed = "{seed}"
-max_players = 200
-view_distance = {view}
-simulation_distance = {view}
-online_mode = false
-default_difficulty = "Easy"
-allow_chat_reports = false
-encryption = false
-lan_broadcast = false
-
-[networking.bedrock]
-enabled = false
-
-[networking.lan_broadcast]
-enabled = false
-
-[networking.query]
-enabled = false
-
-[networking.rcon]
-enabled = false
-'''
-PUMPKIN_FEATURES = '''\
-[telemetry]
-enabled = false
-
-[plugins]
-enabled = false
-'''
-
-DONE = re.compile(r'Done|listening|Server started', re.IGNORECASE)
-TICK_AVERAGE = re.compile(r'Average time per tick: ([0-9.]+) ?ms')
-TICK_PERCENTILES = re.compile(r'P50: ([0-9.]+) ?ms P95: ([0-9.]+) ?ms P99: ([0-9.]+) ?ms')
-GAMETIME = re.compile(r'The game time is (-?\d+) tick\(s\)')
-COUNTED = re.compile(r'Test passed[.,] count: (\d+)|Test failed', re.IGNORECASE)
 PASSED = re.compile(r'Test (passed|failed)\b', re.IGNORECASE)
 COORD = r'(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)'
 TELEPORTED = re.compile(rf'Teleported (\w+) to {COORD},\s*{COORD},\s*{COORD}')
 MARKER_POS = re.compile(rf'following entity data: \[{COORD}[dD],\s*{COORD}[dD],\s*{COORD}[dD]\]')
-PROFILE_SUMMARY = re.compile(
-    r'^(?:dedicated|integrated) server(?:,\s*([0-9]+(?:\.[0-9]+)?)\s*s)?(?:,\s*(\d+)\s*ticks)?$'
-)
-PROFILE_SAVED = re.compile(r'Saved\s+(.+?\.hzperf)(?:\s|$)')
-PROFILE_MAX_SECONDS = 600
 SPREAD_HEIGHT = 320
 PRESETS = {
     'spread': dict(bots=50, behaviour='random', spread=10000, warmup=60, seconds=60, leash=96),
 }
-WORK_FIELDS = ('joined', 'chunks', 'unique', 'forgotten', 'resent', 'pulled_back', 'waited_ticks',
-               'attacks', 'moves', 'hotbar', 'placements')
-ACTIVITIES = ('wander', 'travel', 'stand', 'hotbar', 'hunt', 'build')
-METRICS = ('median', 'p95', 'p99')
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
-
-
-def parse_tick_query(lines):
-    """MSPT numbers from the lines `tick query` printed, or None until both lines are there."""
-    average = percentiles = None
-    for line in lines:
-        if (m := TICK_AVERAGE.search(line)) and average is None:
-            average = float(m.group(1))
-        if (m := TICK_PERCENTILES.search(line)) and percentiles is None:
-            percentiles = tuple(float(g) for g in m.groups())
-    if average is None or percentiles is None:
-        return None
-    return {'average': average, 'p50': percentiles[0], 'p95': percentiles[1], 'p99': percentiles[2]}
-
-
-def parse_gametime(lines):
-    """The game time `time query gametime` printed ("The game time is N tick(s)"), or None until it is there."""
-    for line in lines:
-        if m := GAMETIME.search(line):
-            return int(m.group(1))
-    return None
-
-
-def parse_count(lines):
-    """What `execute if entity SELECTOR` printed: the count, 0 when nothing matched, None until it answered."""
-    for line in lines:
-        if m := COUNTED.search(line):
-            return int(m.group(1) or 0)
-    return None
-
-
-def resolve_profile(window_seconds, requested, disabled):
-    if disabled and requested is not None:
-        raise ValueError('--profile cannot be combined with --no-profile')
-    if requested is not None and not 1 <= requested <= min(window_seconds, PROFILE_MAX_SECONDS):
-        raise ValueError(f'--profile must be between 1 and {min(window_seconds, PROFILE_MAX_SECONDS)} seconds')
-    return requested, None
-
-
-def profile_delay(window_seconds, profile_seconds):
-    """Target the midpoint of the measured window for the capture."""
-    resolve_profile(window_seconds, profile_seconds, False)
-    return (window_seconds - profile_seconds) / 2
-
-
-def parse_profile_output(lines):
-    """Path, recorded seconds and tick count from `sunrise-server report`'s output."""
-    path = seconds = ticks = None
-    for line in lines:
-        stripped = line.strip()
-        if (m := PROFILE_SUMMARY.match(stripped)) and (m.group(1) or m.group(2)):
-            if m.group(1) is not None:
-                seconds = float(m.group(1))
-            if m.group(2) is not None:
-                ticks = int(m.group(2))
-        if (m := PROFILE_SAVED.search(stripped)) and path is None:
-            path = m.group(1)
-    return {'path': path, 'seconds': seconds, 'ticks': ticks}
-
-
-def report_command(exe, scratch, seconds):
-    return [str(Path(exe).resolve()), '--dir', str(scratch), 'report', str(seconds)]
-
-
-def start_profile(exe, scratch, seconds):
-    env = lab.game_env(SUNRISE_HOME=scratch / 'sunrise-home')
-    return subprocess.Popen(report_command(exe, scratch, seconds), cwd=scratch, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            encoding='utf-8', errors='replace', env=env)
-
-
-def stop_process(proc):
-    if proc is not None and proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-
-
-def find_capture(scratch, reported_path):
-    if reported_path:
-        candidate = Path(reported_path)
-        if not candidate.is_absolute():
-            candidate = scratch / candidate
-        if candidate.is_file():
-            return candidate
-    reports = Path(scratch) / 'reports'
-    if reports.is_dir():
-        matches = sorted(reports.glob('profile-*.hzperf'))
-        if matches:
-            return matches[-1]
-    return None
-
-
-def finish_profile(proc, start_error, scratch, destination, requested_seconds):
-    """Waits for `sunrise-server report`, copies the capture into --out and returns the report entry."""
-    if start_error is not None:
-        return {'recording': False, 'error': start_error}
-    if proc is None:
-        return {'recording': False, 'error': 'capture did not start inside the measured window'}
-    timeout = requested_seconds + 90
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.communicate()
-        return {'recording': True, 'error': f'sunrise-server report timed out after {timeout} s'}
-    except OSError as e:
-        return {'recording': True, 'error': str(e)}
-    if proc.returncode != 0:
-        detail = (stderr or stdout or '').strip().splitlines()
-        suffix = f': {detail[-1]}' if detail else ''
-        return {'recording': True, 'error': f'sunrise-server report exited with {proc.returncode}{suffix}'}
-    parsed = parse_profile_output(stdout.splitlines())
-    source = find_capture(scratch, parsed['path'])
-    if source is None:
-        return {'recording': True, 'error': 'sunrise-server report finished without a capture file'}
-    try:
-        shutil.copy2(source, destination)
-    except OSError as e:
-        return {'recording': True, 'error': f'could not copy capture to {destination}: {e}'}
-    return {
-        'recording': True,
-        'path': str(destination),
-        'seconds': parsed['seconds'],
-        'ticks': parsed['ticks'],
-    }
-
-
-def tps(start_ticks, end_ticks, seconds):
-    """Game ticks per wall-clock second over the window."""
-    if seconds <= 0:
-        raise ValueError(f'a window of {seconds} s has no tick rate')
-    return round((end_ticks - start_ticks) / seconds, 2)
-
-
-def percentile(values, p):
-    if not values:
-        return None
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, int(p / 100 * len(ordered)))]
-
-
-def cpu_seconds(text):
-    """ps's cumulative CPU time: [[DD-]HH:]MM:SS[.ss]."""
-    days, _, rest = text.rpartition('-')
-    seconds = 0.0
-    for part in rest.split(':'):
-        seconds = seconds * 60 + float(part)
-    return seconds + (float(days) * 86400 if days else 0)
-
-
-def tree_usage(root):
-    """RSS (bytes) and CPU seconds of a process and all its descendants; None without `ps`."""
-    try:
-        out = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,rss=,time='], capture_output=True, text=True).stdout
-    except OSError:
-        return None
-    rows = {}
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) == 4:
-            rows[int(parts[0])] = (int(parts[1]), int(parts[2]) * 1024, cpu_seconds(parts[3]))
-    tree, frontier = {root}, [root]
-    while frontier:
-        parent = frontier.pop()
-        for pid, (ppid, _, _) in rows.items():
-            if ppid == parent and pid not in tree:
-                tree.add(pid)
-                frontier.append(pid)
-    return sum(rows[p][1] for p in tree if p in rows), sum(rows[p][2] for p in tree if p in rows)
-
-
-def prepare(kind, directory, port, args, env=None):
-    """Writes the server's settings into its scratch folder and returns the command that starts it."""
-    directory = Path(directory)
-    if args.pre_generated:
-        shutil.copytree(args.pre_generated, directory / 'world')
-    props = dict(PROPERTIES, **{'server-port': str(port), 'level-seed': str(args.seed),
-                                'view-distance': str(args.view_distance),
-                                'simulation-distance': str(args.view_distance)})
-    if kind == 'pumpkin':
-        config = directory / 'config'
-        config.mkdir()
-        (config / 'configuration.toml').write_text(PUMPKIN_CONFIGURATION.format(
-            port=port, seed=args.seed, view=args.view_distance))
-        (config / 'features.toml').write_text(PUMPKIN_FEATURES)
-        if args.pumpkin_config:
-            with (config / 'configuration.toml').open('a') as f:
-                f.write('\n' + Path(args.pumpkin_config).read_text())
-        return [Path(args.exe).resolve()]
-    (directory / 'server.properties').write_text(''.join(f'{k}={v}\n' for k, v in props.items()))
-    (directory / 'eula.txt').write_text('eula=true\n')
-    if kind == 'vanilla':
-        return ['java', f'-Xms{args.heap}', f'-Xmx{args.heap}', '-jar', Path(args.jar).resolve(), 'nogui']
-    server = Path(args.exe).resolve()
-    subprocess.run([server, '--dir', directory, 'import', directory / 'server.properties'], check=True,
-                   capture_output=True, cwd=directory, env=env)
-    toml = directory / 'server.toml'
-    settings = re.sub(r'(?m)^bind = "127\.0\.0\.1:8130"', 'bind = ""', toml.read_text())
-    toml.write_text(settings)
-    config = ['engine.restart_on_crash=false', 'backups.every=0']
-    for key, value in (('engine.path', getattr(args, 'engine', None)),
-                       ('engine.resources', getattr(args, 'resources', None))):
-        if value:
-            config.append(f'{key}={Path(value).resolve()}')
-    subprocess.run([server, '--dir', directory, 'config', 'set', *config], check=True,
-                   capture_output=True, cwd=directory, env=env)
-    return [server, '--dir', directory, 'run']
-
-
-class Server:
-    """A server with its console on stdin and its output collected."""
-
-    def __init__(self, command, directory, log_path, env=None):
-        self.lines = []
-        self.lock = threading.Lock()
-        self.log = log_path.open('w', encoding='utf-8')
-        env = env or lab.game_env(SUNRISE_HOME=directory / 'sunrise-home')
-        self.process = process_tree.popen([str(c) for c in command], cwd=directory, stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                        encoding='utf-8', errors='replace', env=env)
-        self.reader = threading.Thread(target=self._read, daemon=True)
-        self.reader.start()
-
-    def _read(self):
-        for line in self.process.stdout:
-            with self.lock:
-                self.lines.append(line.rstrip('\n'))
-            self.log.write(line)
-            self.log.flush()
-
-    def count(self):
-        with self.lock:
-            return len(self.lines)
-
-    def since(self, n):
-        with self.lock:
-            return self.lines[n:]
-
-    def wait_for(self, regex, timeout):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if any(regex.search(line) for line in self.since(0)):
-                return
-            if process_tree.ended(self.process):
-                self.reader.join()
-                raise RuntimeError('the server exited:\n' + '\n'.join(self.since(0)[-20:]))
-            time.sleep(0.1)
-        raise RuntimeError(f'the server was not up within {timeout} s')
-
-    def ask(self, command, parse, timeout=5):
-        """Sends a console command and returns parse(its output lines); raises when nothing parsed in time."""
-        start = self.count()
-        try:
-            self.process.stdin.write(command + '\n')
-            self.process.stdin.flush()
-        except OSError as e:
-            raise RuntimeError(f'`{command}` could not be sent to the server: {e}') from e
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if (value := parse(self.since(start))) is not None:
-                return value
-            time.sleep(0.05)
-        raise RuntimeError(f'`{command}` got no parseable answer within {timeout} s; its output: {self.since(start)}')
-
-    def stop(self):
-        if not process_tree.ended(self.process):
-            try:
-                self.process.stdin.write('stop\n')
-                self.process.stdin.flush()
-                self.reader.join(timeout=60)
-                if self.reader.is_alive():
-                    process_tree.kill(self.process)
-                else:
-                    process_tree.ended(self.process)
-                self.process.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                process_tree.kill(self.process)
-                self.process.wait()
-        process_tree.ended(self.process)
-        self.reader.join()
-        self.process.stdin.close()
-        self.process.stdout.close()
-        self.log.close()
-        return self.process.returncode
-
-
-def bots_command(args, port):
-    return [str(Path(args.bots_bin).resolve()), '--server', f'127.0.0.1:{port}', '--bots', str(args.bots),
-            '--behaviour', args.behaviour, '--join-every', str(args.join_every), '--controlled',
-            '--seed', str(args.seed), '--view-distance', str(args.view_distance), '--report', '-',
-            *(['--rehome'] if args.spread else []), *args.bots_arg]
 
 
 def spread_spots(bots, side, seed):
@@ -429,20 +111,6 @@ def spread_spots(bots, side, seed):
     while len(spots) < bots:
         spots[source.randint(-half, half), source.randint(-half, half)] = None
     return list(spots)
-
-
-def wait_for_port(port, process, timeout):
-    """Returns once the server accepts connections: its "done" line can come before the listener is up."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if process_tree.ended(process):
-            raise RuntimeError('the server exited before it listened')
-        try:
-            socket.create_connection(('127.0.0.1', port), timeout=1).close()
-            return
-        except OSError:
-            time.sleep(0.2)
-    raise RuntimeError(f'the server did not listen on {port} within {timeout} s')
 
 
 def teleported(name, target):
@@ -469,12 +137,6 @@ def passed(lines):
         if match := PASSED.search(line):
             return match[1].lower() == 'passed'
     return None
-
-
-def require_online(sample, wanted):
-    if sample.get('failed') or sample.get('online') != wanted or sample.get('joined') != wanted:
-        raise RuntimeError(f'expected {wanted} joined and online bots, got '
-                           f'{sample.get("joined")} joined, {sample.get("online")} online, {sample.get("failed")} failed')
 
 
 def wait_ready(bots, wanted, positions=None, timeout=120):
@@ -520,148 +182,31 @@ def spread(server, bots, args):
     return grounded
 
 
-def split_bot_output(lines):
-    samples, rest = [], []
-    for line in lines:
-        try:
-            event = json.loads(line)
-        except ValueError:
-            event = None
-        if isinstance(event, dict):
-            if 't' in event:
-                samples.append(event)
-                continue
-            if {'spawn', 'tick_method_ns', 'game_tick'} & event.keys():
-                continue
-        rest.append(line)
-    summary = ''.join(rest)
-    return samples, json.loads(summary) if summary.strip() else {}
-
-
-class BotDriver:
-    def __init__(self, args, port, log):
-        self.process = subprocess.Popen(bots_command(args, port), stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=log, text=True, encoding='utf-8')
-        self.lines = []
-        self.events = []
-        self.changed = threading.Condition()
-        self.eof = False
-        self.reader = threading.Thread(target=self.read, daemon=True)
-        self.reader.start()
-
-    def read(self):
-        try:
-            for line in self.process.stdout:
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    event = None
-                with self.changed:
-                    self.lines.append(line)
-                    if isinstance(event, dict):
-                        self.events.append(event)
-                        self.changed.notify_all()
-        finally:
-            with self.changed:
-                self.eof = True
-                self.changed.notify_all()
-
-    def send(self, command):
-        self.process.stdin.write(command + '\n')
-        self.process.stdin.flush()
-
-    def wait(self, key, after, timeout):
-        deadline = time.monotonic() + timeout
-        with self.changed:
-            while True:
-                for i in range(after, len(self.events)):
-                    if key in self.events[i]:
-                        return i, self.events[i]
-                after = len(self.events)
-                if self.eof:
-                    raise RuntimeError(f'bot driver exited while waiting for {key}')
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(f'bot driver did not report {key} within {timeout:g} s')
-                self.changed.wait(remaining)
-
-    def wait_sample(self, timeout):
-        self.wait('online', len(self.events), timeout)
-
-    def snapshot(self, timeout=30):
-        cursor = len(self.events)
-        self.send('snapshot')
-        return self.wait('snapshot', cursor, timeout)[1]
-
-    def boundary(self):
-        cursor = len(self.events)
-        self.send('tick')
-        return self.wait('game_tick', cursor, 30)
-
-    def finish(self):
-        self.send('stop')
-        self.process.wait(timeout=30)
-        self.reader.join()
-        samples, summary = split_bot_output(self.lines)
-        if self.process.returncode != 0 or not summary:
-            raise RuntimeError(f'bot driver failed (exit {self.process.returncode}): {summary.get("per_bot", [])}')
-        return samples, summary
-
-    def close(self):
-        self.process.stdin.close()
-        try:
-            self.process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            stop_process(self.process)
-        self.reader.join()
-        self.process.stdout.close()
-
-
-def bytes_per_player_second(per_bot, run_seconds, join_every):
-    """The bots' bytes over the seconds they were connected: bot i connects i * join_every after the first and
-    stays to the end of the run. So it is each bot's average from its login on, its join included, not the
-    measuring window's alone (the bots report one total at the end). None until the bots count bytes (S-6)."""
-    counted = [(i, b) for i, b in enumerate(per_bot) if 'bytes_in' in b and not b.get('error')]
-    online = sum(max(run_seconds - i * join_every, 0) for i, _ in counted)
-    if not counted or online <= 0:
-        return None
-    return {k: round(sum(b.get(k, 0) for _, b in counted) / online) for k in ('bytes_in', 'bytes_out')}
-
-
-def summarize(kind, args, ticks, rss, cpu, gametime, window_seconds, summary, start_seconds, run_seconds):
-    mean = lambda xs: round(statistics.fmean(xs), 2) if xs else None
-    joins = [b['joined_after_ms'] for b in summary.get('per_bot', []) if b.get('joined_after_ms', 0) > 0]
-    bandwidth = bytes_per_player_second(summary.get('per_bot', []), run_seconds, args.join_every)
-    return {
-        'server': kind,
-        'bots': args.bots,
-        'behaviour': args.behaviour,
-        'start_seconds': start_seconds,
-        'tps': UNSUPPORTED if gametime is None else tps(*gametime, window_seconds),
-        'mspt': {k: UNSUPPORTED if ticks is None else mean([t[k] for t in ticks])
-                 for k in ('average', 'p50', 'p95', 'p99')},
-        'mspt_worst_p99': UNSUPPORTED if ticks is None else max((t['p99'] for t in ticks), default=None),
-        'rss_mb': {'mean': mean([r / 1e6 for r in rss]), 'max': round(max(rss) / 1e6, 1) if rss else None},
-        'cpu_percent': mean(cpu),
-        'bytes_per_player_second': bandwidth,
-        'join_ms': {'p50': percentile(joins, 50), 'worst': max(joins, default=None)},
-        'bots_joined': summary.get('joined'),
-        'bots_failed': [b for b in summary.get('per_bot', []) if b.get('error')],
-        'chunks_total': summary.get('chunks'),
-        'tick_queries': UNSUPPORTED if ticks is None else len(ticks),
-    }
+def _unwrap_boundary(value, clock):
+    if isinstance(value, tuple) and len(value) == 2:
+        return value
+    return value, clock()
 
 
 def measure_window(server, supports, seconds, profile=None, start_profile_fn=None,
-                   clock=time.monotonic, sleep=time.sleep, usage_fn=tree_usage, read_time=None):
+                   clock=time.monotonic, sleep=time.sleep, usage_fn=tree_usage, read_time=None,
+                   read_start=None, read_end=None, on_window_started=None, window_done=None):
     """Runs the measured window queries and optionally starts a capture inside it without blocking."""
     profile_at = profile_delay(seconds, profile) if profile is not None else None
     profile_proc = None
     profile_start_error = None
     try:
         query_time = read_time or (lambda: server.ask('time query gametime', parse_gametime, timeout=30))
-        first_time = query_time() if supports['gametime'] else None
-        began = clock()
+        if read_start is not None:
+            first_time, began = _unwrap_boundary(read_start(), clock)
+        elif supports['gametime']:
+            first_time, began = _unwrap_boundary(query_time(), clock)
+        else:
+            first_time, began = None, clock()
+        if not supports['gametime']:
+            first_time = None
+        if on_window_started is not None:
+            on_window_started()
         rss, cpu = [], []
         ticks = [] if supports['tick_query'] else None
         usage = usage_fn(server.process.pid)
@@ -669,7 +214,7 @@ def measure_window(server, supports, seconds, profile=None, start_profile_fn=Non
         next_query = clock()
         deadline = began + seconds
         next_sample = began + min(1, seconds)
-        while clock() < deadline:
+        while clock() < deadline and not (window_done and window_done()):
             now = clock()
             if profile_at is not None and profile_proc is None and profile_start_error is None:
                 delay = began + profile_at - now
@@ -683,73 +228,34 @@ def measure_window(server, supports, seconds, profile=None, start_profile_fn=Non
                     continue
             sleep(max(0, min(next_sample, deadline) - clock()))
             now = clock()
+            if now >= deadline or (window_done and window_done()):
+                break
             next_sample = now + 1
             if usage and (u := usage_fn(server.process.pid)):
                 rss.append(u[0])
                 cpu.append((u[1] - last_cpu) / (now - last_time) * 100)
                 last_cpu, last_time = u[1], now
-            if ticks is not None and now >= next_query:
+            if ticks is not None and now >= next_query and deadline - now >= 1.0:
                 ticks.append(server.ask('tick query', parse_tick_query, timeout=30))
                 next_query = now + 5
-        last = query_time() if supports['gametime'] else None
-        window = clock() - began
+        if read_end is not None:
+            last, ended = _unwrap_boundary(read_end(), clock)
+        elif supports['gametime']:
+            last, ended = _unwrap_boundary(query_time(), clock)
+        else:
+            last, ended = None, clock()
+        if not supports['gametime']:
+            last = None
+        window = ended - began
         return (first_time, last), window, ticks, rss, cpu, profile_proc, profile_start_error
     except BaseException:
         stop_process(profile_proc)
         raise
 
 
-def file_identity(path):
-    path = Path(path).resolve(strict=True)
-    return {'path': str(path), 'sha256': lab.digest(path, 'sha256')}
-
-
-def world_digest(directory):
-    root = Path(directory)
-    identity = hashlib.sha256()
-    for path in sorted(root.rglob('*')):
-        entry = (path.relative_to(root).as_posix(), None if path.is_dir() else lab.digest(path, 'sha256'))
-        identity.update(json.dumps(entry, ensure_ascii=True).encode('ascii') + b'\n')
-    return identity.hexdigest()
-
-
 def loaded_counts(server):
     return {name: server.ask(f'execute if entity {selector}', parse_count, timeout=30)
             for name, selector in (('entities', '@e'), ('players', '@a'), ('items', '@e[type=minecraft:item]'))}
-
-
-def tick_window(events, start, end):
-    first = events[start]['game_tick']
-    last = events[end]['game_tick']
-    samples = [event['tick_method_ns'] for event in events[start + 1:end] if 'tick_method_ns' in event]
-    if not samples or len(samples) != last - first or any(type(ns) is not int or ns <= 0 for ns in samples):
-        raise RuntimeError(f'incomplete debug tick stream: {len(samples)} samples for ticks {first} to {last}')
-    ordered = sorted(samples)
-    figures = {'median': statistics.median(ordered) / 1e6}
-    figures.update({f'p{p}': ordered[math.ceil(len(ordered) * p / 100) - 1] / 1e6 for p in (95, 99)})
-    return {'source': 'debug tick method', 'method_ns': samples, 'mspt': figures}
-
-
-def measured_work(first, last, samples, wanted):
-    for sample in (first, *samples, last):
-        require_online(sample, wanted)
-    work = {key: last[key] - first[key] for key in WORK_FIELDS}
-    work['activity_ticks'] = dict(zip(ACTIVITIES, (b - a for a, b in zip(first['activity_ticks'],
-                                                                       last['activity_ticks'], strict=True)),
-                                     strict=True))
-    if any(value < 0 for key, value in work.items() if key != 'activity_ticks') or any(
-            value < 0 for value in work['activity_ticks'].values()):
-        raise RuntimeError('bot counters went backwards during measurement')
-    return work
-
-
-def export_world(world, destination):
-    destination.mkdir(parents=False)
-    try:
-        shutil.copytree(world, destination, dirs_exist_ok=True)
-    except BaseException:
-        shutil.rmtree(destination)
-        raise
 
 
 def run_once(kind, args, out, profile_seconds=None):
@@ -787,42 +293,85 @@ def run_once(kind, args, out, profile_seconds=None):
             wait_ready(bots, args.bots, timeout=args.start_timeout)
             if args.spread:
                 result['spread_positions'] = spread(server, bots, args)
-            bots.send('start')
             if args.raw_ticks:
                 server.ask('op Bot0', lambda ls: next((True for line in ls if 'Made Bot0 a server operator' in line
                                                        or 'Nothing changed' in line), None), timeout=30)
                 bots.send('debug')
                 bots.wait('tick_method_ns', 0, 30)
+            warmup_ticks = round(args.warmup * 20)
+            end_ticks = warmup_ticks + round(args.seconds * 20)
             warmup_cursor = len(bots.events)
-            time.sleep(args.warmup)
+            _, warmup_snap, _ = bots.run_to(warmup_ticks, timeout=max(60, args.warmup + 120))
+            require_online(warmup_snap, args.bots)
             result['loaded_start'] = loaded_counts(server)
-            require_online(bots.snapshot(), args.bots)
             boundaries = []
+            end_cursor = [None]
 
-            def read_time():
+            def read_start():
                 if args.raw_ticks:
-                    cursor, reply = bots.boundary()
-                    tick = reply['game_tick']
-                else:
-                    tick = server.ask('time query gametime', parse_gametime, timeout=30)
-                    cursor = len(bots.events)
-                sample = bots.snapshot()
-                require_online(sample, args.bots)
-                boundaries.append((cursor, sample))
-                return tick
+                    cursor, first, received_at = bots.start_tick_boundary(timeout=30)
+                    require_online(first, args.bots)
+                    boundaries.append((cursor, first))
+                    return first['game_tick'], received_at
+                tick = server.ask('time query gametime', parse_gametime, timeout=30) if SERVERS[kind]['gametime'] else None
+                received_at = time.monotonic()
+                cursor, first, _ = bots.reset_window(timeout=30)
+                require_online(first, args.bots)
+                boundaries.append((cursor, first))
+                return tick, received_at
+
+            def on_window_started():
+                end_cursor[0] = (bots.begin_run_tick(end_ticks) if args.raw_ticks
+                                 else bots.begin_run(end_ticks))
+
+            def window_done():
+                if end_cursor[0] is None:
+                    return False
+                pred = (lambda e: 'game_tick' in e) if args.raw_ticks else (lambda e: e.get('boundary') == end_ticks)
+                return bots.has_event(pred, end_cursor[0])
+
+            def read_end():
+                if args.raw_ticks:
+                    cursor, last, received_at = bots.await_tick_boundary(
+                        end_cursor[0], end_ticks, timeout=max(60, args.seconds + 60))
+                    require_online(last, args.bots)
+                    boundaries.append((cursor, last))
+                    return last['game_tick'], received_at
+                cursor, last, _ = bots.await_boundary(
+                    end_cursor[0], end_ticks, timeout=max(60, args.seconds + 60))
+                tick = server.ask('time query gametime', parse_gametime, timeout=30) if SERVERS[kind]['gametime'] else None
+                received_at = time.monotonic()
+                require_online(last, args.bots)
+                boundaries.append((cursor, last))
+                return tick, received_at
 
             measured = measure_window(
                 server, SERVERS[kind], args.seconds, profile=profile_seconds,
                 start_profile_fn=(lambda: start_profile(args.exe, scratch, profile_seconds))
-                if profile_seconds is not None else None, read_time=read_time,
+                if profile_seconds is not None else None,
+                read_start=read_start, read_end=read_end,
+                on_window_started=on_window_started, window_done=window_done,
             )
             gametime, window, ticks, rss, cpu, profile_proc, profile_error = measured
             (start, first), (end, last) = boundaries
-            result['window'] = {'start_tick': gametime[0], 'end_tick': gametime[1], 'seconds': window}
+            result['window'] = {
+                'start_tick': gametime[0],
+                'end_tick': gametime[1],
+                'game_ticks': None if None in gametime else gametime[1] - gametime[0],
+                'start_bot_tick': first.get('bot_tick'),
+                'end_bot_tick': last.get('bot_tick'),
+                'bot_ticks': (None if first.get('bot_tick') is None or last.get('bot_tick') is None
+                              else last['bot_tick'] - first['bot_tick']),
+                'seconds': window,
+            }
             result['bot_boundaries'] = {'start': first, 'end': last}
-            result['bot_samples'] = [sample for sample in bots.events[warmup_cursor:end] if 'online' in sample]
-            samples = [sample for sample in bots.events[start + 1:end] if 'online' in sample]
+            result['bot_samples'] = [sample for sample in bots.events[warmup_cursor:end]
+                                     if 'online' in sample and not sample.get('snapshot')]
+            samples = [sample for sample in bots.events[start + 1:end]
+                       if 'online' in sample and not sample.get('snapshot')]
             result['work'] = measured_work(first, last, samples, args.bots)
+            result['per_bot_work'], result['per_bot_server'] = measured_per_bot_work(first, last, args.bots)
+            result['server_work'] = {key: result['work'][key] for key in SERVER_WORK_FIELDS}
             result['work_per_second'] = {key: count / window for key, count in result['work'].items()
                                          if key != 'activity_ticks'}
             if args.raw_ticks:
@@ -862,54 +411,6 @@ def run_once(kind, args, out, profile_seconds=None):
             finally:
                 shutil.rmtree(scratch)
     return result
-
-
-def format_profile(profile):
-    if not isinstance(profile, dict):
-        return '-'
-    if 'error' in profile:
-        return f'failed: {profile["error"].splitlines()[0]}'
-    if not profile.get('recording', True):
-        return UNSUPPORTED if profile.get('reason') == UNSUPPORTED else 'off'
-    parts = []
-    if profile.get('seconds') is not None:
-        parts.append(f'{profile["seconds"]} s')
-    if profile.get('ticks') is not None:
-        parts.append(f'{profile["ticks"]} ticks')
-    suffix = f' ({", ".join(parts)})' if parts else ''
-    return f'{profile.get("path", "-")}{suffix}'
-
-
-def table(runs):
-    """The Markdown table of the design: one column per server, one row per measure."""
-    ok = [r for r in runs if 'error' not in r]
-    head = '| | ' + ' | '.join(r['server'] for r in ok) + ' |\n|---|' + '---|' * len(ok) + '\n'
-    def cell(r, path):
-        value = r
-        for key in path:
-            value = value.get(key) if isinstance(value, dict) else None
-        return '-' if value is None else str(value)
-    rows = [
-        ('Players', ('bots',)),
-        ('Entities loaded', ('loaded', 'entities')),
-        ('TPS', ('tps',)),
-        ('Tick method median ms', ('raw_ticks', 'mspt', 'median')),
-        ('Tick method p95 ms', ('raw_ticks', 'mspt', 'p95')),
-        ('Tick method p99 ms', ('raw_ticks', 'mspt', 'p99')),
-        ('MSPT average (mean of 5 s queries)', ('mspt', 'average')),
-        ('MSPT p99 (mean of 5 s queries)', ('mspt', 'p99')),
-        ('MSPT p99 (worst query)', ('mspt_worst_p99',)),
-        ('RSS mean MB', ('rss_mb', 'mean')),
-        ('CPU %', ('cpu_percent',)),
-        ('Bytes in per player and s online', ('bytes_per_player_second', 'bytes_in')),
-        ('Join p50 ms', ('join_ms', 'p50')),
-        ('Join worst ms', ('join_ms', 'worst')),
-        ('Start s', ('start_seconds',)),
-    ]
-    body = ''.join(f'| {name} | ' + ' | '.join(cell(r, path) for r in ok) + ' |\n' for name, path in rows)
-    body += '| Profile | ' + ' | '.join(format_profile(r.get('profile')) for r in ok) + ' |\n'
-    failed = ''.join(f'\n{r["server"]} failed: {r["error"].splitlines()[0]}\n' for r in runs if 'error' in r)
-    return head + body + failed
 
 
 def check(args):
@@ -953,100 +454,6 @@ def check(args):
     if forbidden.intersection(args.bots_arg):
         sys.exit('--bots-arg overrides a setting owned by the runner')
     return profile_seconds, profile_note
-
-
-def run_failed(run):
-    return 'error' in run or (isinstance(run.get('profile'), dict) and 'error' in run['profile'])
-
-
-def comparison_settings(args):
-    try:
-        bounds = {key: float(value) for key, value in (item.split('=', 1) for item in args.noise)}
-    except ValueError:
-        sys.exit('--noise requires METRIC=MS')
-    if set(bounds) != set(METRICS) or any(not math.isfinite(n) or n < 0 for n in bounds.values()):
-        sys.exit('--noise needs finite nonnegative bounds for median, p95 and p99')
-    if (args.pairs < 2 or args.server != ['sunrise'] or not args.raw_ticks or not args.pre_generated
-            or args.profile is not None or args.save_world or not args.build_command):
-        sys.exit('comparison needs at least two pairs, a saved Sunrise spread, a common build command and capture off')
-    if bool(args.engine) != bool(args.compare_engine):
-        sys.exit('supply explicit engines for both arms or use both supervisors’ default engines')
-    return bounds
-
-
-def compare(pairs, bounds):
-    problems = []
-    identities = {}
-    for pair in pairs:
-        a, b = pair['runs']['a'], pair['runs']['b']
-        label = f'{pair["stage"]} pair {pair["index"]}'
-        if run_failed(a) or run_failed(b) or not a.get('raw_ticks') or not b.get('raw_ticks'):
-            problems.append(f'{label} has a failed or incomplete run')
-            continue
-        for key in ('world_sha256', 'spread_positions', 'work', 'loaded_start', 'loaded'):
-            if a[key] != b[key]:
-                problems.append(f'{label} differs in {key}')
-        for arm, run in (('a', a), ('b' if pair['stage'] == 'ab' else 'a', b)):
-            for key in ('server_binary', 'engine_binary', 'bot_binary', 'resources_manifest', 'world_sha256'):
-                identity = (arm if key in ('server_binary', 'engine_binary') else 'common', key)
-                digest = run[key] if key == 'world_sha256' else run[key]['sha256']
-                if digest != identities.setdefault(identity, digest):
-                    problems.append(f'{label} changed {key} for {identity[0]}')
-    figures = {}
-    for metric, bound in bounds.items():
-        stages = {}
-        for stage in ('aa', 'ab'):
-            rows = []
-            for pair in pairs:
-                a, b = pair['runs']['a'], pair['runs']['b']
-                if pair['stage'] == stage and not (run_failed(a) or run_failed(b)) and (
-                        a.get('raw_ticks') and b.get('raw_ticks')):
-                    x, y = (r['raw_ticks']['mspt'][metric] for r in (a, b))
-                    rows.append({'order': pair['order'], 'a': x, 'b': y, 'delta': y - x})
-            stages[stage] = rows
-        noise = [abs(r['delta']) for r in stages['aa']]
-        if noise and max(noise) > bound:
-            problems.append(f'A/A {metric} exceeds its noise bound')
-        order = {o: statistics.median(group) for o in ('ab', 'ba')
-                 if (group := [r['delta'] for r in stages['ab'] if r['order'] == o])}
-        if len(order) == 2 and abs(order['ab'] - order['ba']) > bound:
-            problems.append(f'A/B {metric} differs by run order')
-        effect = None if len(order) != 2 else statistics.mean(order.values())
-        verdict = ('inconclusive' if effect is None else
-                   'faster' if effect < -bound else 'slower' if effect > bound else 'equal')
-        figures[metric] = {'bound_ms': bound, 'max_aa_delta_ms': max(noise, default=None), 'pairs': stages,
-                           'ab_order_medians_ms': order, 'ab_delta_ms': effect, 'verdict': verdict}
-    directions = {r['verdict'] for r in figures.values()} - {'equal'}
-    if len(directions) > 1 or 'inconclusive' in directions:
-        problems.append('metrics do not yield a shared direction')
-    return {'verdict': 'inconclusive' if problems else next(iter(directions), 'equal'),
-            'reasons': problems, 'metrics_ms': figures}
-
-
-def run_comparison(args, report, report_path):
-    bounds = comparison_settings(args)
-    report['noise_ms'] = bounds
-    report['pairs'] = []
-    lab.write_json(report_path, report)
-    candidate = argparse.Namespace(**vars(args))
-    candidate.exe = args.compare_exe or args.exe
-    candidate.engine = args.compare_engine
-    candidate.server_commit = args.compare_commit
-    for phase, right in (('aa', args), ('ab', candidate)):
-        for index in range(args.pairs):
-            order = 'ab' if len(report['pairs']) % 2 == 0 else 'ba'
-            pair = {'stage': phase, 'index': index + 1, 'order': order, 'runs': {}}
-            report['pairs'].append(pair)
-            for arm in order:
-                directory = args.out / f'{phase}-{index + 1}-{arm}'
-                directory.mkdir()
-                print(f'{phase.upper()} pair {index + 1}, arm {arm}...', flush=True)
-                pair['runs'][arm] = run_once('sunrise', args if arm == 'a' else right, directory)
-                lab.write_json(report_path, report)
-    report['comparison'] = compare(report['pairs'], bounds)
-    lab.write_json(report_path, report)
-    print(f'{report["comparison"]["verdict"]}. Wrote {report_path}')
-    return int(report['comparison']['verdict'] == 'inconclusive')
 
 
 def main(argv=None):
@@ -1109,11 +516,12 @@ def main(argv=None):
         'settings': settings,
         'tools': {'bots': file_identity(args.bots_bin),
                   'scripts_sha256': {path.name: lab.digest(path, 'sha256') for path in
-                                     (Path(__file__), Path(lab.__file__), Path(process_tree.__file__), ROOT / 'tools/file_lock.py')}},
+                                     (Path(__file__), Path(bench_compare.__file__), Path(bench_runtime.__file__),
+                                      Path(lab.__file__), Path(process_tree.__file__), ROOT / 'tools/file_lock.py')}},
     }
     path = args.out / 'report.json'
     if paired:
-        return run_comparison(args, report, path)
+        return run_comparison(args, report, path, run_once)
     runs = []
     for kind in args.server:
         print(f'{kind}, {args.bots} {args.behaviour} bots...', flush=True)

@@ -985,26 +985,35 @@ hashes, source commit labels when supplied, and the start and end game ticks. Or
 remains available for ad hoc runs. `--save-world DIR` exports a successful single run after the server
 stops and requires a fresh destination. Use `--scratch-dir` to place the temporary copies on a suitable disk.
 
-The spread preset subscribes one local bot to the dedicated server's tick debug packets. It brackets the
-window with ordered game-time replies on that same connection and rejects runs with missing samples or a
-tick-count mismatch. The raw nanoseconds measure the tick method, including level and player ticking and
-idle-player handling. The whole-window figures use the median and nearest-rank p95 and p99. The separate
-rolling MSPT figures are means of the server's `tick query` observations and the worst observed rolling p99.
-They cover a different interval within each tick and can include samples from before the window.
-Performance capture is off by default. For diagnostic runs, `--profile SECONDS` targets the window
-midpoint and saves a separate `.hzperf` recording.
+The spread preset subscribes one local bot to the dedicated server's tick debug packets and paces all
+bots in lockstep at 20 Hz over a fixed warmup tick count followed by a fixed window tick count. At both
+window boundaries, all bots pause at the exact boundary tick while the observer bot queries the server's
+game time on that same connection; when the game-time reply arrives in the debug stream, the driver emits
+one atomic boundary event containing both the `game_tick` and the per-bot snapshot. This prevents bot
+actions from slipping between the tick marker and counter snapshot and stops rolling `tick query` console
+commands from delaying the end boundary. Runs with missing samples or a tick-count mismatch are rejected.
+The raw nanoseconds measure the tick method, including level and player ticking and idle-player handling.
+The whole-window figures use the median and nearest-rank p95 and p99. The separate rolling MSPT figures
+are means of the server's `tick query` observations and the worst observed rolling p99. They cover a
+different interval within each tick and can include samples from before the window. Performance capture
+is off by default. For diagnostic runs, `--profile SECONDS` targets the window midpoint and saves a
+separate `.hzperf` recording.
 
-The report retains per-second online samples and cumulative bot snapshots taken after each window marker.
-It records window deltas for joins, sent movement, hotbar, attack and placement packets, chunk arrivals,
-unique arrivals, resends, unloads, movement corrections and ticks blocked by missing chunks. It includes
-activity counts and the server's loaded player, entity and item counts around the boundaries. Packet
-sends and loaded populations measure observable work. The server does not expose which moves, attacks or
-placements committed inside this window.
+The report retains per-second online samples and the atomic start and end boundary snapshots, including
+both aggregate and per-bot window deltas. For each bot, the driver records executed bot ticks, sent
+movement, hotbar, attack and placement packets, movement corrections, ticks blocked by missing chunks,
+per-activity tick counts, start and end chunk coordinates, chunk transition counts, and deterministic
+digests of visited chunk coordinates and movement/interaction targets. Server-dependent counters (chunk
+arrivals, unique arrivals, resends, unloads, and the server's loaded entity and item counts around the
+boundaries) are also recorded per run and surfaced in paired diagnostics to help explain performance
+differences. Packet sends and loaded populations measure observable work. The server does not expose
+which moves, attacks or placements committed inside this window.
 
 For the paired gate, declare a maximum A/A delta in milliseconds for each whole-window metric before
-the cohort. This command runs the A/A qualification pairs first and then the A/B pairs, reversing the arm
-order after each pair. For a control with both stages on the parent, set `B_ENGINE` and `B_COMMIT` to the
-same binary and commit as A.
+the cohort, and qualify the workload on an identical-binary A/A control in both execution orders before
+trusting an A/B verdict. This command runs the A/A qualification pairs first and then the A/B pairs,
+reversing the arm order after each pair. For a full control with both stages on the parent, set
+`B_ENGINE` and `B_COMMIT` to the same binary and commit as A.
 
 ```sh
 python3 tools/bench.py --scenario spread --exe "$SUPERVISOR" \
@@ -1015,9 +1024,12 @@ python3 tools/bench.py --scenario spread --exe "$SUPERVISOR" \
   --noise "median=$MEDIAN_BOUND_MS" --noise "p95=$P95_BOUND_MS" --noise "p99=$P99_BOUND_MS"
 ```
 
-The report includes every arm and its order. A pair must match on observed work and loaded populations.
-The game tick count and tick durations are performance outcomes. The verdict is inconclusive when a run
-fails, the workload differs, any absolute A/A delta exceeds its bound, or the two A/B order medians differ
+The report includes every arm, its order, and per-pair server diagnostics (`game_ticks`, chunk-streaming
+counters, and loaded populations). Every pair must match on world digest, spread positions, loaded player
+counts, and per-bot workload evidence (counters, activity ticks, chunk coordinates/path digest, and
+target digest) so unequal per-bot workloads with identical aggregate sums cannot pass. The game tick
+count and tick durations are performance outcomes. The verdict is inconclusive when a run fails, per-bot
+workload evidence differs, any absolute A/A delta exceeds its bound, or the two A/B order medians differ
 by more than the bound. For each metric, the tool gives the two orders equal weight, then classifies the
 B-minus-A estimate as faster below the negative bound, slower above the bound, and equal within it.
 Conflicting metric directions yield an inconclusive verdict. The supplied build command is recorded as
