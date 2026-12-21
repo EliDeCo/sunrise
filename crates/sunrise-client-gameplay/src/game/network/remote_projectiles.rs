@@ -2815,64 +2815,101 @@ mod mod_thrown_replica_tests {
             return;
         }
         mod_platform::__private::test_platform::install();
-        mod_api::__private::resolve_entity_types(
-            vt::VANILLA_NAMES.iter().copied().chain(["ruby:dart"]),
-            |_| None,
+        let mod_home = tempfile::tempdir().unwrap();
+        let mod_root = mod_home.path().join("ruby");
+        std::fs::create_dir_all(mod_root.join("data/ruby/sunrise/item")).unwrap();
+        std::fs::create_dir_all(mod_root.join("data/ruby/sunrise/entity_type")).unwrap();
+        std::fs::write(
+            mod_root.join("sunrise-mod.toml"),
+            "id = \"ruby\"\nname = \"Ruby\"\nversion = \"1.0.0\"\napi = \"0.2\"\nside = \"both\"\ncapabilities = [\"registries\"]\n",
         )
         .unwrap();
-        assert!(sunrise_sim::projectiles::register_arrow_types([(
-            "ruby:dart".into(),
-            "ruby:shaft".into(),
-            3.5,
-        )]));
-        sunrise_sim::projectiles::bind_arrow_type_keys(
-            mod_api::__private::resolved_entity_type_key,
+        std::fs::write(
+            mod_root.join("data/ruby/sunrise/item/shaft.json"),
+            r#"{"template":"minecraft:stick"}"#,
         )
         .unwrap();
-        let dart = mod_api::__private::resolved_entity_type_key("ruby:dart").unwrap();
-        crate::game::native_entity_refs::tests::with_client_game(|game| {
-            game.with_here(|game, lp| {
-                let (client, _server) = sunrise_protocol::connection::Pipe::pair();
-                game.connect_local(lp, client, "ModArrow").unwrap();
-                game.client.remote.as_mut().unwrap().logged_in = true;
+        std::fs::write(
+            mod_root.join("data/ruby/sunrise/entity_type/dart.json"),
+            r#"{"template":"minecraft:arrow","item":"ruby:shaft","base_damage":3.5}"#,
+        )
+        .unwrap();
+        let mut sources = sunrise_gameplay_common::game::mods::ModsState {
+            dev: vec![mod_root],
+            ..Default::default()
+        };
+        sources.select(mod_home.path(), &Default::default());
+        let base = crate::game::native_entity_refs::tests::fixture_root();
+        let root = sunrise_gameplay_common::game::mods::content_root(&base, &sources).unwrap();
+        assert!(sunrise_sim::lan::track::templates().contains(&("ruby:dart", "minecraft:arrow")));
+        assert!(sunrise_sim::projectiles::is_declared_arrow_id("ruby:dart"));
+        crate::game::native_entity_refs::tests::with_game_role_client(
+            root.prepared().to_owned(),
+            sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
+            |game| {
+                let dart = mod_api::__private::resolved_entity_type_key("ruby:dart").unwrap();
+                game.with_here(|game, lp| {
+                    let (client, _server) = sunrise_protocol::connection::Pipe::pair();
+                    game.connect_local(lp, client, "ModArrow").unwrap();
+                    game.client.remote.as_mut().unwrap().logged_in = true;
 
-                let packet = play::AddEntity {
-                    id: ID,
-                    uuid: 0x6121,
-                    kind: 0,
-                    position: [2.5, 64.0, 2.5],
-                    velocity: [0.0; 3],
-                    pitch: 0,
-                    yaw: 0,
-                    head_yaw: 0,
-                    data: 0,
-                };
-                game.add_entity_of_kind(lp, packet, "ruby:dart");
-                let key = game
-                    .client
-                    .replicas
-                    .key_by_wire_i32(ID)
-                    .expect("the dart's replica");
-                assert_eq!(game.client.replica_store.base(key).unwrap().kind, dart);
-                assert!(matches!(
-                    game.client.replica_store.body(key),
-                    Some(FamilyBody::Projectile(_))
-                ));
-                let arrow = lp.common.lv.bodies.projectiles.get(key).unwrap();
-                assert!(arrow.is_arrow());
-                assert_eq!((arrow.entity_type(), arrow.type_key()), ("ruby:dart", dart));
-                assert!(matches!(
-                    arrow.kind,
-                    ProjectileKind::Arrow {
-                        base_damage: 3.5,
-                        ..
-                    }
-                ));
-                assert_eq!(
-                    arrow.arrow_texture(),
-                    sunrise_sim::projectiles::ArrowTexture::Custom("ruby:entity/projectiles/dart")
-                );
-            });
-        });
+                    let packet = play::AddEntity {
+                        id: ID,
+                        uuid: 0x6121,
+                        kind: 0,
+                        position: [2.5, 64.0, 2.5],
+                        velocity: [0.0; 3],
+                        pitch: 0,
+                        yaw: 0,
+                        head_yaw: 0,
+                        data: 0,
+                    };
+                    game.add_entity_of_kind(lp, packet, "ruby:dart");
+                    let key = game
+                        .client
+                        .replicas
+                        .key_by_wire_i32(ID)
+                        .expect("the dart's replica");
+                    assert_eq!(game.client.replica_store.base(key).unwrap().kind, dart);
+                    assert!(matches!(
+                        game.client.replica_store.body(key),
+                        Some(FamilyBody::Arrow(_))
+                    ));
+                    let arrow = lp.common.lv.bodies.projectiles.get(key).unwrap();
+                    assert!(arrow.is_arrow());
+                    assert_eq!((arrow.entity_type(), arrow.type_key()), ("ruby:dart", dart));
+                    assert!(matches!(
+                        arrow.kind,
+                        ProjectileKind::Arrow {
+                            base_damage: 3.5,
+                            ..
+                        }
+                    ));
+                    assert_eq!(
+                        arrow.arrow_texture(),
+                        sunrise_sim::projectiles::ArrowTexture::Custom(
+                            "ruby:entity/projectiles/dart"
+                        )
+                    );
+                    assert!(
+                        !game
+                            .client
+                            .gui
+                            .atlas
+                            .sprites
+                            .contains_key("ruby:entity/projectiles/dart")
+                    );
+                    let missing =
+                        game.client.gui.atlas.sprites[sunrise_client::hud::MISSING_SPRITE];
+                    assert_eq!(
+                        crate::game::client_side::creatures_client::resolve_arrow_sprite(
+                            &game.client.gui.atlas,
+                            arrow.arrow_texture(),
+                        ),
+                        Some(missing)
+                    );
+                });
+            },
+        );
     }
 }

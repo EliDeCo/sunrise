@@ -231,7 +231,11 @@ pub enum ArrowTexture {
 
 pub const ARROW_BASE_DAMAGE: f64 = 2.0;
 type ArrowDeclaration = (&'static str, &'static str, f64, &'static str);
-static ARROW_DECLARED: std::sync::OnceLock<Vec<ArrowDeclaration>> = std::sync::OnceLock::new();
+static ARROW_DECLARED: std::sync::OnceLock<DeclaredArrows> = std::sync::OnceLock::new();
+struct DeclaredArrows {
+    ordered: Vec<ArrowDeclaration>,
+    ids: crate::fast_hash::FxHashSet<&'static str>, // LOOKUP
+}
 static ARROW_TYPES: std::sync::OnceLock<Vec<ArrowType>> = std::sync::OnceLock::new();
 
 pub fn register_arrow_types(types: impl IntoIterator<Item = (String, String, f64)>) -> bool {
@@ -239,7 +243,7 @@ pub fn register_arrow_types(types: impl IntoIterator<Item = (String, String, f64
         return false;
     }
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
-    let Some(types) = types
+    let Some(ordered) = types
         .into_iter()
         .map(|(id, item, damage)| {
             let (namespace, path) = id.split_once(':')?;
@@ -250,17 +254,28 @@ pub fn register_arrow_types(types: impl IntoIterator<Item = (String, String, f64
     else {
         return false;
     };
-    ARROW_DECLARED.set(types).is_ok()
+    let ids = ordered.iter().map(|d| d.0).collect(); // LOOKUP
+    ARROW_DECLARED.set(DeclaredArrows { ordered, ids }).is_ok()
 }
 
 pub fn declared_arrow_ids() -> impl Iterator<Item = &'static str> {
-    ARROW_DECLARED.get().into_iter().flatten().map(|d| d.0)
+    ARROW_DECLARED
+        .get()
+        .into_iter()
+        .flat_map(|d| &d.ordered)
+        .map(|d| d.0)
+}
+
+pub fn is_declared_arrow_id(id: &str) -> bool {
+    ARROW_DECLARED.get().is_some_and(|d| d.ids.contains(id))
 }
 
 pub fn bind_arrow_type_keys(
     key: impl Fn(&str) -> Option<mod_api::EntityTypeKey>,
 ) -> Result<(), Vec<String>> {
-    let declared = ARROW_DECLARED.get().map_or(&[][..], Vec::as_slice);
+    let declared = ARROW_DECLARED
+        .get()
+        .map_or(&[][..], |d| d.ordered.as_slice());
     if declared.is_empty() || ARROW_TYPES.get().is_some() {
         return Ok(());
     }
@@ -4493,6 +4508,20 @@ mod tests {
             assert_eq!(settings(kind), (range, 3, true), "{kind}");
         }
         assert_eq!(settings("ruby:late"), (5, 3, true));
+    }
+
+    #[test]
+    fn mod_arrow_types_report_declared_ids_once_registered() {
+        register_test_arrow_types();
+        assert!(is_declared_arrow_id("ruby:dart"));
+        assert!(!is_declared_arrow_id("ruby:late"));
+        assert!(!is_declared_arrow_id("minecraft:arrow"));
+        assert!(!register_arrow_types([(
+            "ruby:late".into(),
+            "ruby:x".into(),
+            1.0
+        )]));
+        assert!(!is_declared_arrow_id("ruby:late"));
     }
 
     /// `ShulkerBullet.tick` with no target: `applyGravity` (0.04, none under

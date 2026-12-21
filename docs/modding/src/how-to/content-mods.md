@@ -1046,7 +1046,7 @@ A code mod hooks a mod arrow as it hooks vanilla's: `projectile_impact` sees it 
 cancel its hit, `host.projectile(entity)` narrows it to a `ProjectileRef` whose pickup, pierce level, base damage and
 critical flag a mod reads and sets, and its entity attachments (`Holder::Entity`) keep the mod's own saved and synced
 data on it ([attachments](../concepts/attachments.md)). A code mod can't yet spawn an arrow type or give it its own
-renderer (#6131, a later part).
+renderer.
 
 A code mod can spawn a thrown type at a position with a velocity of its own through
 `LevelRef::spawn_entity` with `SpawnBody::Thrown` ([spawning from a level](world/spawning.md#spawning-from-a-level)), or launch one with

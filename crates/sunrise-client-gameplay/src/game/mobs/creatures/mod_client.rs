@@ -97,6 +97,17 @@ pub(in crate::game) fn flame_geometry(
     }
 }
 
+pub(crate) fn resolve_arrow_sprite(
+    atlas: &sunrise_client::hud::HudAtlas,
+    texture: sunrise_sim::projectiles::ArrowTexture,
+) -> Option<sunrise_client::hud::Rect> {
+    use sunrise_sim::projectiles::ArrowTexture;
+    match texture {
+        ArrowTexture::Stock(texture) => atlas.sprites.get(texture).copied(),
+        ArrowTexture::Custom(texture) => atlas.sprite_or_missing(texture),
+    }
+}
+
 impl crate::game::ClientGame<'_> {
     /// Client-side arrow particles and local sounds.
     pub(in crate::game) fn client_arrow_event(
@@ -769,15 +780,7 @@ impl crate::game::ClientGame<'_> {
         let Some(model) = self.client.arrow_model.as_ref() else {
             return;
         };
-        use sunrise_sim::projectiles::ArrowTexture;
-        let sprite = match a.arrow_texture() {
-            ArrowTexture::Stock(texture) => atlas.sprites.get(texture),
-            ArrowTexture::Custom(texture) => atlas
-                .sprites
-                .get(texture)
-                .or_else(|| atlas.sprites.get("misc/missingno")),
-        };
-        let Some(r) = sprite.copied() else {
+        let Some(r) = resolve_arrow_sprite(atlas, a.arrow_texture()) else {
             return;
         };
         // ArrowRenderer: `Mth.lerp(partialTick, state.yRotO, state.yRot)`, and the same for the pitch.
@@ -1069,5 +1072,48 @@ impl crate::game::ClientGame<'_> {
                 Some((key, a, at))
             });
         self.projectile_geometry(lp, camera, alpha, live, out);
+    }
+}
+
+#[cfg(test)]
+mod arrow_sprite_tests {
+    use super::resolve_arrow_sprite;
+    use sunrise_client::hud::{HudAtlas, MISSING_SPRITE, Rect};
+    use sunrise_sim::projectiles::ArrowTexture;
+
+    fn rect(u0: f32) -> Rect {
+        Rect {
+            u0,
+            v0: 0.0,
+            u1: u0 + 0.1,
+            v1: 0.1,
+            w: 16,
+            h: 16,
+        }
+    }
+
+    #[test]
+    fn custom_arrow_uses_sprite_or_missing_and_stock_skips_when_absent() {
+        let mut atlas = HudAtlas::boot();
+        let missing = rect(0.1);
+        let custom = rect(0.4);
+        atlas.sprites.insert(MISSING_SPRITE.into(), missing);
+
+        assert_eq!(
+            resolve_arrow_sprite(&atlas, ArrowTexture::Custom("ruby:entity/projectiles/dart")),
+            Some(missing)
+        );
+        assert_eq!(
+            resolve_arrow_sprite(&atlas, ArrowTexture::Stock("entity/projectiles/arrow")),
+            None
+        );
+
+        atlas
+            .sprites
+            .insert("ruby:entity/projectiles/dart".into(), custom);
+        assert_eq!(
+            resolve_arrow_sprite(&atlas, ArrowTexture::Custom("ruby:entity/projectiles/dart")),
+            Some(custom)
+        );
     }
 }
