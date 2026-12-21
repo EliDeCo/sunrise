@@ -1998,13 +1998,30 @@ impl crate::game::ServerGame<'_> {
         Ok(())
     }
 
-    /// `Players::retire_departing`, and a record it freed loses its home and directory row.
-    #[allow(dead_code)]
-    pub(in crate::game) fn retire_departing_player(&mut self, key: PlayerKey) {
-        let row = self.player_home_row(key);
+    /// `Players::retire_departing`, and a record it freed loses its home, its body and its directory row, so the player's wire id and UUID are free for the next join.
+    pub(in crate::game) fn retire_departing_player(&mut self, lp: &mut ServerTurn, key: PlayerKey) {
+        let home = self.server.levels.0.player_homes().home(key);
         self.server.players.retire_departing(key);
-        if self.server.players.live(key).is_none() {
-            self.forget_player_home(key, row);
+        if self.server.players.live(key).is_some() {
+            return;
+        }
+        self.server.levels.0.player_homes_mut().remove(key);
+        let Some(home) = home else {
+            return;
+        };
+        let installed = lp.common.lv.store.instance();
+        if home.level != installed {
+            self.server
+                .levels
+                .0
+                .unregister_parked_player_body(home.level, home.body);
+        } else if lp.common.lv.store.player_body(home.body).is_some()
+            && self.pin_level(installed).is_some()
+        {
+            crate::game::server_side::levels::retire_player_body(
+                &mut self.edit_server(lp),
+                home.body,
+            );
         }
     }
 
