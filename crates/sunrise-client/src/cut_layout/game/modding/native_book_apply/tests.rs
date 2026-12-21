@@ -1149,6 +1149,122 @@ fn router_display(ingredient: &str, result: &str, experience: f32) -> mod_api::R
     }
 }
 
+const DECLARED_TABS: [&str; 3] = ["review:z_first", "review:m_second", "review:a_third"];
+
+struct TabOrderMod(std::sync::Mutex<Option<mod_api::RecipeBookTypeKey>>);
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for TabOrderMod {
+    fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+        r.register_recipe_type("review:furnace");
+        r.register_raw_recipe_serializer("review:furnace", "review:furnace");
+        let key = r.recipe_book_type("review:book").unwrap();
+        *self.0.lock().unwrap() = Some(key.clone());
+        r.menu_recipe_book(
+            "review:menu",
+            &key,
+            "review:furnace",
+            mod_api::RecipeBookLayout::Mod,
+        )
+        .unwrap();
+    }
+    fn recipe_book_categories(
+        &self,
+        _: mod_api::HostSide,
+        event: &mut mod_api::RecipeBookCategoriesEvent<'_>,
+    ) {
+        for id in DECLARED_TABS {
+            event.categories.push(mod_api::RecipeBookCategory {
+                id: id.into(),
+                recipe_type: "review:furnace".into(),
+                icon: "minecraft:furnace".into(),
+                secondary_icon: None,
+                target_menu: "review:menu".into(),
+                book: self.0.lock().unwrap().clone().unwrap(),
+                search_group: "review:search".into(),
+                displays: Vec::new(),
+            });
+        }
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn remote_catalogue_keeps_declared_tab_order() {
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "review",
+        Box::new(TabOrderMod(Default::default())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        sunrise_level::containers::with_mod_menu_types(
+            [(
+                "review:menu".into(),
+                "review".into(),
+                3,
+                0,
+                vec![2],
+                vec![],
+                None,
+                None,
+                true,
+                None,
+            )],
+            || {
+                super::super::native_guest_turn_tests::with_guests(|game| {
+                    game.with_turn(|game, lp| {
+                        mod_api::__private::resolve_menus(["review:menu"]).unwrap();
+                        let recipes = sunrise_sim::crafting::Recipes::from_sources(
+                            &game.options.resources,
+                            game.items(),
+                            &sunrise_world::loot::PackOverlay::NONE,
+                            vec![(
+                                "review:recipe".into(),
+                                serde_json::json!({"type": "review:furnace"}),
+                            )],
+                            game.res.core.item_data.context(),
+                        )
+                        .unwrap();
+                        game.server.world_tables.0.as_mut().unwrap().recipes = recipes;
+                        game.recipe_tables.books = None;
+
+                        let (_, catalog, _) = open_mod_menu(game, lp);
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        game.server.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                            g.sender = sunrise_sim::lan::PlayerSender::new(tx, Default::default());
+                        });
+                        game.guest_mod_book_placement(
+                            lp,
+                            12,
+                            sync::Frame::Catalog {
+                                epoch: catalog.epoch,
+                                number: catalog.number + 1,
+                                window: catalog.window,
+                                nonce: catalog.nonce,
+                                menu: catalog.menu.clone(),
+                                book: catalog.book.clone(),
+                            },
+                        );
+                        let bytes: Vec<u8> = drain_placement_frames(&rx)
+                            .into_iter()
+                            .filter_map(|frame| match frame {
+                                sync::Frame::Part { bytes, .. } => Some(bytes),
+                                _ => None,
+                            })
+                            .flatten()
+                            .collect();
+                        let ids: Vec<_> = sync::decode_catalogue(&bytes)
+                            .unwrap()
+                            .into_iter()
+                            .map(|category| category.id)
+                            .collect();
+                        assert_eq!(ids, DECLARED_TABS);
+                    });
+                });
+            },
+        );
+    });
+}
+
 struct RouterMod(std::sync::Mutex<Option<mod_api::RecipeBookTypeKey>>);
 #[mod_api::__subscriptions]
 impl mod_api::Hooks for RouterMod {

@@ -48,7 +48,7 @@ pub struct ModBookIndex {
     categories: BTreeMap<String, RecipeBookCategory>, // LOOKUP
     layouts: BTreeMap<String, super::slot_layout::CheckedSlotLayout>, // LOOKUP
     placements: BTreeMap<String, Option<crate::recipe_book::custom_plan::MenuPlacement>>, // LOOKUP
-    books: BTreeMap<String, (String, String, Vec<String>)>, // LOOKUP
+    books: BTreeMap<String, (String, String, Vec<String>)>, // LOOKUP; categories in declared tab order
 }
 impl ModBookIndex {
     pub fn build(
@@ -182,10 +182,6 @@ impl ModBookIndex {
         {
             return Err(DisplayLoadError::DuplicateCategory(id.clone()));
         }
-        // ORDER-FREE: each value sorted in place
-        for (_, _, categories) in index.books.values_mut() {
-            categories.sort();
-        }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         index.generation = NEXT
             .try_update(
@@ -221,7 +217,7 @@ impl ModBookIndex {
     pub fn layout(&self, menu: &str) -> Option<&super::slot_layout::CheckedSlotLayout> {
         self.layouts.get(menu)
     }
-    /// Search tab's exact membership. Unknown (including vanilla) books are empty.
+    /// Search tab's exact membership, in declared tab order. Unknown (including vanilla) books are empty.
     pub fn search_categories(&self, book: &str) -> &[String] {
         self.books
             .get(book)

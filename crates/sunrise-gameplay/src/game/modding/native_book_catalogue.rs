@@ -227,9 +227,11 @@ impl crate::game::ServerGame<'_> {
             .clone();
         let generation = index.generation();
         let mut declarations = Vec::new();
-        for category in index.categories().filter(|category| {
-            category.target_menu == menu.as_str() && category.book.as_str() == book.as_str()
-        }) {
+        for category in index
+            .panel(menu.as_str(), &bound_book)
+            .iter()
+            .flat_map(|panel| panel.categories())
+        {
             let mut entries = Vec::new();
             for entry in &category.displays {
                 if !known.contains(&entry.recipe) {
