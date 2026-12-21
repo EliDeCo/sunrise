@@ -172,6 +172,31 @@ impl GameLevel<'_> {
         self.behaviours
             .remove_block(self, ticks, BlockPos::new(pos[0], pos[1], pos[2]), moved)
     }
+    /// `isValidBonemealTarget` at `pos` for a hook's `LevelWriteHost`, a mod's answer first; false for an unloaded position. Reads only.
+    pub(in crate::game) fn native_bonemeal_valid(&mut self, pos: [i32; 3]) -> bool {
+        if !self.world.is_loaded_at(pos[0], pos[1], pos[2]) {
+            return false;
+        }
+        let at = BlockPos::new(pos[0], pos[1], pos[2]);
+        let (b, client) = (self.behaviours, self.client_side);
+        b.is_valid_bonemeal_target(self, at, client).is_valid()
+    }
+    /// `Behaviours::perform_bonemeal` for a hook's `LevelWriteHost`; false off an authoritative server, for an unloaded position, or on re-entry.
+    pub(in crate::game) fn native_bonemeal_perform(
+        &mut self,
+        ticks: &mut Ticks,
+        pos: [i32; 3],
+    ) -> bool {
+        if !self.native_authoritative || !self.world.is_loaded_at(pos[0], pos[1], pos[2]) {
+            return false;
+        }
+        let Some(_active) = crate::game::native_hooks::bonemeal_guard::enter(&*self.world, pos)
+        else {
+            return false;
+        };
+        let b = self.behaviours;
+        b.perform_bonemeal(self, ticks, BlockPos::new(pos[0], pos[1], pos[2]))
+    }
     /// Schedules a tick of `block` (a block name) at `pos` in `delay` game
     /// ticks, as a falling block's shape update schedules its fall
     /// (`ScheduledTickAccess.scheduleTick(pos, block, delay)`, normal

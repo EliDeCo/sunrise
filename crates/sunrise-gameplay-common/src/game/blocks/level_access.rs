@@ -1066,10 +1066,21 @@ impl LevelAccess for GameLevel<'_> {
         success
     }
     #[inline]
-    fn perform_bonemeal(&mut self, ticks: &mut Ticks, pos: BlockPos, state: BlockStateId) {
-        if self.native_authoritative {
-            self.native_perform_bonemeal(ticks, self.dimension, pos, state);
+    fn perform_bonemeal(
+        &mut self,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        state: BlockStateId,
+    ) -> Option<bool> {
+        use mod_api::HookId;
+        let listens = |hook| api_values::block_state::block_listens(hook, state);
+        if !listens(HookId::IsValidBonemealTarget) || !listens(HookId::PerformBonemeal) {
+            return None;
         }
+        Some(
+            self.native_authoritative
+                && self.native_perform_bonemeal(ticks, self.dimension, pos, state),
+        )
     }
     #[inline]
     fn before_fire_odds(

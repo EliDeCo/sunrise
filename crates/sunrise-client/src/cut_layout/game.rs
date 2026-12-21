@@ -319,6 +319,9 @@ mod native_knockback_credit_site_tests;
 #[path = "game/modding/native_level_block_states_tests.rs"]
 mod native_level_block_states_tests;
 #[cfg(test)]
+#[path = "game/modding/native_level_bonemeal_tests.rs"]
+mod native_level_bonemeal_tests;
+#[cfg(test)]
 #[path = "game/modding/native_live_holder_tests.rs"]
 mod native_live_holder_tests;
 #[cfg(test)]

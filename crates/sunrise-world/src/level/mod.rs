@@ -878,9 +878,16 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// `BonemealableBlock.performBonemeal` for the block `state` at `pos`:
     /// the growth itself, after `is_bonemeal_success` said yes. The meal is
     /// used up either way, as vanilla uses it up. `ticks` schedules the ticks
-    /// the growth schedules, as `before_update_shape` hands them. The default
-    /// does nothing.
-    fn perform_bonemeal(&mut self, _ticks: &mut Ticks, _pos: BlockPos, _state: BlockStateId) {}
+    /// the growth schedules, as `before_update_shape` hands them. `None` (the
+    /// default) when no mod performs for this block; `Some` says whether one ran.
+    fn perform_bonemeal(
+        &mut self,
+        _ticks: &mut Ticks,
+        _pos: BlockPos,
+        _state: BlockStateId,
+    ) -> Option<bool> {
+        None
+    }
     /// `Block.affectNeighborsAfterRemoval` of a mod's part for the block `state` that stood
     /// at `pos` (`moved`: pushed by a piston), after the block's own class ran: the updates it
     /// asks for go in `updates` in order, and the level runs them. It is inside the level's
