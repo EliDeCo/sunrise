@@ -469,6 +469,13 @@ pub enum LevelEvent {
         event: &'static str,
         state: Option<BlockStateId>,
     },
+    /// `Level.gameEvent(event, at, context)` raised by a mod from the level's write host: the
+    /// server posts it through the mod path, validating the source entity then.
+    ContextualGameEvent {
+        at: [f64; 3],
+        event: &'static str,
+        context: mod_api::GameEventContext,
+    },
 }
 
 /// What spreads from one block to another (`LevelAccess::allow_spread`).

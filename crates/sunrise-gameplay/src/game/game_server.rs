@@ -1483,6 +1483,9 @@ impl crate::game::ServerGame<'_> {
                 LevelEvent::GameEvent { pos, event, state } => {
                     self.sculk_level_event(lp, pos, event, state)
                 }
+                LevelEvent::ContextualGameEvent { at, event, context } => {
+                    self.post_contextual_game_event(lp, event, at, context);
+                }
                 LevelEvent::BlockEvent {
                     pos,
                     state,

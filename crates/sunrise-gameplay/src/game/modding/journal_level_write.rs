@@ -482,6 +482,18 @@ impl JournalLevelWrite<'_, '_> {
 
 impl LevelWriteHost for JournalLevelWrite<'_, '_> {
     #[inline]
+    fn game_event(
+        &mut self,
+        event: &str,
+        at: [f64; 3],
+        context: mod_api::GameEventContext,
+    ) -> bool {
+        self.at
+            .g
+            .level_game_event(&mut *self.at.lp, self.level, event, at, context)
+    }
+
+    #[inline]
     fn set_block(&mut self, pos: [i32; 3], state: BlockState, flags: BlockUpdateFlags) -> bool {
         state
             .try_into_engine(&())

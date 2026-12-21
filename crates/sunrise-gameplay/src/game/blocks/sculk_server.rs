@@ -3605,6 +3605,63 @@ pub(in crate::game) mod tests {
         assert_eq!(*heard.lock().unwrap(), vec![Some(BlockStateId(3)), None]);
     }
 
+    #[test]
+    #[ignore = "daily"]
+    fn level_writer_game_event_publishes_on_commit() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use crate::game::server_side::journal_level_write::JournalLevelWrite;
+        use mod_api::{GameEventContext, Hooks, LevelWriteHost, ModEntry, VanillaGameEventEvent};
+        use std::sync::{Arc, Mutex};
+        use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
+
+        struct Heard(Arc<Mutex<Vec<[f64; 3]>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Heard {
+            fn vanilla_game_event(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut VanillaGameEventEvent<'_>,
+            ) -> mod_api::Flow {
+                if event.event == "minecraft:block_change" {
+                    self.0.lock().unwrap().push(event.pos);
+                }
+                mod_api::Flow::Continue
+            }
+        }
+
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let mods = vec![ModEntry::new("heard", Box::new(Heard(heard.clone())))].into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                game.with_turn(|game, lp| {
+                    let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+                    let at = [0.5, 64.0, 0.5];
+                    for commit in [false, true] {
+                        let result: std::result::Result<(), ()> =
+                            game.storage_transaction(lp, |game, lp, _| {
+                                let mut journal = JournalLevelWrite::new(lp, game, level).unwrap();
+                                let writer: &mut dyn LevelWriteHost = &mut journal;
+                                assert!(!writer.game_event(
+                                    "test:unknown",
+                                    at,
+                                    GameEventContext::default()
+                                ));
+                                assert!(writer.game_event(
+                                    "minecraft:block_change",
+                                    at,
+                                    GameEventContext::default()
+                                ));
+                                assert!(heard.lock().unwrap().is_empty());
+                                commit.then_some(()).ok_or(())
+                            });
+                        assert_eq!(result.is_ok(), commit);
+                    }
+                    assert_eq!(*heard.lock().unwrap(), vec![at]);
+                })
+            });
+        });
+    }
+
     /// A queued event keeps the cause it was queued with, whoever acts when it publishes, and a source gone by then has none.
     #[test]
     #[ignore = "daily"]
