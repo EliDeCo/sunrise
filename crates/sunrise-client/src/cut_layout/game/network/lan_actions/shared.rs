@@ -231,8 +231,12 @@ pub(in crate::game) mod swing_echo_tests {
         VanillaPumpkin,
     }
 
+    /// The scripted answer, and how often the swing hook ran and whether it cancels.
     #[derive(Clone, Default)]
-    struct Script(Arc<std::sync::Mutex<(Route, mod_api::InteractionResult)>>);
+    struct Script(
+        Arc<std::sync::Mutex<(Route, mod_api::InteractionResult)>>,
+        Arc<std::sync::Mutex<(u32, bool)>>,
+    );
 
     impl Script {
         fn answer(&self, route: Route) -> Option<mod_api::InteractionResult> {
@@ -282,6 +286,19 @@ pub(in crate::game) mod swing_echo_tests {
         ) -> Option<mod_api::InteractionResult> {
             self.answer(Route::ItemUse)
         }
+        fn on_entity_swing(
+            &self,
+            _: mod_api::HostSide<'_>,
+            _: &mut mod_api::OnEntitySwingEvent<'_>,
+        ) -> mod_api::Flow {
+            let mut probe = self.1.lock().unwrap();
+            probe.0 += 1;
+            if probe.1 {
+                mod_api::Flow::Cancel
+            } else {
+                mod_api::Flow::Continue
+            }
+        }
     }
 
     impl mod_api::Interaction for Script {
@@ -292,6 +309,7 @@ pub(in crate::game) mod swing_echo_tests {
         ) -> mod_api::CauldronDecision {
             match self.answer(Route::ModCauldron) {
                 Some(mod_api::InteractionResult::Consume) => mod_api::CauldronDecision::Consume,
+                Some(mod_api::InteractionResult::Pass) => mod_api::CauldronDecision::Pass,
                 _ => mod_api::CauldronDecision::Success,
             }
         }
@@ -304,6 +322,16 @@ pub(in crate::game) mod swing_echo_tests {
             r.block_part(lever, self.clone());
             let stick = r.item_key("minecraft:stick");
             r.item_part(stick, self.clone());
+            // The swing hook asks the parts of the item then in hand, vanilla routes' too.
+            for held in [
+                "minecraft:bone",
+                "minecraft:water_bucket",
+                "minecraft:bucket",
+                "minecraft:shears",
+            ] {
+                let key = r.item_key(held);
+                r.item_part(key, self.clone());
+            }
         }
         fn register_cauldron_interaction(
             &self,
@@ -513,8 +541,9 @@ pub(in crate::game) mod swing_echo_tests {
                 players.push(player);
             }
             let id = game.server.lan.as_ref().unwrap().hub.guests[0].entity_id;
+            // The hands of the actor's swing packets one inbox heard.
             let swings = |at: usize| {
-                let mut n = 0;
+                let mut hands = Vec::new();
                 for out in inboxes[at].try_iter() {
                     let bodies = match out {
                         Out::Packet(body) => vec![body],
@@ -528,46 +557,33 @@ pub(in crate::game) mod swing_echo_tests {
                             Clientbound::decode(packet_id, r.rest())
                             && p.id == id
                         {
-                            n += 1;
+                            hands.push(p.hand);
                         }
                     }
                 }
-                n
+                hands
             };
             use Route::*;
             use mod_api::InteractionResult as Answer;
-            let mut got = Vec::new();
-            let mut want = Vec::new();
             let mut sequence = 0;
-            for route in [
-                ClickCanceled,
-                ItemUseFirst,
-                BlockUseItemOn,
-                BlockUseWithoutItem,
-                ItemUseOn,
-                RightClickItem,
-                ItemUse,
-                EntityInteract,
-                ModCauldron,
-                VanillaCauldron,
-                VanillaPumpkin,
-            ] {
-                let answers: &[Answer] = match route {
-                    ModCauldron => &[Answer::Success, Answer::Consume],
-                    VanillaCauldron | VanillaPumpkin => &[Answer::Success],
-                    _ => &[Answer::Success, Answer::SuccessServer, Answer::Consume],
-                };
-                for &answer in answers {
+            // One use by the actor: (swings it hears, swings the observer hears, swing hook calls).
+            let mut run =
+                |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                 lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                 (route, answer, hand, canceled): (Route, Answer, i32, bool)| {
                     *script.0.lock().unwrap() = (route, answer);
+                    *script.1.lock().unwrap() = (0, canceled);
                     let held = match route {
                         ModCauldron => "minecraft:bone",
                         VanillaCauldron => "minecraft:water_bucket",
                         VanillaPumpkin => "minecraft:shears",
                         _ => "minecraft:stick",
                     };
+                    let stack = ItemStack::new(held, 1);
                     let record = game.server.players.get_mut(players[0]).unwrap();
                     record.common.selected = 0;
-                    record.common.inventory[0] = Some(ItemStack::new(held, 1));
+                    record.common.inventory[0] = (hand == 0).then(|| stack.clone());
+                    record.common.offhand = (hand == 1).then_some(stack);
                     let target = match route {
                         BlockUseItemOn | BlockUseWithoutItem => "minecraft:lever[face=floor]",
                         ModCauldron | VanillaCauldron => "minecraft:cauldron",
@@ -583,19 +599,19 @@ pub(in crate::game) mod swing_echo_tests {
                     sequence += 1;
                     let packet = match route {
                         RightClickItem | ItemUse => Serverbound::UseItem(play::UseItem {
-                            hand: 0,
+                            hand: hand as _,
                             sequence,
                             yaw: 0.0,
                             pitch: 0.0,
                         }),
                         EntityInteract => Serverbound::Interact(play::Interact {
                             id: cow,
-                            hand: 0,
+                            hand: hand as _,
                             location: [0.0, 0.5, 0.0],
                             secondary: false,
                         }),
                         _ => Serverbound::UseItemOn(play::UseItemOn {
-                            hand: 0,
+                            hand: hand as _,
                             pos,
                             face: 1,
                             cursor: [0.5, 0.5, 0.5],
@@ -608,20 +624,95 @@ pub(in crate::game) mod swing_echo_tests {
                     let own = swings(0);
                     game.lan_swings(lp);
                     let others = swings(1);
-                    let expected = match answer {
-                        Answer::Success if route == ModCauldron => (1, 1),
-                        Answer::Success => (0, 1),
-                        Answer::SuccessServer => (1, 1),
-                        _ => (0, 0),
-                    };
-                    got.push((route, answer, (own, others)));
-                    want.push((route, answer, expected));
                     // The swing ends before the next use can start one.
                     for _ in 0..8 {
                         game.lan_swings(lp);
                     }
                     swings(0);
                     swings(1);
+                    let calls = script.1.lock().unwrap().0;
+                    (own, others, calls)
+                };
+            let routes = [
+                ClickCanceled,
+                ItemUseFirst,
+                BlockUseItemOn,
+                BlockUseWithoutItem,
+                ItemUseOn,
+                RightClickItem,
+                ItemUse,
+                EntityInteract,
+                ModCauldron,
+                VanillaCauldron,
+                VanillaPumpkin,
+            ];
+            let answers = |route: Route| -> &'static [Answer] {
+                match route {
+                    ModCauldron => &[Answer::Success, Answer::Consume, Answer::Pass],
+                    VanillaCauldron | VanillaPumpkin => &[Answer::Success],
+                    _ => &[
+                        Answer::Success,
+                        Answer::SuccessServer,
+                        Answer::Consume,
+                        Answer::Pass,
+                        Answer::Fail,
+                    ],
+                }
+            };
+            let swinging = [Answer::Success, Answer::SuccessServer];
+            // Every answer in either hand, then a swing a mod cancels, then a spectator.
+            let mut plain = Vec::new();
+            for hand in [0, 1] {
+                for route in routes {
+                    for &answer in answers(route) {
+                        plain.push((route, answer, hand, false));
+                    }
+                }
+            }
+            let mut canceled = Vec::new();
+            let mut spectator = Vec::new();
+            for route in routes {
+                for answer in swinging {
+                    if answers(route).contains(&answer) {
+                        canceled.push((route, answer, 0, true));
+                        spectator.push((route, answer, 0, false));
+                    }
+                }
+            }
+            let mut got = Vec::new();
+            let mut want = Vec::new();
+            for (phase, cases) in [(0, plain), (1, canceled), (2, spectator)] {
+                if phase == 2 {
+                    assert!(game.run_command(lp, "gamemode spectator Swing2"));
+                }
+                for case in cases {
+                    let (route, answer, hand, cancels) = case;
+                    // SUCCESS reaches the others only, SUCCESS_SERVER the user too, and the
+                    // answers that take no action swing nobody; a part's pass is its block's
+                    // answer, and `useWithoutItem` is the main hand's turn only.
+                    let (own, others) =
+                        if phase == 2 || cancels || (route == BlockUseWithoutItem && hand == 1) {
+                            (false, false)
+                        } else {
+                            match answer {
+                                Answer::SuccessServer => (true, true),
+                                Answer::Success if route == ModCauldron => (true, true),
+                                Answer::Success => (false, true),
+                                _ => (false, false),
+                            }
+                        };
+                    let hands = |swung: bool| if swung { vec![hand] } else { Vec::new() };
+                    // A canceled swing is asked once, whoever answered, and goes out to nobody.
+                    let calls = u32::from(cancels);
+                    let label = format!("{route:?} {answer:?} hand={hand} phase={phase}");
+                    let (own_got, others_got, calls_got) = run(&mut *game, &mut *lp, case);
+                    got.push((
+                        label.clone(),
+                        own_got,
+                        others_got,
+                        if cancels { calls_got } else { 0 },
+                    ));
+                    want.push((label, hands(own), hands(others), calls));
                 }
             }
             assert_eq!(got, want);

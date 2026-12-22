@@ -129,17 +129,18 @@ impl crate::game::ServerGame<'_> {
                 {
                     return Ok(true);
                 }
-                let swings = lp.common.pl.swings_started;
-                match self.use_on_cauldron(lp, hit.pos)? {
-                    sunrise_sim::cauldron::Outcome::Success => {
-                        // A mod's handler has already swung, unpredicted.
-                        if lp.common.pl.swings_started == swings {
+                match self.use_cauldron(lp, hit.pos)? {
+                    (sunrise_sim::cauldron::Outcome::Success, by_mod) => {
+                        // The client predicts the vanilla entries, not a mod's handler.
+                        if by_mod {
+                            self.swing_arm(lp);
+                        } else {
                             self.swing_arm_predicted(lp);
                         }
                         return Ok(true);
                     }
-                    sunrise_sim::cauldron::Outcome::Consume => return Ok(true),
-                    sunrise_sim::cauldron::Outcome::Pass => {}
+                    (sunrise_sim::cauldron::Outcome::Consume, _) => return Ok(true),
+                    (sunrise_sim::cauldron::Outcome::Pass, _) => {}
                 }
                 if let Some(placed) = self.use_on_campfire(lp, hit.pos)? {
                     if placed {
