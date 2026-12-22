@@ -16,6 +16,10 @@ use sunrise_world::loot::access::{LootOps, LootStreams};
 use sunrise_world::loot::bind::{InlineKind, InlineRoot};
 use sunrise_world::loot::eval::roll_root;
 
+#[cfg(test)]
+#[path = "loot_give_tests.rs"]
+mod loot_give_tests;
+
 impl crate::game::ServerGame<'_> {
     /// `LootCommand.dropBlockLoot`: copy the actual block entity's components
     /// into the mine result without removing the source block or its contents.
@@ -219,19 +223,13 @@ impl crate::game::ServerGame<'_> {
         let mut used: Vec<ItemStack> = Vec::new();
         let literals = &ctx.literals;
         if literals.iter().any(|l| l == "give") {
+            let players = self.entities(lp, ctx, "players", true)?;
             for d in &drops {
-                for &t in &self.entities(lp, ctx, "players", true)? {
-                    // LootCommand.playerGive gives to every target player: a
-                    // guest gets it with their state in place, as with /give.
+                for &t in &players {
+                    // LootCommand.playerGive: leftovers are discarded; only a full fit (or creative) counts.
                     let added = self.for_player(lp, t, |g, lp| {
-                        let complete = lp.common.pl.creative;
-                        if let Some(rest) = g.add_stack_to_inventory(lp, d.clone()) {
-                            let p = g.source_position(lp);
-                            g.spawn_item(lp, rest, [p[0], p[1] + 1.32, p[2]], [0.0; 3], 0);
-                            complete
-                        } else {
-                            true
-                        }
+                        let creative = lp.common.pl.creative;
+                        g.add_stack_to_inventory(lp, d.clone()).is_none() || creative
                     });
                     if added == Some(true) {
                         used.push(d.clone());
