@@ -783,6 +783,15 @@ pub(crate) mod tests {
                         SpawnReason::Command,
                     )
                     .unwrap();
+                let marker = overworld
+                    .summon(
+                        &mut ServerAt { g: game, lp },
+                        "minecraft:marker",
+                        [0.5, 64.0, 0.5],
+                        Default::default(),
+                    )
+                    .unwrap()
+                    .expect("the marker joins");
                 let scaffolding = game
                     .pack
                     .assets
@@ -829,6 +838,11 @@ pub(crate) mod tests {
                 // A live mob of a parked level answers from that level's own body.
                 assert_eq!(
                     shape(game, lp, overworld, overworld_pig),
+                    Ok(ControlFlow::Continue(()))
+                );
+                // An entity with no body of its own is read at its position, parked or not.
+                assert_eq!(
+                    shape(game, lp, overworld, marker),
                     Ok(ControlFlow::Continue(()))
                 );
                 // The installed level's mob supplies no facts to another level.
@@ -1125,5 +1139,243 @@ pub(crate) mod tests {
                 });
             },
         );
+    }
+
+    /// A listener that removes the fake player behind a switch use does not turn the use's event into the caller's.
+    #[test]
+    #[ignore = "daily"]
+    fn a_switch_event_keeps_its_fake_player_after_a_listener_removes_it() {
+        sunrise_gameplay_common::game::in_own_process(
+            "game::native_state_shapes::tests::a_switch_event_keeps_its_fake_player_after_a_listener_removes_it",
+            switch_event_after_fake_removed_isolated,
+        );
+    }
+
+    fn switch_event_after_fake_removed_isolated() {
+        use mod_api::PlayerRef;
+        use std::sync::{Arc, Mutex};
+        use sunrise_gameplay::game::server_side::ServerAt;
+        use sunrise_gameplay_common::game::SideGame as _;
+        #[derive(Default)]
+        struct Listener {
+            heard: Mutex<Vec<(String, Option<u32>)>>,
+            fake: Mutex<Option<PlayerRef>>,
+        }
+        struct Remover(Arc<Listener>);
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Remover {
+            fn vanilla_game_event(
+                &self,
+                host: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::VanillaGameEventEvent<'_>,
+            ) -> mod_api::Flow {
+                self.0
+                    .heard
+                    .lock()
+                    .unwrap()
+                    .push((event.event.to_owned(), event.cause));
+                if event.event == "minecraft:block_open"
+                    && let Some(fake) = self.0.fake.lock().unwrap().take()
+                {
+                    assert!(fake.remove_fake(host));
+                }
+                mod_api::Flow::Continue
+            }
+        }
+        let listener = Arc::new(Listener::default());
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "remover",
+                Box::new(Remover(listener.clone())),
+            )]
+            .into(),
+            || {
+                sunrise_gameplay::game::native_entity_refs::tests::with_resident_game(|game| {
+                    game.with_turn(|game, lp| {
+                        let level = game.level(lp, "minecraft:overworld").unwrap();
+                        let (lever, _) = place_door_lever(game, lp, level);
+                        sunrise_gameplay::game::native_guest_turn_tests::open_fixture_hub(game, lp);
+                        let fake = game.fake_player(lp, level, 4242, "switcher").unwrap();
+                        let actor = fake.body(&game.at_ref(lp)).unwrap().entity();
+                        *listener.fake.lock().unwrap() = Some(fake);
+                        listener.heard.lock().unwrap().clear();
+                        assert_eq!(
+                            level.pull_lever(&mut ServerAt { g: game, lp }, lever, Some(actor)),
+                            Ok(true)
+                        );
+                        let heard = listener.heard.lock().unwrap().clone();
+                        assert!(
+                            listener.fake.lock().unwrap().is_none(),
+                            "the listener removed the fake: {heard:?}"
+                        );
+                        let activate = heard
+                            .iter()
+                            .find(|(event, _)| event == "minecraft:block_activate")
+                            .unwrap_or_else(|| panic!("the activation was heard: {heard:?}"));
+                        assert_eq!(activate.1, Some(actor.id().get()));
+                    });
+                });
+            },
+        );
+    }
+
+    /// A listener that drains the shared level event queue while the switch's effects flush does not take the use's event with it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_switch_event_survives_a_listener_that_drains_the_event_queue() {
+        sunrise_gameplay_common::game::in_own_process(
+            "game::native_state_shapes::tests::a_switch_event_survives_a_listener_that_drains_the_event_queue",
+            switch_event_after_drain_isolated,
+        );
+    }
+
+    fn switch_event_after_drain_isolated() {
+        use mod_api::{BlockUpdateFlags, SpawnReason};
+        use std::sync::{Arc, Mutex};
+        use sunrise_gameplay::game::server_side::ServerAt;
+        #[derive(Default)]
+        struct Listener {
+            heard: Mutex<Vec<(String, Option<u32>)>>,
+            level: Mutex<Option<(mod_api::LevelRef, mod_api::BlockState)>>,
+            actor: Mutex<Option<mod_api::EntityRef>>,
+            drained: Mutex<u32>,
+        }
+        struct Drainer(Arc<Listener>);
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Drainer {
+            fn vanilla_game_event(
+                &self,
+                host: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::VanillaGameEventEvent<'_>,
+            ) -> mod_api::Flow {
+                self.0
+                    .heard
+                    .lock()
+                    .unwrap()
+                    .push((event.event.to_owned(), event.cause));
+                if event.event == "minecraft:block_open"
+                    && let Some(actor) = self.0.actor.lock().unwrap().take()
+                {
+                    assert!(actor.discard(host));
+                }
+                mod_api::Flow::Continue
+            }
+            fn entity_join_level(
+                &self,
+                host: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::EntityJoinLevelEvent<'_>,
+            ) -> mod_api::Flow {
+                if event.kind == "minecraft:item"
+                    && let Some((level, stone)) = *self.0.level.lock().unwrap()
+                {
+                    *self.0.drained.lock().unwrap() += 1;
+                    let _ = level.set_block(host, [3, 63, 3], stone, BlockUpdateFlags::KNOWN_SHAPE);
+                }
+                mod_api::Flow::Continue
+            }
+        }
+        let listener = Arc::new(Listener::default());
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "drainer",
+                Box::new(Drainer(listener.clone())),
+            )]
+            .into(),
+            || {
+                sunrise_gameplay::game::native_entity_refs::tests::with_resident_game(|game| {
+                    game.with_turn(|game, lp| {
+                        let level = game.level(lp, "minecraft:overworld").unwrap();
+                        let (lever, _) = place_door_lever(game, lp, level);
+                        let pig = level
+                            .spawn_mob(
+                                &mut ServerAt { g: game, lp },
+                                "minecraft:pig",
+                                [0.5, 64.0, 2.5],
+                                SpawnReason::Command,
+                            )
+                            .unwrap();
+                        // A drop waiting to be flushed when the use's effects are.
+                        game.server.spill.0.spawns.push(
+                            sunrise_gameplay_common::game::spill_common::Spawn {
+                                random: None,
+                                stack: sunrise_items::items::ItemStack::new("minecraft:dirt", 1),
+                                pos: [0.5, 66.0, 0.5],
+                                motion: None,
+                                delay: 10,
+                            },
+                        );
+                        let stone = game
+                            .pack
+                            .assets
+                            .registry
+                            .default_state("minecraft:stone")
+                            .unwrap()
+                            .try_into_api()
+                            .unwrap();
+                        *listener.level.lock().unwrap() = Some((level, stone));
+                        *listener.actor.lock().unwrap() = Some(pig);
+                        listener.heard.lock().unwrap().clear();
+                        assert_eq!(
+                            level.pull_lever(&mut ServerAt { g: game, lp }, lever, Some(pig)),
+                            Ok(true)
+                        );
+                        assert_eq!(*listener.drained.lock().unwrap(), 1, "the drop joined");
+                        assert!(
+                            listener.actor.lock().unwrap().is_none(),
+                            "the actor was discarded"
+                        );
+                        let heard = listener.heard.lock().unwrap().clone();
+                        let activate = heard
+                            .iter()
+                            .find(|(event, _)| event == "minecraft:block_activate")
+                            .unwrap_or_else(|| panic!("the activation was heard: {heard:?}"));
+                        assert_eq!(activate.1, Some(pig.id().get()));
+                    });
+                });
+            },
+        );
+    }
+
+    /// A lever with an iron door it opens, as the discard test lays them out.
+    fn place_door_lever(
+        game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+        level: mod_api::LevelRef,
+    ) -> ([i32; 3], [i32; 3]) {
+        use mod_api::BlockUpdateFlags;
+        use sunrise_gameplay::game::server_side::ServerAt;
+        let registry = game.pack.assets.registry;
+        let state = |name: &str, props: &[(&str, &str)]| {
+            props.iter().fold(
+                registry.default_state(name).unwrap(),
+                |state, &(key, value)| {
+                    sunrise_gameplay_common::game::native_hooks::property_change(
+                        registry, state, key, value,
+                    )
+                    .unwrap_or(state)
+                },
+            )
+        };
+        let door = |half| state("minecraft:iron_door", &[("half", half), ("facing", "west")]);
+        let stone = state("minecraft:stone", &[]);
+        let lever = state("minecraft:lever", &[("face", "wall"), ("facing", "west")]);
+        let switch = [0, 65, 0];
+        for (pos, placed) in [
+            ([2, 63, 0], stone),
+            ([1, 65, 0], stone),
+            (switch, lever),
+            ([2, 64, 0], door("lower")),
+            ([2, 65, 0], door("upper")),
+        ] {
+            level
+                .set_block(
+                    &mut ServerAt { g: game, lp },
+                    pos,
+                    placed.try_into_api().unwrap(),
+                    BlockUpdateFlags::KNOWN_SHAPE,
+                )
+                .unwrap();
+        }
+        (switch, [2, 64, 0])
     }
 }

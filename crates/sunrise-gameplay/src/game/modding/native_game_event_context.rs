@@ -11,7 +11,8 @@ pub(in crate::game) struct GameEventCause {
     pub entity: mod_api::EntityRef,
     context: Context,
     player: Option<DeferredGameEventPlayer>,
-    guest: Option<u32>,
+    // The hook cause as it stood in the source's own turn, never the caller's.
+    hook: Option<u32>,
 }
 
 impl crate::game::ServerGame<'_> {
@@ -22,34 +23,37 @@ impl crate::game::ServerGame<'_> {
         entity: mod_api::EntityRef,
     ) -> Option<GameEventCause> {
         let target = self.game_event_actor_target(lp, entity)?;
-        let frozen = |context, player, guest| GameEventCause {
+        let frozen = |game: &Self, context: Context, player| GameEventCause {
             entity,
             context,
             player,
-            guest,
+            hook: Self::game_event_cause(game.server.players.actor_entity(), &context),
         };
         if let Target::Guest(conn) = target {
             return self.as_player(lp, conn, |game, lp| {
                 let context = game.player_context(lp, None);
-                frozen(context, game.deferred_player_source(lp), Some(conn))
+                let player = game.deferred_player_source(lp);
+                frozen(game, context, player)
             });
         }
         Some(match target {
-            Target::Player => frozen(
-                self.player_context(lp, None),
-                self.deferred_player_source(lp),
-                None,
-            ),
-            Target::Mob(id) => frozen(self.mob_context(lp, id, None), None, None),
-            _ => frozen(
-                self.entity_event_context(lp, entity.id().get(), None),
-                None,
-                None,
-            ),
+            Target::Player => {
+                let context = self.player_context(lp, None);
+                let player = self.deferred_player_source(lp);
+                frozen(self, context, player)
+            }
+            Target::Mob(id) => {
+                let context = self.mob_context(lp, id, None);
+                frozen(self, context, None)
+            }
+            _ => {
+                let context = self.entity_event_context(lp, entity.id().get(), None);
+                frozen(self, context, None)
+            }
         })
     }
 
-    /// Posts the event for a cause captured earlier, even if its source has since left the level.
+    /// Posts the event for a cause captured earlier, even if its source has since left the level; a player source resolves by its captured body lock, never as the caller.
     pub(in crate::game::server_side) fn post_captured_game_event(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -57,16 +61,22 @@ impl crate::game::ServerGame<'_> {
         at: [f64; 3],
         cause: GameEventCause,
     ) {
-        if let Some(conn) = cause.guest
-            && self
-                .as_player(lp, conn, |game, lp| {
-                    game.deliver_game_event(lp, event, at, cause.context, cause.player);
-                })
-                .is_some()
-        {
+        if self.has_open_transaction() {
+            let level = lp.common.lv.dim();
+            self.after_commit(
+                lp,
+                After::LevelWrite(Box::new(PendingWrite::GameEvent {
+                    level,
+                    event,
+                    at,
+                    context: cause.context,
+                    cause: cause.hook,
+                    player: cause.player,
+                })),
+            );
             return;
         }
-        self.deliver_game_event(lp, event, at, cause.context, cause.player);
+        self.post_deferred_game_event(lp, event, at, cause.context, cause.hook, cause.player);
     }
 
     /// Posts `Level.gameEvent` for a mod after validating its source; inside a transaction the event waits for the commit with the source's facts frozen now.

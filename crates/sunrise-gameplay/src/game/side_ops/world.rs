@@ -76,15 +76,26 @@ impl SideOps for crate::game::server_side::ServerState {
             .0
             .parked_level_by_instance(resident.level)?;
         let base = common.store.base(key).filter(|base| !base.is_removed())?;
-        let (context, subject) =
+        let support =
             sunrise_gameplay_common::game::native_entity_refs_common::body_support_collision(
                 &common.bodies,
                 base,
                 key,
                 resident.target,
                 tags,
-            )?;
-        Some(f(context, subject))
+            );
+        if let Some((context, subject)) = support {
+            return Some(f(context, subject));
+        }
+        // An entity with no body of its own collides at its position, as it does in the installed level.
+        let at = base.position();
+        Some(f(
+            sunrise_sim::motion::BodyMotion::entity_context(
+                base.id.get(),
+                sunrise_core::geometry::Vec3::new(at.x, at.y, at.z),
+            ),
+            None,
+        ))
     }
     fn side_parked_target_visible(&self, dim: Dim, target: &Target) -> Option<bool> {
         self.levels.0.home_target_visible(dim, target)

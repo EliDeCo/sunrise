@@ -1216,12 +1216,19 @@ impl<'g> ServerGame<'g> {
                 };
                 let mut used = false;
                 game.while_suspended(lp, |game, lp| {
-                    let queued = lp.common.lv.level_events.len();
-                    used = game.with_level(lp, |b, level, ticks| {
-                        use_switch(b, level, ticks, block_pos(pos), by)
+                    // Take the use's events inside the level access: the flush after it runs listeners that may drain the shared queue.
+                    let (switched, events) = game.with_level(lp, |b, level, ticks| {
+                        let queued = level.events.len();
+                        let switched = use_switch(b, level, ticks, block_pos(pos), by);
+                        let events = if switched {
+                            level.events.split_off(queued)
+                        } else {
+                            Vec::new()
+                        };
+                        (switched, events)
                     });
-                    if used {
-                        let events = lp.common.lv.level_events.split_off(queued);
+                    used = switched;
+                    if switched {
                         let _ = game.server_process_events(lp, events, cause);
                     }
                 });

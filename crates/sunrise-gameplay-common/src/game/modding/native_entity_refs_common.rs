@@ -568,8 +568,12 @@ pub trait NativeEntityRefsCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         let (target, resident) = self
             .resolve_server_entity_in(lp, entity, level.dimension())
             .map_err(refusal)?;
-        // Players are server-wide records, so the dimension check of the resolver does not name their level.
-        if matches!(target, Target::Player | Target::Guest(_)) && !in_level(entity) {
+        // Players are server-wide records, so the resolver's dimension check skips them: the level their body is in decides.
+        if matches!(target, Target::Player | Target::Guest(_))
+            && resident
+                .as_ref()
+                .is_none_or(|resident| resident.dim.key() != level.dimension())
+        {
             return Err(LevelReadError::Unavailable);
         }
         if level.dimension() == lp.common.lv.dim().key() {
