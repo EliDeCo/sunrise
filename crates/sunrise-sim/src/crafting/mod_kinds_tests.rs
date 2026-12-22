@@ -748,3 +748,117 @@ fn special_flag_gates_limited_crafting_and_recipe_knowledge() {
         }
     });
 }
+
+struct Cutting;
+impl mod_api::RecipeSerializer for Cutting {
+    type Value = bool;
+    fn decode(&self, json: &str) -> Result<bool, String> {
+        Ok(json.contains("\"special\":true"))
+    }
+    fn write(&self, special: &bool) -> Result<String, String> {
+        Ok(format!("{{\"special\":{special}}}"))
+    }
+    fn is_special(&self, special: &bool) -> bool {
+        *special
+    }
+}
+struct MachineMod;
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for MachineMod {
+    fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+        r.register_recipe_type("cutting");
+        r.register_read_only_recipe_serializer("typed", "machine:cutting", Cutting);
+        r.register_raw_recipe_serializer("raw", "machine:cutting");
+        r.register_special_raw_recipe_serializer("raw_special", "machine:cutting");
+    }
+}
+
+#[test]
+fn special_flag_covers_recipes_outside_the_crafting_grid() {
+    use crate::{
+        banner::Banners,
+        brewing::Brewing,
+        menu::Env,
+        recipe_book::{RecipeIndex, Settings},
+    };
+    let entry = || mod_api::ModEntry::new("machine", Box::new(MachineMod));
+    mod_platform::testing::with_mods(vec![entry()].into(), || {
+        mod_platform::__private::part_tests::install_parts_fixture(&[entry()]).unwrap();
+        let load = crate::test_resources::server_load();
+        let context = load.captured_loop_context(engine::LoopSide::Server);
+        let root = tempfile::tempdir().unwrap();
+        let items = Items::for_tests(Default::default());
+        let brewing = Brewing::load(root.path(), &items, &PackOverlay::NONE);
+        let (banners, station_recipes) = (Banners::default(), Default::default());
+        let (enchantments, names) = (Default::default(), Default::default());
+        let grid = vec![Some(ItemStack::new("test:input", 1)); 9];
+        let types = ["machine:cutting".to_owned()];
+        let id = "test:recipe";
+        for (serializer, flag, special) in [
+            ("machine:typed", false, false),
+            ("machine:typed", true, true),
+            ("machine:raw", true, false),
+            ("machine:raw_special", false, true),
+        ] {
+            let case = format!("{serializer} {flag}");
+            let file = serde_json::json!({"type":serializer, "special":flag});
+            let sources =
+                ResolvedSources::resolve(vec![(id.into(), file.clone())], &items, &load).unwrap();
+            let recipes =
+                Recipes::from_resolved(root.path(), &items, &PackOverlay::NONE, &sources).unwrap();
+            let (_, synced) = recipes
+                .with_recipe_content(&items, recipes.recipe_content(&types), &types)
+                .unwrap();
+            for (source, index) in [
+                ("resolved", RecipeIndex::from_resolved(&sources)),
+                ("tables", RecipeIndex::from_recipes(&recipes)),
+                (
+                    "files",
+                    RecipeIndex::load_from_sources(&[(id.to_owned(), file.clone())]),
+                ),
+                ("synced", synced),
+            ] {
+                assert!(index.contains(id), "{case} {source}");
+                assert_eq!(index.special(id), special, "{case} {source}");
+                assert_eq!(index.displays(id), 1, "{case} {source}");
+                // `/recipe give` and every award (pickup advancements included) learn through this.
+                let mut book = Settings::default();
+                let (displays, learned) = book.add_recipes(&index, &[id.to_owned()]);
+                assert_eq!(displays, usize::from(!special), "{case} {source}");
+                assert_eq!(learned.len(), usize::from(!special), "{case} {source}");
+                assert_eq!(book.knows(id), !special, "{case} {source}");
+                assert_eq!(
+                    book.to_be_displayed.contains(id),
+                    !special,
+                    "{case} {source}"
+                );
+            }
+            // The crafting grid never reads it, with or without `limited_crafting`.
+            assert!(recipes.recipe(id).is_none(), "{case}");
+            for limited_crafting in [false, true] {
+                let crafted = Env {
+                    crafting_remainder: None,
+                    items: &items,
+                    recipes: &recipes,
+                    brewing: &brewing,
+                    banners: &banners,
+                    station_recipes: &station_recipes,
+                    enchantments: &enchantments,
+                    names: &names,
+                    trade: None,
+                    maps: None,
+                    player: None,
+                    player_entity_id: None,
+                    loop_context: &context,
+                    limited_crafting,
+                    can_equip: None,
+                    known_recipes: Some(&Settings::default()),
+                    slot_rules: None,
+                    stacked: None,
+                }
+                .crafting_result(&grid, 3);
+                assert!(crafted.is_none(), "{case} limited {limited_crafting}");
+            }
+        }
+    });
+}
