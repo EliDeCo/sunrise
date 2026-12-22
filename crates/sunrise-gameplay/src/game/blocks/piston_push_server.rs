@@ -2260,36 +2260,30 @@ impl crate::game::ServerGame<'_> {
                     from
                 }
             };
-            *moved = Some((from, [from.x, from.y + dy, from.z]));
+            let to = [from.x, from.y + dy, from.z];
+            // The client hears it before the section listeners hear the move, so a teleport they make lands after it.
+            let told = self.tell_lift(lp, target, to, dy);
+            *moved = Some(Lifted { from, to, told });
             if !matches!(target, MoveWho::Entity(_)) {
                 self.entity_section_moved_id(lp, selected.id);
             }
         }
         if write(self, lp) {
-            // A lifted guest's client learns of it here; the actor's own turn exit corrects theirs.
-            for (selected, moved) in lift {
-                if let Some((from, to)) = moved
-                    && let Some(MoveWho::Guest(conn)) = self.resolve_push_target(lp, selected)
-                    && let Some(host) = self.server.lan.as_mut()
-                    && let Some(i) = host.hub.guests.connection_index(conn)
-                {
-                    let mut players = crate::game::server_side::players::ServerPlayers::new(
-                        &mut self.server.players,
-                        &mut lp.common.pl,
-                        &mut lp.pl,
-                    );
-                    host.hub.teleport_up(i, to, to[1] - from.y, &mut players);
-                }
-            }
             return true;
         }
         for (selected, moved) in lift.into_iter().rev() {
-            let Some((from, _)) = moved else {
+            let Some(Lifted { from, to, told }) = moved else {
                 continue;
             };
             let Some(target) = self.resolve_push_target(lp, selected) else {
                 continue;
             };
+            // A guest a listener has teleported since stands where it was sent.
+            if let Some(id) = told
+                && self.lift_counter(target) != Some(id)
+            {
+                continue;
+            }
             match target {
                 MoveWho::Player => lp.common.pl.player.as_mut().unwrap().position = from,
                 MoveWho::Guest(conn) => {
@@ -2319,11 +2313,58 @@ impl crate::game::ServerGame<'_> {
                         .set_position(ServerOccupant::Entity(key), from);
                 }
             }
+            if told.is_some() {
+                self.tell_lift(lp, target, from.components(), from.y - to[1]);
+            }
             if matches!(target, MoveWho::Player) {
                 self.entity_section_joined(lp, selected.id, from.components());
             }
         }
         false
+    }
+}
+
+/// One body `push_entities_up` lifted: where it was, where it went, and the teleport that told its client.
+struct Lifted {
+    from: Vec3,
+    to: [f64; 3],
+    told: Option<i32>,
+}
+
+impl crate::game::ServerGame<'_> {
+    /// `ServerPlayer.teleportRelative(0, dy, 0)` for a lifted guest, the guest whose turn it is too (its turn
+    /// exit then finds the hub's teleport and sends none of its own): the id of the teleport sent.
+    fn tell_lift(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        target: MoveWho,
+        to: [f64; 3],
+        dy: f64,
+    ) -> Option<i32> {
+        let conn = match target {
+            MoveWho::Guest(conn) => conn,
+            MoveWho::Player => self.server.players.actor_conn()?,
+            MoveWho::Entity(_) => return None,
+        };
+        let host = self.server.lan.as_mut()?;
+        let i = host.hub.guests.connection_index(conn)?;
+        let mut players = crate::game::server_side::players::ServerPlayers::new(
+            &mut self.server.players,
+            &mut lp.common.pl,
+            &mut lp.pl,
+        );
+        host.hub.teleport_up(i, to, dy, &mut players);
+        Some(host.hub.guests[i].teleport_counter)
+    }
+
+    /// The id of the last teleport sent to the guest `target` names.
+    fn lift_counter(&self, target: MoveWho) -> Option<i32> {
+        let conn = match target {
+            MoveWho::Guest(conn) => conn,
+            MoveWho::Player => self.server.players.actor_conn()?,
+            MoveWho::Entity(_) => return None,
+        };
+        Some(self.server.lan.as_ref()?.hub.guest(conn)?.teleport_counter)
     }
 }
 
