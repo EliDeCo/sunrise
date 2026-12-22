@@ -1418,6 +1418,22 @@ pub fn zombie_attributes(m: &mut Mob, synced: &mut MobSyncedWork, special: f32, 
 pub fn max_health(m: &Mob) -> f32 {
     value(m, Attr::MaxHealth) as f32
 }
+/// `Entity.load` into `live` overlays the saved attributes, so its max health instance starts the load.
+pub(crate) fn keep_max_health(m: &mut Mob, live: &Mob) {
+    let Some(held) = live.extra.attributes.as_deref() else {
+        return;
+    };
+    let max_health = |x: &&Modifier| x.attr == Attr::MaxHealth;
+    if let Some(&(_, base)) = held.bases.iter().find(|(a, _)| *a == Attr::MaxHealth) {
+        set_base(m, Attr::MaxHealth, base);
+    }
+    for x in held.modifiers.iter().filter(max_health) {
+        add_modifier(m, x.attr, x.id.clone(), x.amount, x.op);
+    }
+    for x in held.transient.iter().filter(max_health) {
+        add_transient_modifier(m, x.attr, &x.id, x.amount, x.op);
+    }
+}
 /// `LivingEntity.onAttributeUpdated(MAX_HEALTH)` after a Health Boost
 /// change: the cached maximum follows the attribute model again, and Health
 /// above it is lowered (nothing is healed).

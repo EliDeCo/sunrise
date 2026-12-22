@@ -771,7 +771,7 @@ pub struct Extra {
     pub bed: Option<[i32; 3]>,
     /// `Player.hurtDir` received from `ClientboundHurtAnimationPacket`.
     pub hurt_dir: f32,
-    /// `LivingEntity.refreshDirtyAttributes`: clamp health to max health on next living tick.
+    /// `LivingEntity.refreshDirtyAttributes`: clamp health to max health on next living tick (a client's replica, a server's load).
     pub max_health_dirty: bool,
     /// Synced client-side mob effects from `UpdateMobEffect` / `RemoveMobEffect`.
     pub client_effects: crate::effects::PlayerEffects,

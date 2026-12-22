@@ -877,7 +877,8 @@ fn home_block_pos(tag: Option<&Tag>) -> Option<[i32; 3]> {
 }
 mod mob_load;
 pub use mob_load::{
-    mob_from_nbt, mob_from_nbt_deferred, mob_from_nbt_remote, mob_from_nbt_with_random,
+    mob_from_nbt, mob_from_nbt_deferred, mob_from_nbt_into, mob_from_nbt_remote,
+    mob_from_nbt_with_random,
 };
 
 /// `LivingEntity.readAdditionalSaveData`'s `setHealth(getFloatOr("Health", getMaxHealth()))`:

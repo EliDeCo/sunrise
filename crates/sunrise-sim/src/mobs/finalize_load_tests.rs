@@ -5,7 +5,7 @@
 //! `/summon minecraft:<id> ~ ~ ~ {<extra>}` read back before any tick
 //! (`python tools/test_command_exec_parity.py --mob-attribute-save-fixture`, Java side).
 use super::*;
-use crate::entity_nbt::{mob_from_nbt, mob_to_nbt};
+use crate::entity_nbt::{mob_from_nbt, mob_from_nbt_into, mob_to_nbt};
 use crate::mobs::{MobType, TestMob};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -179,6 +179,56 @@ fn a_loaded_wild_wolf_keeps_its_health_modifier() {
     let (m, _) = loaded("minecraft:wolf", Species::Wolf, &[(HEALTH, 8.0)], extra);
     assert_eq!(m.attrs.max_health, 12.0);
     assert_eq!(m.synced.health(), 12.0);
+}
+
+/// The max health and health of `id` loaded into `live` from `{Health:31f<extra>}`.
+fn loaded_into(
+    live: &TestMob,
+    id: &str,
+    species: Species,
+    defaults: &[(&str, f64)],
+    extra: &str,
+) -> (f32, f32) {
+    let snbt = format!(r#"{{id:"{id}",Pos:[0.5d,200d,0.5d],Health:31f{extra}}}"#);
+    let input = parse_snbt(&snbt).unwrap().0;
+    let types = types(id, species, defaults);
+    let (_, mob, synced) = mob_from_nbt_into(&input, &types, 1, None, Some(&live.mob)).unwrap();
+    (mob.attrs.max_health, synced.health())
+}
+
+#[test]
+fn a_load_into_a_live_wolf_keeps_the_max_health_the_tag_omits() {
+    let d = [(HEALTH, 8.0)];
+    let owner = ",Owner:[I;1,2,3,4]";
+    let (mut live, _) = loaded("minecraft:wolf", Species::Wolf, &d, owner);
+    crate::mobs::tame::set_tame(&mut live.mob, &mut live.synced, true);
+    add_modifier(&mut live, Attr::MaxHealth, "test:boost", 4.0, Op::AddValue);
+    let load = |extra: &str| loaded_into(&live, "minecraft:wolf", Species::Wolf, &d, extra);
+    assert_eq!(load(owner), (44.0, 31.0));
+    // A saved base replaces the live one and the live modifier stays.
+    let saved = r#",Owner:[I;1,2,3,4],attributes:[{id:"minecraft:max_health",base:8d}]"#;
+    assert_eq!(load(saved), (12.0, 12.0));
+    // setTame(false, true) sets the base again; the first tick clamps the health.
+    assert_eq!(load(""), (12.0, 31.0));
+}
+
+#[test]
+fn a_cubes_size_replaces_the_live_max_health_base() {
+    let d = [(HEALTH, 1.0)];
+    let (mut live, _) = loaded("minecraft:slime", Species::Slime, &d, ",Size:3");
+    set_base(&mut live, Attr::MaxHealth, 30.0);
+    let load = |extra: &str| loaded_into(&live, "minecraft:slime", Species::Slime, &d, extra);
+    assert_eq!(load(",Size:1"), (4.0, 4.0));
+}
+
+#[test]
+fn a_wild_wolf_saved_above_eight_health_is_clamped_after_the_load() {
+    // As in Java, Health keeps the saved maximum until the first tick's `refreshDirtyAttributes`.
+    let extra = r#",Health:20f,attributes:[{id:"minecraft:max_health",base:20d}]"#;
+    let (m, _) = loaded("minecraft:wolf", Species::Wolf, &[(HEALTH, 8.0)], extra);
+    assert_eq!(m.attrs.max_health, 8.0);
+    assert_eq!(m.synced.health(), 20.0);
+    assert!(m.extra.max_health_dirty);
 }
 
 #[test]
