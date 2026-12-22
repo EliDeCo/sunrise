@@ -388,7 +388,11 @@ fn a_slot_changing_client_part_keeps_the_original_slot_for_the_block_request() {
 
 /// Predicts a block write from each block-use site, and a held stack change the next Part must see.
 #[derive(Clone, Default)]
-struct Predicting(Arc<std::sync::Mutex<Vec<&'static str>>>);
+struct Predicting {
+    log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    cancel_send: Arc<std::sync::atomic::AtomicBool>,
+    pass: Arc<std::sync::atomic::AtomicBool>,
+}
 
 #[mod_api::__subscriptions]
 impl mod_api::Hooks for Predicting {
@@ -402,8 +406,35 @@ impl mod_api::Hooks for Predicting {
         _: &mut mod_api::RightClickBlockEvent<'_>,
     ) -> mod_api::Flow {
         if let mod_api::HostSide::Client(host) = host {
-            assert!(predict_stone(host, [2, 64, 0]));
-            self.0.lock().unwrap().push("right_click_block");
+            let wrote = predict_stone(host, [2, 64, 0]);
+            let name = if wrote {
+                "right_click_block"
+            } else {
+                "right_click_block refused"
+            };
+            self.log.lock().unwrap().push(name);
+        }
+        mod_api::Flow::Continue
+    }
+    fn use_item_on_block(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::UseItemOnBlockEvent<'_>,
+    ) -> mod_api::Flow {
+        if event.phase == UsePhase::ItemAfterBlock && matches!(host, mod_api::HostSide::Client(_)) {
+            assert_eq!(event.click.stack.unwrap().count(), 5);
+            self.log.lock().unwrap().push("item_after_block");
+        }
+        mod_api::Flow::Continue
+    }
+    fn client_packet_send(
+        &self,
+        _: &dyn mod_api::ClientHost,
+        event: &mut mod_api::ClientPacketSendEvent<'_>,
+    ) -> mod_api::Flow {
+        let cancel = self.cancel_send.load(std::sync::atomic::Ordering::SeqCst);
+        if cancel && event.packet.id.path() == "use_item_on" {
+            return mod_api::Flow::Cancel;
         }
         mod_api::Flow::Continue
     }
@@ -434,7 +465,7 @@ impl mod_api::BlockPart for Predicting {
         assert!(host.predict_set_inventory_slot(0, Some(held.clone())));
         assert!(host.predict_set_inventory_slot(7, Some(held)));
         assert!(!host.predict_set_inventory_slot(43, None));
-        self.0.lock().unwrap().push("use_item_on");
+        self.log.lock().unwrap().push("use_item_on");
         Some(Answer::TryWithEmptyHand)
     }
     fn use_without_item(
@@ -447,92 +478,284 @@ impl mod_api::BlockPart for Predicting {
         };
         assert_eq!(event.click.stack.unwrap().count(), 5);
         assert!(predict_stone(host, [1, 64, 0]));
-        self.0.lock().unwrap().push("use_without_item");
-        Some(Answer::Success)
+        self.log.lock().unwrap().push("use_without_item");
+        let passes = self.pass.load(std::sync::atomic::Ordering::SeqCst);
+        Some(if passes {
+            Answer::Pass
+        } else {
+            Answer::Success
+        })
     }
+}
+
+type Game<'g> = sunrise_client_gameplay::game::ClientGame<'g>;
+type Turn = sunrise_client_gameplay::game::ClientTurn;
+
+fn with_predicting_game(plan: &Predicting, test: impl FnOnce(&mut Game<'_>, &mut Turn)) {
+    let mods: mod_api::Mods =
+        vec![mod_api::ModEntry::new("predicting", Box::new(plan.clone()))].into();
+    sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
+    mod_platform::testing::with_mods(mods, || {
+        let root = crate::prepared_test_root::prepared_root(&[]);
+        with_interaction_client_game_at(root, test);
+    });
+}
+
+fn states(game: &Game<'_>) -> [sunrise_world::registry::BlockStateId; 4] {
+    [
+        "minecraft:stone",
+        "minecraft:lever",
+        "minecraft:oak_planks",
+        "minecraft:air",
+    ]
+    .map(|name| game.pack.assets.registry.default_state(name).unwrap())
+}
+
+fn lever_scene(game: &mut Game<'_>, lp: &mut Turn) {
+    let [_, lever, ..] = states(game);
+    lp.common.lv.world.set(0, 64, 0, lever).unwrap();
+    game.set_test_forced_hit(Some(hit()));
+}
+
+fn click(game: &mut Game<'_>, lp: &mut Turn) -> bool {
+    game.remote_use_item_on(lp, Hand::Main, mod_api::InteractionAttempt::Press, None)
+}
+
+fn at(lp: &Turn, x: i32) -> sunrise_world::registry::BlockStateId {
+    lp.common.lv.world.block(x, 64, 0)
+}
+
+fn count(lp: &Turn, slot: usize) -> Option<u32> {
+    lp.common.pl.inventory[slot].as_ref().map(|s| s.count)
+}
+
+fn serve(game: &mut Game<'_>, lp: &mut Turn, packet: sunrise_protocol::packets::play::Clientbound) {
+    game.handle_packet(lp, packet).unwrap();
+}
+
+fn block_update(
+    game: &mut Game<'_>,
+    lp: &mut Turn,
+    pos: [i32; 3],
+    state: sunrise_world::registry::BlockStateId,
+) {
+    use sunrise_protocol::packets::play::{BlockUpdate, Clientbound};
+    let state = state.0 as i32;
+    serve(
+        game,
+        lp,
+        Clientbound::BlockUpdate(BlockUpdate { pos, state }),
+    );
+}
+
+fn ack(game: &mut Game<'_>, lp: &mut Turn, sequence: i32) {
+    use sunrise_protocol::packets::play::{BlockChangedAck, Clientbound};
+    serve(
+        game,
+        lp,
+        Clientbound::BlockChangedAck(BlockChangedAck { sequence }),
+    );
+}
+
+fn sequence_of(game: &Game<'_>) -> i32 {
+    game.client.remote.as_ref().unwrap().sequence
 }
 
 #[test]
 #[ignore = "daily"]
 fn client_block_use_writes_are_predicted_and_settled_by_the_ack() {
-    let mods_log = Predicting::default();
-    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
-        "predicting",
-        Box::new(mods_log.clone()),
-    )]
-    .into();
-    sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
-    mod_platform::testing::with_mods(mods, || {
-        let root = crate::prepared_test_root::prepared_root(&[]);
-        with_interaction_client_game_at(root, |game, lp| {
-            let registry = game.pack.assets.registry;
-            let [stone, lever, planks, air] = [
-                "minecraft:stone",
-                "minecraft:lever",
-                "minecraft:oak_planks",
-                "minecraft:air",
-            ]
-            .map(|name| registry.default_state(name).unwrap());
-            lp.common.lv.world.set(0, 64, 0, lever).unwrap();
-            game.set_test_forced_hit(Some(hit()));
-            assert_eq!(lp.common.pl.selected, 0);
-            let at = |lp: &sunrise_client_gameplay::game::ClientTurn, x| {
-                lp.common.lv.world.block(x, 64, 0)
-            };
-            let count = |lp: &sunrise_client_gameplay::game::ClientTurn, slot: usize| {
-                lp.common.pl.inventory[slot].as_ref().map(|s| s.count)
-            };
-            let swings = lp.common.pl.swings_started;
+    let plan = Predicting::default();
+    with_predicting_game(&plan, |game, lp| {
+        let [stone, lever, planks, air] = states(game);
+        lever_scene(game, lp);
+        assert_eq!(lp.common.pl.selected, 0);
+        let swings = lp.common.pl.swings_started;
 
-            assert!(game.remote_use_item_on(
-                lp,
-                Hand::Main,
-                mod_api::InteractionAttempt::Press,
-                None
-            ));
-            assert_eq!(
-                *mods_log.0.lock().unwrap(),
-                ["right_click_block", "use_item_on", "use_without_item"]
-            );
-            assert_eq!([at(lp, 0), at(lp, 1), at(lp, 2)], [stone; 3]);
-            assert_eq!([count(lp, 0), count(lp, 7)], [Some(5); 2]);
-            assert_eq!(lp.common.pl.swings_started - swings, 1);
+        assert!(click(game, lp));
+        assert_eq!(
+            *plan.log.lock().unwrap(),
+            ["right_click_block", "use_item_on", "use_without_item"]
+        );
+        assert_eq!([at(lp, 0), at(lp, 1), at(lp, 2)], [stone; 3]);
+        assert_eq!([count(lp, 0), count(lp, 7)], [Some(5); 2]);
+        assert_eq!(lp.common.pl.swings_started - swings, 1);
+        let synced = &game.client.remote.as_ref().unwrap().synced;
+        assert_eq!(synced[0], lp.common.pl.inventory[0], "no creative edit");
+        assert_eq!(synced[7], lp.common.pl.inventory[7], "no creative edit");
 
-            // Outside a use prediction the writes are refused.
-            let flags = mod_api::BlockUpdateFlags::NEIGHBORS;
-            assert!(!game.predict_set_block(lp, [3, 64, 0], stone, flags));
-            assert!(!game.predict_set_inventory_slot(lp, 0, None));
-            assert_eq!(at(lp, 3), air);
+        // Outside a use prediction the writes are refused.
+        let flags = mod_api::BlockUpdateFlags::NEIGHBORS;
+        assert!(!game.predict_set_block(lp, [3, 64, 0], stone, flags));
+        assert!(!game.predict_set_inventory_slot(lp, 0, None));
+        assert_eq!(at(lp, 3), air);
 
-            // The server agrees on one write, disagrees on another and says nothing of the third.
-            let sequence = game.client.remote.as_ref().unwrap().sequence;
-            for (pos, state) in [([0, 64, 0], stone), ([2, 64, 0], planks)] {
-                game.handle_packet(
-                    lp,
-                    sunrise_protocol::packets::play::Clientbound::BlockUpdate(
-                        sunrise_protocol::packets::play::BlockUpdate {
-                            pos,
-                            state: state.0 as i32,
-                        },
-                    ),
-                )
-                .unwrap();
+        // The server agrees on one write, disagrees on another and says nothing of the third.
+        let sequence = sequence_of(game);
+        block_update(game, lp, [0, 64, 0], stone);
+        block_update(game, lp, [2, 64, 0], planks);
+        for (ack_of, blocks, stacks) in [
+            (sequence - 1, [stone, stone, stone], [Some(5); 2]),
+            (sequence, [stone, air, planks], [Some(1), None]),
+        ] {
+            ack(game, lp, ack_of);
+            assert_eq!([at(lp, 0), at(lp, 1), at(lp, 2)], blocks, "ack {ack_of}");
+            assert_eq!([count(lp, 0), count(lp, 7)], stacks, "ack {ack_of}");
+        }
+        assert_ne!(at(lp, 0), lever);
+        let synced = &game.client.remote.as_ref().unwrap().synced;
+        assert_eq!(synced[0], lp.common.pl.inventory[0], "no creative edit");
+        assert_eq!(synced[7], lp.common.pl.inventory[7], "no creative edit");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_server_slot_update_ends_the_slot_prediction_and_the_ack_restores_the_rest() {
+    with_predicting_game(&Predicting::default(), |game, lp| {
+        lever_scene(game, lp);
+        lp.common.pl.inventory[7] = Some(ItemStack::new("minecraft:apple", 2));
+        assert!(click(game, lp));
+        assert_eq!([count(lp, 0), count(lp, 7)], [Some(5); 2]);
+
+        // The server ate an apple and says nothing of the stick it was never asked to change.
+        let item = game.to_network(&Some(ItemStack::new("minecraft:apple", 1)));
+        let packet = sunrise_protocol::packets::play::ContainerSetSlot {
+            container: 0,
+            state: 0,
+            slot: 43,
+            item,
+        };
+        let sequence = sequence_of(game);
+        serve(
+            game,
+            lp,
+            sunrise_protocol::packets::play::Clientbound::ContainerSetSlot(packet),
+        );
+        assert_eq!(count(lp, 7), Some(1));
+        ack(game, lp, sequence);
+        assert_eq!(
+            count(lp, 0),
+            Some(1),
+            "a silent server keeps the real stack"
+        );
+        assert_eq!(count(lp, 7), Some(1), "the server's word stands");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_canceled_use_request_settles_its_predictions_at_once() {
+    let plan = Predicting::default();
+    plan.cancel_send
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    with_predicting_game(&plan, |game, lp| {
+        let [stone, lever, _, air] = states(game);
+        lever_scene(game, lp);
+        assert!(click(game, lp));
+        assert_eq!(
+            *plan.log.lock().unwrap(),
+            ["right_click_block", "use_item_on", "use_without_item"]
+        );
+        assert_eq!([at(lp, 0), at(lp, 1), at(lp, 2)], [lever, air, air]);
+        assert_eq!([count(lp, 0), count(lp, 7)], [Some(1), None]);
+
+        // Nothing waits for an ack, so a server update shows at once.
+        block_update(game, lp, [1, 64, 0], stone);
+        assert_eq!(at(lp, 1), stone);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_delayed_use_never_lowers_the_pending_sequence_of_a_cell() {
+    with_predicting_game(&Predicting::default(), |game, lp| {
+        let [stone, _, planks, air] = states(game);
+        let flags = mod_api::BlockUpdateFlags::NEIGHBORS;
+        let pos = [4, 64, 0];
+        for (sequence, state) in [(5, stone), (4, planks)] {
+            let wrote = game.with_use_prediction(lp, sequence, [0, 64, 0], |game, lp| {
+                game.predict_set_block(lp, pos, state, flags)
+            });
+            assert!(wrote);
+        }
+        block_update(game, lp, pos, air);
+        ack(game, lp, 4);
+        assert_eq!(at(lp, 4), planks, "the newer use still waits");
+        ack(game, lp, 5);
+        assert_eq!(at(lp, 4), air);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_cell_that_went_to_another_block_and_back_keeps_its_block_entity() {
+    use sunrise_level::containers::BlockEntity;
+    with_predicting_game(&Predicting::default(), |game, lp| {
+        let [stone, ..] = states(game);
+        let chest = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:chest")
+            .unwrap();
+        let flags = mod_api::BlockUpdateFlags::NEIGHBORS;
+        lp.common.lv.world.set(4, 64, 0, chest).unwrap();
+        let mut slots = vec![None; 27];
+        slots[0] = Some(ItemStack::new("minecraft:apple", 3));
+        let entities = &mut lp.common.lv.world.block_entities;
+        entities.insert((4, 64, 0), BlockEntity::Chest(slots.clone()));
+
+        game.with_use_prediction(lp, 1, [0, 64, 0], |game, lp| {
+            for state in [stone, chest] {
+                assert!(game.predict_set_block(lp, [4, 64, 0], state, flags));
             }
-            for (ack, expected) in [
-                (sequence - 1, [stone, stone, stone]),
-                (sequence, [stone, air, planks]),
-            ] {
-                game.handle_packet(
-                    lp,
-                    sunrise_protocol::packets::play::Clientbound::BlockChangedAck(
-                        sunrise_protocol::packets::play::BlockChangedAck { sequence: ack },
-                    ),
-                )
-                .unwrap();
-                assert_eq!([at(lp, 0), at(lp, 1), at(lp, 2)], expected, "ack {ack}");
-            }
-            // Items are not part of the block prediction: only a slot sync corrects them.
-            assert_eq!(count(lp, 0), Some(5));
         });
+        block_update(game, lp, [4, 64, 0], chest);
+        ack(game, lp, 1);
+        assert_eq!(at(lp, 4), chest);
+        let kept = lp.common.lv.world.block_entities.get(&(4, 64, 0));
+        assert!(matches!(kept, Some(BlockEntity::Chest(found)) if *found == slots));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn an_item_part_after_the_block_sees_the_stack_the_block_part_wrote() {
+    let plan = Predicting::default();
+    plan.pass.store(true, std::sync::atomic::Ordering::SeqCst);
+    with_predicting_game(&plan, |game, lp| {
+        lever_scene(game, lp);
+        click(game, lp);
+        let log = plan.log.lock().unwrap();
+        assert_eq!(log.last(), Some(&"item_after_block"), "{log:?}");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_spectators_click_opens_no_write_scope() {
+    let plan = Predicting::default();
+    with_predicting_game(&plan, |game, lp| {
+        game.set_local_mode(lp, sunrise_command::args::GameMode::Spectator);
+        lever_scene(game, lp);
+        let [_, _, _, air] = states(game);
+        click(game, lp);
+        assert_eq!(*plan.log.lock().unwrap(), ["right_click_block refused"]);
+        assert_eq!(at(lp, 2), air);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_click_outside_the_world_border_predicts_nothing_and_takes_no_sequence() {
+    let plan = Predicting::default();
+    with_predicting_game(&plan, |game, lp| {
+        lever_scene(game, lp);
+        lp.common.lv.border.set_center([1000.0, 1000.0]).unwrap();
+        lp.common.lv.border.set_size(100.0).unwrap();
+        let sequence = sequence_of(game);
+        assert!(click(game, lp));
+        assert!(plan.log.lock().unwrap().is_empty());
+        assert_eq!(sequence_of(game), sequence);
     });
 }

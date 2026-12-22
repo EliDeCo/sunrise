@@ -1,1 +1,8 @@
 sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::client_block_use_writes_are_predicted_and_settled_by_the_ack lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::a_server_slot_update_ends_the_slot_prediction_and_the_ack_restores_the_rest lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::a_canceled_use_request_settles_its_predictions_at_once lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::a_delayed_use_never_lowers_the_pending_sequence_of_a_cell lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::a_cell_that_went_to_another_block_and_back_keeps_its_block_entity lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::an_item_part_after_the_block_sees_the_stack_the_block_part_wrote lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::a_spectators_click_opens_no_write_scope lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::a_click_outside_the_world_border_predicts_nothing_and_takes_no_sequence lib daily resources

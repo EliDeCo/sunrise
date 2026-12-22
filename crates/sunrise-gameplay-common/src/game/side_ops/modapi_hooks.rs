@@ -14,6 +14,7 @@ pub struct UsePrediction {
     pub wrote_click: bool,
     pub wrote_main: bool,
     pub wrote_off: bool,
+    pub dropped: bool,
 }
 
 impl UsePrediction {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::game::client_side::native_net::PlaySend;
 use sunrise_gameplay_common::game::item_abilities::{ItemAbilitiesGameExt1 as _, ability};
 use sunrise_gameplay_common::game::powder_snow::FilledResultGameExt as _;
 
@@ -147,28 +148,33 @@ impl crate::game::ClientGame<'_> {
                     };
                     let before = held.as_ref().map(|s| s.count);
                     let swings = lp.common.pl.swings_started;
-                    let done = game.with_use_prediction(click.sequence, click.hit.pos, |game| {
-                        let answer =
-                            game.remote_item_after_block(lp, &click.hit, click.hand, held.as_ref());
-                        if let Some(remote) = &mut game.client.remote {
-                            remote.use_target = Some(click.hit.pos);
-                        }
-                        if let Some(answer) = answer {
-                            return game.finish_remote_item_on(lp, click.hand, answer);
-                        }
-                        let mut held = held;
-                        game.refresh_predicted_held(lp, click.hand, &mut held);
-                        let stand_fits =
-                            game.remote_armor_stand_fits(lp, &click.hit, held.as_ref());
-                        game.remote_vanilla_item_on(
-                            lp,
-                            &click.hit,
-                            click.hand,
-                            held.as_ref(),
-                            click.sequence,
-                            stand_fits,
-                        )
-                    });
+                    let done =
+                        game.with_use_prediction(lp, click.sequence, click.hit.pos, |game, lp| {
+                            let answer = game.remote_item_after_block(
+                                lp,
+                                &click.hit,
+                                click.hand,
+                                held.as_ref(),
+                            );
+                            if let Some(remote) = &mut game.client.remote {
+                                remote.use_target = Some(click.hit.pos);
+                            }
+                            if let Some(answer) = answer {
+                                return game.finish_remote_item_on(lp, click.hand, answer);
+                            }
+                            let mut held = held;
+                            game.refresh_predicted_held(lp, click.hand, &mut held);
+                            let stand_fits =
+                                game.remote_armor_stand_fits(lp, &click.hit, held.as_ref());
+                            game.remote_vanilla_item_on(
+                                lp,
+                                &click.hit,
+                                click.hand,
+                                held.as_ref(),
+                                click.sequence,
+                                stand_fits,
+                            )
+                        });
                     game.finish_remote_use_block(lp, click.hand, before, swings, done);
                     if done {
                         return;
@@ -462,6 +468,15 @@ impl crate::game::ClientGame<'_> {
         // MultiPlayerGameMode.useItemOn syncs the original slot before prediction.
         // A Part can select a different slot, but not for this request.
         self.remote_send_carried(lp);
+        // A block outside the world border is FAIL before any prediction starts.
+        if !lp
+            .common
+            .lv
+            .border
+            .contains(f64::from(hit.pos[0]), f64::from(hit.pos[2]))
+        {
+            return true;
+        }
         // startPrediction reserves one sequence for the request, even if
         // the client does not apply a prediction.
         let seq = self.next_sequence();
@@ -474,9 +489,19 @@ impl crate::game::ClientGame<'_> {
             world_border: false,
             sequence: seq,
         };
-        self.with_use_prediction(seq, hit.pos, |game| {
+        // A spectator's click opens no write scope: the server only opens menus for it.
+        if self.common.spectator(&lp.common) {
+            return self.perform_use_item_on(lp, hand, attempt, hit, held, packet);
+        }
+        self.with_use_prediction(lp, seq, hit.pos, |game, lp| {
             game.perform_use_item_on(lp, hand, attempt, hit, held, packet)
         })
+    }
+    /// Sends the open use's request; one a mod cancels leaves the use without an ack.
+    fn send_use_item_on(&mut self, lp: &mut crate::game::ClientTurn, packet: play::UseItemOn) {
+        if self.send_play(lp, S::UseItemOn(packet)) == PlaySend::Cancelled {
+            self.mark_use_dropped();
+        }
     }
     /// `MultiPlayerGameMode.performUseItemOn`, inside the request's prediction.
     fn perform_use_item_on(
@@ -545,7 +570,7 @@ impl crate::game::ClientGame<'_> {
             && let Some(stack) = held.as_ref()
         {
             let Ok(answer) = self.item_use_first(lp, &hit, hand, stack) else {
-                self.send(lp, S::UseItemOn(packet));
+                self.send_use_item_on(lp, packet);
                 return true;
             };
             canceled = answer.filter(|answer| *answer != Answer::Pass);
@@ -573,7 +598,7 @@ impl crate::game::ClientGame<'_> {
                     held.as_ref(),
                     UseBranch::ItemOn,
                 ) else {
-                    self.send(lp, S::UseItemOn(packet));
+                    self.send_use_item_on(lp, packet);
                     return true;
                 };
                 answer
@@ -665,7 +690,7 @@ impl crate::game::ClientGame<'_> {
                 held.as_ref(),
                 UseBranch::WithoutItem,
             ) else {
-                self.send(lp, S::UseItemOn(packet));
+                self.send_use_item_on(lp, packet);
                 return true;
             };
             empty_answer = answer;
@@ -721,9 +746,9 @@ impl crate::game::ClientGame<'_> {
                 pending.main = self.common.stack_in(&lp.common, pending.selected).cloned();
                 pending.off = lp.common.pl.offhand.clone();
             }
-            if !self.client_packet_send_canceled(lp, &S::UseItemOn(packet.clone()))
-                && let Some(remote) = &mut self.client.remote
-            {
+            if self.client_packet_send_canceled(lp, &S::UseItemOn(packet.clone())) {
+                self.mark_use_dropped();
+            } else if let Some(remote) = &mut self.client.remote {
                 use sunrise_protocol::buf::Codec;
                 remote.cauldron_receipt = remote.cauldron_receipt.wrapping_add(1);
                 let receipt = remote.cauldron_receipt;
@@ -798,7 +823,7 @@ impl crate::game::ClientGame<'_> {
         // ArmorStandItem.useOn checks the space in startPrediction before
         // the packet goes out (the server may spawn the stand at once).
         let stand_fits = item_used && self.remote_armor_stand_fits(lp, &hit, held.as_ref());
-        self.send(lp, S::UseItemOn(packet));
+        self.send_use_item_on(lp, packet);
         // MultiPlayerGameMode.performUseItemOn: a spectator's use predicts
         // nothing and ends the click (CONSUME, no swing); the server opens
         // the block's menu. A cancelled RightClickBlock answers instead,

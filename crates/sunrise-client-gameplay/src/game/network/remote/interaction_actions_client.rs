@@ -363,6 +363,7 @@ impl crate::game::ClientGame<'_> {
         }
     }
     pub fn remote_handle_input(&mut self, lp: &mut crate::game::ClientTurn) {
+        self.abandon_dropped_uses(lp);
         let Some(r) = self.client.remote.as_mut() else {
             return;
         };
