@@ -22,16 +22,31 @@ pub fn mod_collected(saved: &Tag, state: BlockStateId) -> Option<mod_api::Implic
         return None;
     };
     let id = id.to_string_lossy();
-    let registration = mod_api::__private::block_entity_implicit_hooks(&id)?;
-    let callback = registration.hooks.collect.as_ref()?;
-    let kind = mod_api::__private::block_entity_type_key(&id)?;
-    let state = match state.try_into_api() {
-        Ok(state) => state,
+    match try_mod_collected(&id, data, state) {
+        Ok(output) => output,
         Err(error) => {
-            log::warn!("block entity {id}: invalid state: {error:?}");
-            return None;
+            log::warn!("block entity {id}: collecting implicit components failed: {error}");
+            None
         }
+    }
+}
+
+fn try_mod_collected(
+    id: &str,
+    data: &Compound,
+    state: BlockStateId,
+) -> Result<Option<mod_api::ImplicitComponentOutput>, String> {
+    let Some(registration) = mod_api::__private::block_entity_implicit_hooks(id) else {
+        return Ok(None);
     };
+    let Some(callback) = registration.hooks.collect.as_ref() else {
+        return Ok(None);
+    };
+    let kind = mod_api::__private::block_entity_type_key(id)
+        .ok_or_else(|| "invalid block entity type".to_owned())?;
+    let state = state
+        .try_into_api()
+        .map_err(|error| format!("invalid state: {error:?}"))?;
     let coord = |key| match data.get_str(key) {
         Some(Tag::Int(value)) => *value,
         _ => 0,
@@ -44,12 +59,11 @@ pub fn mod_collected(saved: &Tag, state: BlockStateId) -> Option<mod_api::Implic
     );
     let mut output = mod_api::ImplicitComponentOutput::default();
     registration
-        .owner
+        .collect_owner
         .call("block entity implicit components", "collect", || {
             callback.collect(&event, &mut output)
-        })
-        .ok()?;
-    Some(output)
+        })?;
+    Ok(Some(output))
 }
 
 /// The state to write and the state after the BlockItem's property tag, shared with prediction.
@@ -401,8 +415,14 @@ pub trait BlockItemsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 let id = id.to_string_lossy();
                 let registration = mod_api::__private::block_entity_implicit_hooks(&id)?;
                 let callback = registration.hooks.apply.as_ref()?;
-                let kind = mod_api::__private::block_entity_type_key(&id)?;
-                let level = self.level(lp, lp.common.lv.dim().id())?;
+                let Some(kind) = mod_api::__private::block_entity_type_key(&id) else {
+                    log::warn!("block entity {id} at {pos:?}: invalid block entity type");
+                    return None;
+                };
+                let Some(level) = self.level(lp, lp.common.lv.dim().id()) else {
+                    log::warn!("block entity {id} at {pos:?}: no level to apply components in");
+                    return None;
+                };
                 let state_id = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
                 let state = match state_id.try_into_api() {
                     Ok(state) => state,
@@ -434,13 +454,14 @@ pub trait BlockItemsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 input,
                 data,
             );
-            if registration
-                .owner
-                .call("block entity implicit components", "apply", || {
-                    callback.apply(&host, &mut event)
-                })
-                .is_err()
+            if let Err(error) =
+                registration
+                    .apply_owner
+                    .call("block entity implicit components", "apply", || {
+                        callback.apply(&host, &mut event)
+                    })
             {
+                log::warn!("block entity at {pos:?}: applying implicit components failed: {error}");
                 *event.data = before_data;
                 *event.components = before_input;
             }

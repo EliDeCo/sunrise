@@ -1178,13 +1178,9 @@ pub mod tests {
             .block_entity_type("other:press")
             .build();
         r.mod_id = "other";
-        r.set_block_entity_implicit_hooks(
-            key,
-            mod_vocab::__private::BlockEntityImplicitHooks {
-                remove_keys: vec!["Energy".to_owned()],
-                ..Default::default()
-            },
-        );
+        let mut hooks = mod_vocab::__private::BlockEntityImplicitHooks::default();
+        hooks.remove_keys.push("Energy".to_owned());
+        r.set_block_entity_implicit_hooks(key, hooks);
         assert!(r.refused.iter().any(|msg| msg.contains("owned")));
         assert!(r.block_entity_implicit_hooks.is_empty());
     }
@@ -1363,10 +1359,7 @@ impl BlockEntitiesRegistrar for PartRegistrar {
         if ok {
             self.block_entity_implicit_hooks.insert(
                 id,
-                mod_vocab::__private::RegisteredBlockEntityImplicitHooks {
-                    owner: mod_vocab::__private::game::CallbackOwner::for_mod(self.mod_id),
-                    hooks,
-                },
+                mod_vocab::__private::RegisteredBlockEntityImplicitHooks::new(self.mod_id, hooks),
             );
         }
     }

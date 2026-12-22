@@ -27,4 +27,6 @@ tests = [
   "crates/sunrise-sim/src/block_entity_item.rs::hook_reads_after_merge_and_leaves_unconsumed_components",
   "crates/sunrise-mod-vocab/src/block/block_entity_type.rs::lookup_tracks_queries_and_respects_removals",
   "crates/sunrise-client/src/cut_layout/game/native_hooks/block_entity_tick/tests.rs::implicit_components_place_reload_pick_and_copy",
+  "crates/sunrise-client/src/cut_layout/game/native_hooks/block_entity_tick/tests.rs::implicit_components_meal_inventory_round_trip",
+  "crates/sunrise-client/src/cut_layout/game/native_hooks/block_entity_tick/tests.rs::implicit_components_panic_isolation",
 ]

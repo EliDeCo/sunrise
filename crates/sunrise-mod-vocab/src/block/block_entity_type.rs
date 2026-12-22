@@ -156,6 +156,7 @@ impl std::error::Error for BlockEntityPartError {}
 
 /// Component patch and defaults supplied to an implicit component callback.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ImplicitComponentInput<'a> {
     patch: &'a crate::Compound,
     defaults: Option<&'a crate::Compound>,
@@ -171,7 +172,7 @@ impl<'a> ImplicitComponentInput<'a> {
         }
     }
     /// Inspect the raw item component patch without marking any component as consumed.
-    pub fn patch(&self) -> &crate::Compound {
+    pub fn patch(&self) -> &'a crate::Compound {
         self.patch
     }
     /// Record a query and resolve its value, honoring explicit removals.
@@ -191,6 +192,7 @@ impl<'a> ImplicitComponentInput<'a> {
 }
 
 /// Context for applying item components to block entity data.
+#[non_exhaustive]
 pub struct ApplyImplicitComponentsEvent<'e, 'a> {
     /// Item identifier being placed.
     pub item: &'e str,
@@ -226,6 +228,7 @@ impl<'e, 'a> ApplyImplicitComponentsEvent<'e, 'a> {
     }
 }
 /// Context for collecting item components from block entity data.
+#[non_exhaustive]
 pub struct CollectImplicitComponentsEvent<'e> {
     /// Block position.
     pub pos: [i32; 3],
@@ -254,17 +257,26 @@ impl<'e> CollectImplicitComponentsEvent<'e> {
 }
 /// Ordered component changes produced by a collection callback.
 #[derive(Default)]
+#[non_exhaustive]
 pub struct ImplicitComponentOutput {
     entries: Vec<(String, Option<crate::Tag>)>,
 }
 impl ImplicitComponentOutput {
     /// Add a component value to the output.
     pub fn set(&mut self, id: &str, value: crate::Tag) {
-        self.entries.push((id.to_owned(), Some(value)));
+        self.push(id, Some(value));
     }
     /// Add a component removal to the output.
     pub fn remove(&mut self, id: &str) {
-        self.entries.push((id.to_owned(), None));
+        self.push(id, None);
+    }
+    fn push(&mut self, id: &str, value: Option<crate::Tag>) {
+        if id == "minecraft:block_entity_data" || crate::Identifier::parse_namespaced(id).is_none()
+        {
+            log::warn!("implicit component output: invalid component id {id:?}; dropped");
+            return;
+        }
+        self.entries.push((id.to_owned(), value));
     }
     /// Return the ordered component changes.
     pub fn entries(&self) -> &[(String, Option<crate::Tag>)] {
@@ -440,6 +452,44 @@ mod implicit_component_tests {
         assert_eq!(
             input.into_consumed(),
             vec!["example:a", "example:b", "missing"]
+        );
+    }
+
+    #[test]
+    fn patch_can_be_iterated_while_getting() {
+        let mut patch = crate::Compound::new();
+        patch.insert("example:a".into(), crate::Tag::Int(1));
+        patch.insert("example:b".into(), crate::Tag::Int(2));
+        let mut input = ImplicitComponentInput::new(&patch, None);
+        for (key, value) in input.patch().iter() {
+            assert_eq!(input.get(&key.to_string_lossy()), Some(value));
+        }
+        assert_eq!(input.into_consumed().len(), 2);
+    }
+
+    #[test]
+    fn output_keeps_namespaced_ids_and_drops_invalid_ones() {
+        let mut output = ImplicitComponentOutput::default();
+        for id in [
+            "bare",
+            "!example:a",
+            "minecraft:block_entity_data",
+            ":a",
+            "example:",
+            "Example:a",
+        ] {
+            output.set(id, crate::Tag::Int(1));
+            output.remove(id);
+        }
+        assert!(output.entries().is_empty());
+        output.set("example:a", crate::Tag::Int(1));
+        output.remove("minecraft:custom_name");
+        assert_eq!(
+            output.entries(),
+            [
+                ("example:a".to_owned(), Some(crate::Tag::Int(1))),
+                ("minecraft:custom_name".to_owned(), None),
+            ]
         );
     }
 }

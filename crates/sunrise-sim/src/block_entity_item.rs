@@ -445,7 +445,9 @@ pub fn pick_with_hooks(
 ) -> Compound {
     let id = block_entity_nbt::id(saved).unwrap_or_default();
     let hooks = mod_api::__private::block_entity_implicit_hooks(&id);
+    // A failed collect (registered, no output) keeps its keys in the item's data.
     let remove_keys = hooks
+        .filter(|h| h.hooks.collect.is_none() || output.is_some())
         .map(|h| h.hooks.remove_keys.as_slice())
         .unwrap_or_default();
     pick_with_inner(saved, &id, mod_mapping(&id), defaults, output, remove_keys)
@@ -487,20 +489,6 @@ fn pick_with_inner(
     // no change.
     let mut collected = collected_with(saved, id, mapped);
     merge_hook_output(&mut collected, output);
-    if let Some(output) = output {
-        for (key, value) in output.entries() {
-            if value.is_none()
-                && collected.get_str(key).is_none()
-                && (defaults.and_then(|d| d.get_str(key)).is_some()
-                    || default_of(key, mapped, defaults).is_some())
-            {
-                patch.insert(
-                    format!("!{key}").as_str().into(),
-                    Tag::Compound(Compound::new()),
-                );
-            }
-        }
-    }
     for (component, value) in collected {
         if defaults
             .and_then(|d| d.get(&component))
@@ -794,7 +782,8 @@ mod tests {
         let defaults = patch(r#"{"example:a":3,"example:b":2}"#);
         let picked = pick_with_hooks(&saved, Some(&defaults), Some(&output));
         assert_eq!(picked.get_str("example:a"), None);
-        assert!(picked.get_str("!example:b").is_some());
+        assert!(picked.get_str("!example:b").is_none());
+        assert_eq!(picked.get_str("example:b"), None);
     }
 
     #[test]

@@ -328,15 +328,24 @@ let cell = r.block_entity_type("cell")
   `on_placed`. A predicting client applies only the simple mappings.
   `event.components.get(id)` reads the item's component patch, falling back to the item
   prototype's default unless the patch removes it (`!<id>`). Every queried ID counts as consumed,
-  found or not, and is left out of the block entity's `components` patch. `event.data` is the mod
-  payload to edit; the engine's `id`, `x`, `y` and `z` cannot be changed. A panic discards that
-  call's edits and queries.
+  found or not, and is left out of the block entity's `components` patch.
+  `event.components.patch()` is a read-only view of the raw patch that marks nothing as consumed
+  and can be iterated while calling `get`. `event.data` is the mod payload to edit; the engine's
+  `id`, `x`, `y` and `z` cannot be changed. A panic discards that call's edits and queries.
 - **Collect** runs on every path that collects a block entity's components, and reads only its
   saved data. `output.set(id, value)` overrides a collected component and `output.remove(id)`
-  drops it. On a picked item, a value equal to the prototype default is omitted, and removing a
-  component that has a default adds `!<id>`. A panic discards that call's output.
+  drops it. On a picked item, a value equal to the prototype default is omitted. `remove` never
+  adds `!<id>`, so the prototype's default stays on the item. Both methods need a namespaced ID
+  other than `minecraft:block_entity_data`. The game logs a warning and drops invalid IDs.
+  A panic discards that call's output.
 - **`remove_components_from_tag`** lists extra NBT keys that Ctrl + Pick Block strips from
-  `minecraft:block_entity_data`. It is empty by default; mapped keys are stripped either way.
+  `minecraft:block_entity_data`. The list is empty by default. Mapped keys are always stripped.
+  When a declared collect callback fails or is disabled, these extra keys stay in the data.
+
+A panic in either callback disables only that callback for the rest of the session.
+
+Block behavior predicates read the block entity's saved NBT without running
+`block_entity_save_additional`, so live state that only that hook serializes is not visible to them.
 
 ### Reading data loaded by the server
 

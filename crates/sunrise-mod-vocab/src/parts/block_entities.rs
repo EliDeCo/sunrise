@@ -94,6 +94,7 @@ pub fn block_entity_implicit_components(id: &str) -> &'static [(String, String)]
 
 #[derive(Clone, Default)]
 /// Callbacks and component keys installed for one block entity type.
+#[non_exhaustive]
 pub struct BlockEntityImplicitHooks {
     /// Converts selected item components into block entity data during placement.
     pub apply: Option<Arc<dyn crate::ApplyImplicitComponents>>,
@@ -104,13 +105,28 @@ pub struct BlockEntityImplicitHooks {
 }
 
 /// Implicit component hooks paired with the mod that registered them.
+#[non_exhaustive]
 pub struct RegisteredBlockEntityImplicitHooks {
-    /// Owner used to contain callback panics and report callback failures.
-    pub owner: crate::callback_owner::CallbackOwner,
+    /// Owner that contains apply callback panics and reports its failures, independently of collect.
+    pub apply_owner: crate::callback_owner::CallbackOwner,
+    /// Owner that contains collect callback panics and reports its failures, independently of apply.
+    pub collect_owner: crate::callback_owner::CallbackOwner,
     /// Installed apply, collect, and removal configuration.
     pub hooks: BlockEntityImplicitHooks,
 }
 
+impl RegisteredBlockEntityImplicitHooks {
+    /// Bind each callback independently so a panic only disables the failing callback.
+    pub fn new(mod_id: &'static str, hooks: BlockEntityImplicitHooks) -> Self {
+        Self {
+            apply_owner: crate::callback_owner::CallbackOwner::for_mod(mod_id),
+            collect_owner: crate::callback_owner::CallbackOwner::for_mod(mod_id),
+            hooks,
+        }
+    }
+}
+
+// hidden: the engine reads installed hooks, while mods declare them on the type builder.
 /// Return the implicit component hooks registered for a block entity type ID.
 #[doc(hidden)]
 pub fn block_entity_implicit_hooks(

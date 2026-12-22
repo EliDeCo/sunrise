@@ -923,7 +923,6 @@ fn decode_column(
                         be.1,
                         crate::containers::BlockEntity::Banner(_)
                             | crate::containers::BlockEntity::Sign(_)
-                            | crate::containers::BlockEntity::Mod(_)
                     ) {
                         text(e.get("CustomName")).map(|name| string(&name))
                     } else {
