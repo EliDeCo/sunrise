@@ -1,4 +1,4 @@
-pub(in crate::game) use super::prediction_state::{DataSnapshot, Prediction, RemovedEntity};
+pub(in crate::game) use super::prediction_state::{Prediction, RemovedEntity};
 use super::*;
 use crate::game::native_connection_groups::{GroupUpdates, ReceivedGroup, check_group_updates};
 use sunrise_core::position::BlockPos;
@@ -211,8 +211,6 @@ impl crate::game::ClientGame<'_> {
                     group: None,
                     writes: Vec::new(),
                     entity_data: Vec::new(),
-                    data_before: Vec::new(),
-                    data_writes: Vec::new(),
                 });
             match p.writes.iter_mut().find(|w| w.0 == seq) {
                 Some(write) => write.1 = state,
@@ -227,94 +225,6 @@ impl crate::game::ClientGame<'_> {
             }
         }
         self.write_client_block(lp, pos, state, None)
-    }
-
-    pub(in crate::game) fn predict_block_entity_data(
-        &mut self,
-        lp: &mut crate::game::ClientTurn,
-        pos: [i32; 3],
-        data: &mod_api::Compound,
-        sequence: i32,
-    ) -> bool {
-        let key = (pos[0], pos[1], pos[2]);
-        let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get(&key) else {
-            return false;
-        };
-        let tag = sunrise_core::nbt::Tag::Compound(
-            sunrise_gameplay_common::game::native_block_entity_read::mod_payload(data.clone()),
-        );
-        if sunrise_game_data::nbt_path::too_deep(&tag, 0) {
-            return false;
-        }
-        let sunrise_core::nbt::Tag::Compound(data) = tag else {
-            unreachable!()
-        };
-        if entity.nbt == data
-            && self
-                .client
-                .remote
-                .as_ref()
-                .and_then(|r| r.predictions.get(&pos))
-                .is_none_or(|p| p.data_writes.is_empty())
-        {
-            return false;
-        }
-        let identity = entity.revision().identity();
-        let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
-        let player_pos = self.player_position(lp);
-        let Some(remote) = self.client.remote.as_mut() else {
-            return false;
-        };
-        let prediction = remote.predictions.entry(pos).or_insert(Prediction {
-            sequence,
-            state,
-            player_pos,
-            removed_entity: None,
-            group: None,
-            writes: Vec::new(),
-            entity_data: Vec::new(),
-            data_before: Vec::new(),
-            data_writes: Vec::new(),
-        });
-        prediction.sequence = prediction.sequence.max(sequence);
-        if !prediction
-            .data_before
-            .iter()
-            .any(|d| d.identity == identity)
-        {
-            prediction.data_before.push(DataSnapshot {
-                id: entity.id().to_owned(),
-                identity,
-                data: entity.nbt.clone(),
-            });
-        }
-        let write = DataSnapshot {
-            id: entity.id().to_owned(),
-            identity,
-            data: data.clone(),
-        };
-        match prediction
-            .data_writes
-            .iter_mut()
-            .find(|w| w.0 == sequence && w.1.identity == identity)
-        {
-            Some(existing) => existing.1 = write,
-            None => {
-                prediction.data_writes.push((sequence, write));
-                prediction.data_writes.sort_by_key(|w| w.0);
-            }
-        }
-        if prediction
-            .data_writes
-            .iter()
-            .rfind(|w| w.1.identity == identity)
-            .is_some_and(|w| w.0 == sequence)
-            && let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get_mut(&key)
-        {
-            entity.nbt = data;
-            self.invalidate_predicted_entity_render(lp, pos);
-        }
-        true
     }
 
     /// ClientLevel.setServerVerifiedBlockState: a predicted block keeps its on-screen
@@ -378,7 +288,6 @@ impl crate::game::ClientGame<'_> {
             .collect();
         for p in r.predictions.values_mut() {
             p.writes.retain(|w| w.0 > sequence);
-            p.data_writes.retain(|w| w.0 > sequence);
         }
         self.settle_cells(lp, sequence, settled)
     }
@@ -393,81 +302,29 @@ impl crate::game::ClientGame<'_> {
             return Ok(());
         };
         let (mut emptied, mut reshown) = (Vec::new(), Vec::new());
-        let mut restore_data = Vec::new();
         for (&pos, p) in &mut r.predictions {
-            let at = p.writes.iter().position(|w| w.0 == sequence);
-            let data_at = p.data_writes.iter().position(|w| w.0 == sequence);
-            if at.is_none() && data_at.is_none() {
+            let Some(at) = p.writes.iter().position(|w| w.0 == sequence) else {
                 continue;
-            }
-            let was_shown = at.is_some_and(|at| at + 1 == p.writes.len());
-            if let Some(at) = at {
-                p.writes.remove(at);
-            }
-            if data_at.is_some() {
-                p.data_writes.retain(|w| w.0 != sequence);
-            }
-            let top = p
-                .writes
-                .last()
-                .map(|w| w.0)
-                .into_iter()
-                .chain(p.data_writes.last().map(|w| w.0))
-                .max();
-            if let Some(top) = top {
-                p.sequence = top;
-                if was_shown {
-                    let state = p.writes.last().map_or(p.state, |w| w.1);
-                    let restored = if p.removed_entity.as_ref().is_some_and(|e| {
-                        self.common.res.facts().get(e.state).name
-                            == self.common.res.facts().get(state).name
-                    }) {
-                        p.removed_entity.take()
-                    } else {
-                        None
-                    };
-                    reshown.push((pos, state, restored));
+            };
+            let was_shown = at + 1 == p.writes.len();
+            p.writes.remove(at);
+            match p.writes.last() {
+                None => emptied.push(pos),
+                Some(&(top, state)) => {
+                    p.sequence = top;
+                    if was_shown {
+                        reshown.push((pos, state));
+                    }
                 }
-                if data_at.is_some() || was_shown {
-                    restore_data.push(pos);
-                }
-            } else {
-                emptied.push(pos);
             }
         }
         let settled: Vec<_> = emptied
             .into_iter()
             .filter_map(|pos| r.predictions.remove_entry(&pos))
             .collect();
-        for (pos, state, restored) in reshown {
-            let previous = self.write_client_block(lp, pos, state, restored);
+        for (pos, state) in reshown {
+            let previous = self.write_client_block(lp, pos, state, None);
             self.finish_client_block_write(lp, pos, previous, state, true);
-        }
-        for pos in restore_data {
-            if let Some(BlockEntity::Mod(entity)) = lp
-                .common
-                .lv
-                .world
-                .block_entities
-                .get_mut(&(pos[0], pos[1], pos[2]))
-                && let Some(p) = self
-                    .client
-                    .remote
-                    .as_ref()
-                    .and_then(|r| r.predictions.get(&pos))
-                && let Some(data) = p
-                    .data_writes
-                    .iter()
-                    .rev()
-                    .map(|w| &w.1)
-                    .chain(&p.data_before)
-                    .find(|d| d.identity == entity.revision().identity())
-                && data.id == entity.id()
-                && data.identity == entity.revision().identity()
-            {
-                entity.nbt = data.data.clone();
-                self.invalidate_predicted_entity_render(lp, pos);
-            }
         }
         self.settle_cells(lp, sequence, settled)
     }
@@ -507,18 +364,6 @@ impl crate::game::ClientGame<'_> {
                 .flatten();
             if let Some(group) = prediction.group {
                 group.apply(&mut lp.common.lv.world, pos);
-            }
-            if let Some(BlockEntity::Mod(entity)) =
-                lp.common.lv.world.block_entities.get_mut(&(x, y, z))
-                && let Some(data) = prediction
-                    .data_before
-                    .into_iter()
-                    .find(|d| d.identity == entity.revision().identity())
-                && entity.id() == data.id
-                && entity.revision().identity() == data.identity
-            {
-                entity.nbt = data.data;
-                self.invalidate_predicted_entity_render(lp, pos);
             }
             for (kind, source, tag) in prediction.entity_data {
                 self.remote_block_entity_data(lp, pos, kind, source, &tag);
@@ -580,21 +425,6 @@ impl crate::game::ClientGame<'_> {
             self.sync_block_entity(lp, (x, y, z), Some(previous), state);
         }
         Some(previous)
-    }
-
-    pub(in crate::game) fn invalidate_predicted_entity_render(
-        &mut self,
-        lp: &mut crate::game::ClientTurn,
-        pos: [i32; 3],
-    ) {
-        let [x, y, z] = pos;
-        if let Some(chunk) = lp.common.lv.world.chunks.get(&(x >> 4, z >> 4)) {
-            let (min_y, sections) = (chunk.min_y(), chunk.sections.len() as i32);
-            lp.common
-                .lv
-                .world
-                .mark_remesh_at(x, y, z, min_y, sections, true);
-        }
     }
 
     pub(in crate::game) fn finish_client_block_write(

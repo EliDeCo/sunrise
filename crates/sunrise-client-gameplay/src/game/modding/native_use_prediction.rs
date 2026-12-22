@@ -123,21 +123,39 @@ impl ClientGame<'_> {
         true
     }
 
-    /// Predict a loaded mod block entity's payload until the server acknowledges this use.
+    /// A block acknowledgement only reconciles state. A resident entity keeps
+    /// these fields until another local write or a server data update changes them.
     pub fn predict_set_block_entity_data(
         &mut self,
         lp: &mut crate::game::ClientTurn,
         pos: [i32; 3],
         data: &Compound,
     ) -> bool {
-        let Some(open) = self.use_prediction() else {
-            return false;
-        };
+        use sunrise_core::nbt::Tag;
+        use sunrise_gameplay_common::game::native_block_entity_read::mod_payload;
+        use sunrise_level::containers::BlockEntity;
+
         let [x, y, z] = pos;
-        if !lp.common.lv.world.is_loaded_at(x, y, z) {
+        if self.use_prediction().is_none() || !lp.common.lv.world.is_loaded_at(x, y, z) {
             return false;
         }
-        self.predict_block_entity_data(lp, pos, data, open.sequence)
+        let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get_mut(&(x, y, z))
+        else {
+            return false;
+        };
+        let tag = Tag::Compound(mod_payload(data.clone()));
+        if sunrise_game_data::nbt_path::too_deep(&tag, 0) {
+            return false;
+        }
+        let Tag::Compound(data) = tag else {
+            unreachable!()
+        };
+        if entity.nbt == data {
+            return false;
+        }
+        entity.nbt = data;
+        self.invalidate_mod_entity_render(lp, pos);
+        true
     }
 
     /// `Inventory.setItem` while predicting: the slot keeps the write until the server's slot sync.

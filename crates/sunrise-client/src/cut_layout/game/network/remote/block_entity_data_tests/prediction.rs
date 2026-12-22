@@ -94,17 +94,17 @@ fn predicted_entity_data_shows_at_once_on_the_same_entity() {
         game.with_use_prediction(lp, 1, [0, 64, 0], |game, lp| {
             assert!(game.predict_set_block_entity_data(lp, [1, 64, 1], &count_data(5)));
             assert_eq!(mod_nbt!(lp).get_str("count"), Some(&Tag::Int(5)));
+            assert!(seen.lock().unwrap().is_empty());
         });
         assert_eq!(lp.common.lv.world.block_entities.generation(&key), identity);
-        assert_eq!(seen.lock().unwrap().len(), 0, "no ack yet, no notice");
     });
 }
 
 #[test]
 #[ignore = "daily"]
-fn predicted_entity_data_is_kept_for_the_accepted_ack() {
+fn server_data_in_a_prediction_merges_at_once_and_stays_after_the_accepted_ack() {
     if run_fresh_cases(
-        "cut_layout::game::remote::block_entity_data_tests::prediction::predicted_entity_data_is_kept_for_the_accepted_ack",
+        "cut_layout::game::remote::block_entity_data_tests::prediction::server_data_in_a_prediction_merges_at_once_and_stays_after_the_accepted_ack",
         "SUNRISE_BE_DATA_ACCEPTED_CHILD",
         &["accepted"],
     ) {
@@ -117,7 +117,6 @@ fn predicted_entity_data_is_kept_for_the_accepted_ack() {
         let identity = lp.common.lv.world.block_entities.generation(&key);
         game.with_use_prediction(lp, 1, [0, 64, 0], |game, lp| {
             assert!(game.predict_set_block_entity_data(lp, [1, 64, 1], &count_data(5)));
-            // The server's update before its ack waits for the ack.
             game.remote_block_entity_data(
                 lp,
                 [1, 64, 1],
@@ -125,7 +124,8 @@ fn predicted_entity_data_is_kept_for_the_accepted_ack() {
                 UpdatePacket,
                 &Tag::Compound(count_data(9)),
             );
-            assert_eq!(mod_nbt!(lp).get_str("count"), Some(&Tag::Int(5)));
+            assert_eq!(mod_nbt!(lp).get_str("count"), Some(&Tag::Int(9)));
+            assert_eq!(seen.lock().unwrap().len(), 1, "the packet notifies at once");
         });
         game.handle_packet(
             lp,
@@ -134,23 +134,19 @@ fn predicted_entity_data_is_kept_for_the_accepted_ack() {
         .unwrap();
         let nbt = mod_nbt!(lp);
         assert_eq!(nbt.get_str("count"), Some(&Tag::Int(9)));
-        assert_eq!(nbt.get_str("name"), Some(&Tag::String("a".into())));
+        assert_eq!(nbt.get_str("name"), None);
         assert_eq!(lp.common.lv.world.block_entities.generation(&key), identity);
-        assert_eq!(
-            seen.lock().unwrap().len(),
-            1,
-            "the kept update notifies at the ack"
-        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "the ack adds no notice");
     });
 }
 
 #[test]
 #[ignore = "daily"]
-fn an_unacknowledged_predicted_entity_data_rolls_back_exactly() {
+fn predicted_entity_data_survives_an_ack_without_a_server_update() {
     if run_fresh_cases(
-        "cut_layout::game::remote::block_entity_data_tests::prediction::an_unacknowledged_predicted_entity_data_rolls_back_exactly",
-        "SUNRISE_BE_DATA_ROLLBACK_CHILD",
-        &["rollback"],
+        "cut_layout::game::remote::block_entity_data_tests::prediction::predicted_entity_data_survives_an_ack_without_a_server_update",
+        "SUNRISE_BE_DATA_STAYS_CHILD",
+        &["stays"],
     ) {
         return;
     }
@@ -158,32 +154,29 @@ fn an_unacknowledged_predicted_entity_data_rolls_back_exactly() {
         use sunrise_protocol::packets::play::{BlockChangedAck, Clientbound};
         let key = (1, 64, 1);
         let identity = lp.common.lv.world.block_entities.generation(&key);
-        let before = mod_nbt!(lp);
         game.with_use_prediction(lp, 1, [0, 64, 0], |game, lp| {
             assert!(game.predict_set_block_entity_data(lp, [1, 64, 1], &count_data(5)));
         });
         assert_eq!(mod_nbt!(lp).get_str("count"), Some(&Tag::Int(5)));
-        // Only the ack settles the use: no server data came, so the entity goes back exactly.
+        // No server data came, and the ack settles the use: the predicted write stays.
         game.handle_packet(
             lp,
             Clientbound::BlockChangedAck(BlockChangedAck { sequence: 1 }),
         )
         .unwrap();
-        assert_eq!(mod_nbt!(lp), before);
+        let nbt = mod_nbt!(lp);
+        assert_eq!(nbt.get_str("count"), Some(&Tag::Int(5)));
+        assert_eq!(nbt.get_str("name"), None);
         assert_eq!(lp.common.lv.world.block_entities.generation(&key), identity);
-        assert_eq!(
-            seen.lock().unwrap().len(),
-            0,
-            "a rolled-back write notifies nothing"
-        );
+        assert!(seen.lock().unwrap().is_empty());
     });
 }
 
 #[test]
 #[ignore = "daily"]
-fn overlapping_uses_keep_the_newest_write_until_its_ack_then_roll_back_exactly() {
+fn overlapping_uses_keep_the_newest_write_through_both_acks() {
     if run_fresh_cases(
-        "cut_layout::game::remote::block_entity_data_tests::prediction::overlapping_uses_keep_the_newest_write_until_its_ack_then_roll_back_exactly",
+        "cut_layout::game::remote::block_entity_data_tests::prediction::overlapping_uses_keep_the_newest_write_through_both_acks",
         "SUNRISE_BE_DATA_OVERLAP_CHILD",
         &["overlap"],
     ) {
@@ -191,13 +184,15 @@ fn overlapping_uses_keep_the_newest_write_until_its_ack_then_roll_back_exactly()
     }
     with_predicted_counter!(seen, |game, lp| {
         use sunrise_protocol::packets::play::{BlockChangedAck, Clientbound};
-        let before = mod_nbt!(lp);
+        let key = (1, 64, 1);
+        let identity = lp.common.lv.world.block_entities.generation(&key);
         game.with_use_prediction(lp, 1, [0, 64, 0], |game, lp| {
             assert!(game.predict_set_block_entity_data(lp, [1, 64, 1], &count_data(5)));
         });
         game.with_use_prediction(lp, 2, [0, 64, 0], |game, lp| {
             assert!(game.predict_set_block_entity_data(lp, [1, 64, 1], &count_data(7)));
         });
+        assert_eq!(mod_nbt!(lp).get_str("count"), Some(&Tag::Int(7)));
         game.handle_packet(
             lp,
             Clientbound::BlockChangedAck(BlockChangedAck { sequence: 1 }),
@@ -209,20 +204,18 @@ fn overlapping_uses_keep_the_newest_write_until_its_ack_then_roll_back_exactly()
             Clientbound::BlockChangedAck(BlockChangedAck { sequence: 2 }),
         )
         .unwrap();
-        assert_eq!(mod_nbt!(lp), before);
-        assert_eq!(
-            seen.lock().unwrap().len(),
-            0,
-            "rolled-back writes notify nothing"
-        );
+        assert_eq!(mod_nbt!(lp).get_str("count"), Some(&Tag::Int(7)));
+        assert_eq!(mod_nbt!(lp).get_str("name"), None);
+        assert_eq!(lp.common.lv.world.block_entities.generation(&key), identity);
+        assert!(seen.lock().unwrap().is_empty());
     });
 }
 
 #[test]
 #[ignore = "daily"]
-fn several_packets_in_one_prediction_keep_the_last_write_and_apply_in_order_on_the_ack() {
+fn several_packets_in_one_prediction_merge_in_order_at_once_and_stay_after_the_ack() {
     if run_fresh_cases(
-        "cut_layout::game::remote::block_entity_data_tests::prediction::several_packets_in_one_prediction_keep_the_last_write_and_apply_in_order_on_the_ack",
+        "cut_layout::game::remote::block_entity_data_tests::prediction::several_packets_in_one_prediction_merge_in_order_at_once_and_stay_after_the_ack",
         "SUNRISE_BE_DATA_PACKETS_CHILD",
         &["packets"],
     ) {
@@ -249,6 +242,7 @@ fn several_packets_in_one_prediction_keep_the_last_write_and_apply_in_order_on_t
                 UpdatePacket,
                 &Tag::Compound(count_data(11)),
             );
+            assert_eq!(mod_nbt!(lp).get_str("count"), Some(&Tag::Int(11)));
         });
         game.handle_packet(
             lp,
@@ -257,11 +251,17 @@ fn several_packets_in_one_prediction_keep_the_last_write_and_apply_in_order_on_t
         .unwrap();
         let nbt = mod_nbt!(lp);
         assert_eq!(nbt.get_str("count"), Some(&Tag::Int(11)));
-        assert_eq!(nbt.get_str("name"), Some(&Tag::String("a".into())));
+        assert_eq!(nbt.get_str("name"), None);
+        let counts: Vec<Option<Tag>> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|record| record.3.get_str("count").cloned())
+            .collect();
         assert_eq!(
-            seen.lock().unwrap().len(),
-            2,
-            "each kept packet notifies once"
+            counts,
+            vec![Some(Tag::Int(9)), Some(Tag::Int(11)),],
+            "each server packet notifies once in order"
         );
     });
 }

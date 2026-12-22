@@ -17,15 +17,6 @@ pub(in crate::game) struct Prediction {
     pub(in crate::game) writes: Vec<(i32, BlockStateId)>,
     /// The server's block entity data for the state it holds here, applied when the cell settles.
     pub(in crate::game) entity_data: Vec<(i32, mod_api::BlockEntityDataSource, Tag)>,
-    pub(in crate::game) data_before: Vec<DataSnapshot>,
-    pub(in crate::game) data_writes: Vec<(i32, DataSnapshot)>,
-}
-
-#[derive(Clone)]
-pub(in crate::game) struct DataSnapshot {
-    pub(in crate::game) id: String,
-    pub(in crate::game) identity: u64,
-    pub(in crate::game) data: sunrise_core::nbt::Compound,
 }
 
 /// A predicted write displaced this entity. The server need not resend its payload
