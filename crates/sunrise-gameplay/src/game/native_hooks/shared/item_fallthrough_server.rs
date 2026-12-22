@@ -11,9 +11,7 @@ impl crate::game::ServerGame<'_> {
             return None;
         }
         if let Some(answer) = self.right_click_item(lp, self.common.hand, stack) {
-            if answer == mod_api::InteractionResult::SuccessServer {
-                self.swing_arm(lp);
-            }
+            self.swing_for_result(lp, answer);
             return Some(answer.consumes_action());
         }
         self.use_item_in_hand(lp, stack)
@@ -41,8 +39,6 @@ impl crate::game::ServerGame<'_> {
         self.use_hand(lp, None)
     }
 }
-
-use sunrise_gameplay_common::game::side_ops::presentation::PresentationSideGameExt as _;
 
 use sunrise_gameplay_common::game::native_hooks::item_fallthrough::ItemFallthroughGameExt1 as _;
 

@@ -68,7 +68,7 @@ fn item_part_results_control_real_server_and_client_use() {
         let client = S::IS_CLIENT;
         for (answer, handled, using, swing) in [
             (Answer::Consume, true, false, false),
-            (Answer::Success, true, false, client),
+            (Answer::Success, true, false, true),
             (Answer::SuccessServer, true, false, !client),
             (Answer::Fail, false, false, false),
             (Answer::Pass, true, true, false),

@@ -33,16 +33,19 @@ impl ServerGame<'_> {
         }
         true
     }
-    /// `swing_arm` for a use whose result is `SwingSource.PREDICTED`: the
-    /// player's client swings by itself, so a server keeps it to the others.
-    pub(in crate::game::server_side) fn swing_arm_predicted(
+    /// A swing the clicker's client makes itself, so it goes to the others only.
+    pub(in crate::game) fn note_predicted_swing(&mut self) {
+        self.server.predicted_swings += 1;
+    }
+    /// A vanilla use the client predicts for its main hand only.
+    pub(in crate::game::server_side) fn swing_arm_predicted_main(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
     ) {
-        let before = lp.common.pl.swings_started;
-        self.swing_arm(lp);
-        if lp.common.pl.swings_started != before {
-            self.server.predicted_swings += 1;
+        if self.common.hand == Hand::Main {
+            self.swing_arm_predicted(lp);
+        } else {
+            self.swing_arm(lp);
         }
     }
     #[inline(always)]

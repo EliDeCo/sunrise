@@ -7,13 +7,22 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
     ) -> Result<sunrise_sim::cauldron::Outcome> {
+        Ok(self.use_cauldron(lp, pos)?.0)
+    }
+
+    /// `use_on_cauldron` and whether a mod's handler answered, which the client never predicts.
+    pub(in crate::game) fn use_cauldron(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+    ) -> Result<(sunrise_sim::cauldron::Outcome, bool)> {
         use sunrise_sim::cauldron::{self, Outcome};
         let registry = self.common.pack.assets.registry;
         let Some((state, under_water)) = self.common.cauldron_at(&lp.common, pos) else {
-            return Ok(Outcome::Pass);
+            return Ok((Outcome::Pass, false));
         };
         let Some(held) = self.common.held(&lp.common) else {
-            return Ok(Outcome::Pass);
+            return Ok((Outcome::Pass, false));
         };
         let removes_dye = cauldron::removes_dye(self.items(), &held.item);
         // `Stats.ITEM_USED.get(itemInHand.getItem())`: the item the hand held
@@ -25,13 +34,13 @@ impl crate::game::ServerGame<'_> {
             items.item_in_tag(tag, &held.item)
         });
         if let Some(cauldron::interactions::Entry::Mod(callback)) = &entry {
-            return Ok(self.use_mod_cauldron(lp, pos, under_water, callback));
+            return Ok((self.use_mod_cauldron(lp, pos, under_water, callback), true));
         }
 
         let slot = self.common.held_slot(&lp.common);
         let player = self.native_acting_id(lp);
         let Some((record, _)) = self.acting_record(lp) else {
-            return Ok(Outcome::Pass);
+            return Ok((Outcome::Pass, false));
         };
         if self.common.transactions.is_empty() {
             use sunrise_gameplay_common::game::transactions::DeferredEffect;
@@ -45,7 +54,7 @@ impl crate::game::ServerGame<'_> {
             let result =
                 cauldron::interact_selected(&state, under_water, entry.as_ref(), &mut hand);
             if result.outcome == Outcome::Pass {
-                return Ok(Outcome::Pass);
+                return Ok((Outcome::Pass, false));
             }
             if let Some(stat) = result.stat {
                 self.defer_effect(
@@ -92,7 +101,7 @@ impl crate::game::ServerGame<'_> {
             if let Some(event) = result.fluid_event {
                 self.post_block_game_event(lp, event, pos, None, None);
             }
-            return Ok(result.outcome);
+            return Ok((result.outcome, false));
         }
         let outcome = self.storage_transaction(lp, |game, lp, _| {
             use sunrise_gameplay_common::game::transactions::DeferredEffect;
@@ -157,7 +166,7 @@ impl crate::game::ServerGame<'_> {
             }
             Ok(result.outcome)
         });
-        Ok(outcome.unwrap_or(Outcome::Pass))
+        Ok((outcome.unwrap_or(Outcome::Pass), false))
     }
 }
 
