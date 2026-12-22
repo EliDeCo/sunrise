@@ -25,6 +25,12 @@ fn put_path(map: &mut Compound, path: &[String], value: Tag) -> Result<(), Tag> 
         return Err(value);
     };
     if rest.is_empty() {
+        if map
+            .get_str(first)
+            .is_some_and(|existing| !matches!(existing, Tag::List(_)))
+        {
+            return Err(value);
+        }
         map.insert(first.as_str().into(), value);
         return Ok(());
     }
@@ -40,7 +46,9 @@ fn put_path(map: &mut Compound, path: &[String], value: Tag) -> Result<(), Tag> 
 fn take_path(map: &mut Compound, path: &[String]) -> Option<Tag> {
     let (first, rest) = path.split_first()?;
     if rest.is_empty() {
-        return map.remove_str(first);
+        return matches!(map.get_str(first), Some(Tag::List(_)))
+            .then(|| map.remove_str(first))
+            .flatten();
     }
     let Some(Tag::Compound(child)) = map.get_str_mut(first) else {
         return None;
@@ -53,7 +61,7 @@ fn take_path(map: &mut Compound, path: &[String]) -> Option<Tag> {
 }
 
 /// Save form: move the engine's top-level `Items` to the declared nested `path`, beside that
-/// compound's other fields. A path blocked by a non-compound keeps the top-level list (nothing is
+/// compound's other fields. A path blocked by a non-compound or a non-list leaf keeps the top-level list (nothing is
 /// lost) and returns false.
 pub fn nest_items(map: &mut Compound, path: &[String]) -> bool {
     if default_items_path(path) {
@@ -71,7 +79,7 @@ pub fn nest_items(map: &mut Compound, path: &[String]) -> bool {
     }
 }
 
-/// Load form: lift the list at the declared nested `path` to the top-level `Items`, replacing a
+/// Load form: lift the list (never another tag) at the declared nested `path` to the top-level `Items`, replacing a
 /// stale top-level list and dropping compounds it leaves empty. Without a nested list, a legacy
 /// top-level `Items` stays and moves to `path` on the next save.
 pub fn lift_items(map: &mut Compound, path: &[String]) {
@@ -1482,6 +1490,15 @@ mod tests {
         assert!(nest_items(&mut legacy, &nested));
         assert!(legacy.get_str("Items").is_none());
         assert!(!nest_items(&mut blocked, &nested));
+        // A malformed leaf neither replaces a legacy list on load nor is overwritten on save.
+        let mut scalar = Compound::new();
+        scalar.insert("Items".into(), Tag::List(vec![row.clone()]));
+        scalar.insert("Inventory".into(), parse("{Items:5}"));
+        let before = scalar.clone();
+        lift_items(&mut scalar, &nested);
+        assert_eq!(scalar, before);
+        assert!(!nest_items(&mut scalar, &nested));
+        assert_eq!(scalar, before);
         // A packed record stays packed through canonicalization.
         let packed = canonical(&snbt(
             r#"{id:"minecraft:furnace",x:1,y:2,z:3,keepPacked:1b}"#,

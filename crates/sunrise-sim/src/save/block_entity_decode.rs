@@ -31,16 +31,25 @@ pub fn overlay_block_entity_source(
     current: &Tag,
     items: &crate::items::Items,
 ) -> Tag {
-    // A legacy top-level list moves to the declared path first, so the overlay cannot restore it.
+    // `original` is read as a live entity saves it: a legacy top-level list sits at the declared
+    // path, `components` is a compound and `keepPacked` is the writer's own.
     let path = block_entity_encode::mod_items_path(block);
     let migrated = match original {
-        Tag::Compound(map)
-            if matches!(e, crate::containers::BlockEntity::Mod(_))
-                && !crate::block_entity_nbt::default_items_path(path) =>
-        {
+        Tag::Compound(map) => {
             let mut map = map.clone();
-            crate::block_entity_nbt::lift_items(&mut map, path);
-            crate::block_entity_nbt::nest_items(&mut map, path);
+            if matches!(e, crate::containers::BlockEntity::Mod(_)) {
+                crate::block_entity_nbt::lift_items(&mut map, path);
+                crate::block_entity_nbt::nest_items(&mut map, path);
+            }
+            if map
+                .get_str("components")
+                .is_some_and(|tag| !matches!(tag, Tag::Compound(_)))
+            {
+                map.insert("components".into(), Tag::Compound(Compound::new()));
+            }
+            if map.get_str("keepPacked").is_some() {
+                map.insert("keepPacked".into(), Tag::Byte(0));
+            }
             Some(Tag::Compound(map))
         }
         _ => None,

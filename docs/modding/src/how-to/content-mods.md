@@ -1474,8 +1474,17 @@ lists the slots insertion may use, and `outputs` the slots items may leave throu
 Per-slot `insert_rules` provide static admission, with missing entries treated as `Any`.
 `items_path` names where the saved `Items` list sits in the block entity's compound, one key per level
 (`vec!["Inventory".into(), "Items".into()]` saves `Inventory.Items`, as a Java mod using an `ItemStackHandler` does).
-Empty keeps the top-level `Items`. The nested compounds keep their other fields, and an empty inventory
-writes no list. Registration refuses an empty key, more than 8 keys, a first key the engine owns (`id`, `x`, `y`, `z`, `components`, `keepPacked`, `lock`, `CustomName`, `LootTable`, `LootTableSeed`, `sunrise:*`) and a path nested under `Items`. A list saved at the path replaces a stale top-level `Items` on load; a legacy top-level list loads and moves to the path on the next save. A path blocked by a non-compound field at run time keeps the list at the top level and logs an error.
+Empty keeps the top-level `Items`. The nested compounds keep their other fields. An inventory that
+becomes empty writes no list, while a list saved as an explicit `Items: []` loads and saves back as
+an empty list at the path.
+
+Registration refuses an empty key, more than 8 keys, a first key the engine owns (`id`, `x`, `y`,
+`z`, `components`, `keepPacked`, `lock`, `CustomName`, `LootTable`, `LootTableSeed`,
+`sunrise:published_shapes`, `sunrise:attachments`, `sunrise:stack_limit`) and a path nested under
+`Items`. A list saved at the path replaces a stale top-level `Items` on load; a legacy top-level list
+loads and moves to the path on the next save. When a non-compound field or a non-list value already
+occupies the path, the load ignores it, a save keeps the list at the top-level `Items` without
+touching that field, and an error is logged.
 
 Registration validates the declared shape: `slots` must be at most 256, every index in
 `faces`, `inputs` and `outputs` must be strictly below `slots`, and `insert_rules.len()` must be at

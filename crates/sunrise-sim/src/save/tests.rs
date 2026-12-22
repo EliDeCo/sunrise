@@ -5510,3 +5510,50 @@ fn malformed_components_and_an_explicitly_empty_nested_list_round_trip() {
         assert!(tag.get("Items").is_none());
     }
 }
+
+#[test]
+fn a_malformed_nested_leaf_keeps_the_legacy_inventory_on_load_and_save() {
+    use crate::{containers::BlockEntity, items::ItemStack};
+    let _declared = DeclaredContainer::new(9, &["Inventory", "Items"]);
+    let path = ["Inventory".to_string(), "Items".to_string()];
+    let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+    let tag = parse(
+        r#"{id:"test:vault",x:1,y:2,z:3,Items:[{Slot:0b,id:"minecraft:stone",count:2}],Inventory:{Items:5}}"#,
+    );
+    let vault = decode_mod_block_entity("test:vault".into(), &tag, 9, &path).unwrap();
+    assert_eq!(vault.items[0], Some(ItemStack::new("minecraft:stone", 2)));
+    assert_eq!(vault.nbt.get_str("Inventory"), Some(&parse("{Items:5}")));
+    let saved = block_entity_encode::encode(
+        (1, 2, 3),
+        &BlockEntity::Mod(Box::new(vault)),
+        "test:vault",
+        &Default::default(),
+    );
+    assert_eq!(saved.get("Inventory"), Some(&parse("{Items:5}")));
+    assert_eq!(
+        saved.get("Items"),
+        Some(&parse(r#"[{Slot:0b,id:"minecraft:stone",count:2}]"#))
+    );
+}
+
+#[test]
+fn the_data_view_of_a_live_entity_normalizes_components_and_keep_packed() {
+    use crate::containers::BlockEntity;
+    let _declared = DeclaredContainer::new(9, &["Inventory", "Items"]);
+    let path = ["Inventory".to_string(), "Items".to_string()];
+    let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+    let source = parse(r#"{id:"test:vault",x:1,y:2,z:3,components:5,keepPacked:1b}"#);
+    let vault = decode_mod_block_entity("test:vault".into(), &source, 9, &path).unwrap();
+    let entity = BlockEntity::Mod(Box::new(vault));
+    let current =
+        block_entity_encode::encode((1, 2, 3), &entity, "test:vault", &Default::default());
+    let overlaid = overlay_block_entity_source(
+        &source,
+        &entity,
+        "minecraft:chest",
+        &current,
+        &Default::default(),
+    );
+    assert_eq!(overlaid.get("components"), Some(&parse("{}")));
+    assert_eq!(overlaid.get("keepPacked"), Some(&Tag::Byte(0)));
+}
