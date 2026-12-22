@@ -2060,6 +2060,31 @@ pub fn tooltip_sprites(
     }
     true
 }
+/// The legacy solid-colour tooltip box around contents `[x, y, w, h]`: the frame's four corner pixels stay background.
+pub fn tooltip_fills(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    [x, y, w, h]: [f32; 4],
+    [background, border_top, border_bottom]: [u32; 3],
+) {
+    batch.fill(atlas, x - 3.0, y - 4.0, w + 6.0, 1.0, background);
+    batch.fill(atlas, x - 3.0, y + h + 3.0, w + 6.0, 1.0, background);
+    batch.fill(atlas, x - 4.0, y - 3.0, w + 8.0, h + 6.0, background);
+    batch.fill(atlas, x - 2.0, y - 3.0, w + 4.0, 1.0, border_top);
+    batch.fill(atlas, x - 2.0, y + h + 2.0, w + 4.0, 1.0, border_bottom);
+    batch.fill_gradient(
+        atlas,
+        (x - 3.0, y - 2.0, 1.0, h + 4.0),
+        border_top,
+        border_bottom,
+    );
+    batch.fill_gradient(
+        atlas,
+        (x + w + 2.0, y - 2.0, 1.0, h + 4.0),
+        border_top,
+        border_bottom,
+    );
+}
 pub(crate) fn tooltip_box(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -4385,6 +4410,33 @@ mod tests {
             panic!("no nine slice");
         };
         assert_eq!((frame.width, frame.border), (40, [6; 4]));
+    }
+    #[test]
+    fn a_tooltip_fill_box_leaves_its_four_inner_corner_pixels_background() {
+        let atlas = atlas();
+        for h in [8.0, 18.0, 40.0] {
+            let mut batch = HudBatch::scratch([640, 480]);
+            let (x, y, w) = (20.0, 30.0, 50.0);
+            tooltip_fills(&mut batch, &atlas, [x, y, w, h], [1, 2, 3]);
+            let q = quads(&batch);
+            let covers = |px: f32, py: f32, from: usize| {
+                q[from..]
+                    .iter()
+                    .any(|(r, _)| r[0] <= px && px < r[2] && r[1] <= py && py < r[3])
+            };
+            // Quads 0..3 are background; the border rows and side columns follow them.
+            for (px, py) in [
+                (x - 3.0, y - 3.0),
+                (x + w + 2.0, y - 3.0),
+                (x - 3.0, y + h + 2.0),
+                (x + w + 2.0, y + h + 2.0),
+            ] {
+                assert!(covers(px, py, 0), "background missing at {px},{py}");
+                assert!(!covers(px, py, 3), "border paints corner {px},{py}");
+            }
+            assert!(covers(x - 2.0, y - 3.0, 3) && covers(x + w + 1.0, y + h + 2.0, 3));
+            assert!(covers(x - 3.0, y - 2.0, 3) && covers(x + w + 2.0, y + h + 1.0, 3));
+        }
     }
     /// A tooltip style names its sprites as `TooltipRenderUtil` does, by GUI id;
     /// the box draws the background, then the frame, 12 pixels out from the contents, each
