@@ -250,7 +250,7 @@ impl crate::game::ServerGame<'_> {
             let (updated, broken) = self.damage_stack(
                 lp,
                 &before,
-                amounts[index].min(i32::MAX as u32) as i32,
+                wear_headroom(&before, amounts[index]) as i32,
                 true,
             );
             if updated.as_ref() != Some(&before)
@@ -356,6 +356,11 @@ use sunrise_gameplay_common::game::held_items::HeldItemsGameExt1 as _;
 use sunrise_gameplay_common::game::item_use_stacks::ItemUseStacksGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_components::NativeComponentsGameExt1 as _;
+
+/// `amount` cut so `stack`'s damage plus it stays within `i32::MAX`, as a saturating add would.
+pub(in crate::game::server_side) fn wear_headroom(stack: &ItemStack, amount: u32) -> u32 {
+    amount.min(i32::MAX as u32 - stack.damage.min(i32::MAX as u32))
+}
 
 /// `doHurtEquipment`'s `(int) max(1, damage / 4)` up to `i32::MAX`, or None where it wears nothing.
 pub(in crate::game::server_side) fn wear_points(damage: f32) -> Option<u32> {

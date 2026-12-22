@@ -545,6 +545,27 @@ fn hurt_armor_refuses_inside_a_transaction() {
     });
 }
 
+/// Frames moved aside by `while_suspended` still hold undo images, so `hurt_armor` refuses then too.
+#[test]
+#[ignore = "daily"]
+fn hurt_armor_refuses_while_transactions_are_suspended() {
+    use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
+    let heard = Arc::new(Mutex::new(Heard::default()));
+    with_armored_zombie(&heard, |game, lp, key, living| {
+        let slots = [EquipmentSlot::Head, EquipmentSlot::Feet];
+        let before = helmet_boots_wear(lp, key);
+        let wore = game.storage_scope(lp, |game, lp, _| {
+            let wore = game.while_suspended(lp, |game, lp| {
+                let mut at = sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+                living.hurt_armor(&mut at, "minecraft:mob_attack", 10.0, &slots)
+            });
+            (wore, false)
+        });
+        assert!(!wore);
+        assert_eq!(helmet_boots_wear(lp, key), before);
+    });
+}
+
 /// A listener's own `hurt_armor` call on the hit being heard is refused, so it cannot recurse.
 #[test]
 #[ignore = "daily"]

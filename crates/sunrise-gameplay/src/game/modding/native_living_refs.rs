@@ -18,6 +18,7 @@ use mod_api::{
     LivingRef, ModifierLifetime,
 };
 use mod_api::{EntityId, Incarnation};
+use std::sync::atomic::Ordering;
 use sunrise_gameplay_common::game::native_equipment_read::hand_slot;
 pub(in crate::game::server_side) use sunrise_gameplay_common::game::native_living_body::{
     mob_attribute_modifiers, visit_attribute_modifiers,
@@ -1164,7 +1165,8 @@ impl ServerGame<'_> {
         // Wear is irrevocable and an `armor_hurt` listener must not nest another wear.
         if !self.common.is_logical_server()
             || !damage.is_finite()
-            || self.server.armor_hurt_dispatching
+            || self.server.armor_hurt_dispatching.load(Ordering::Acquire)
+            || self.common.transactions.has_open_frames()
             || self
                 .admit_irrevocable_strict(
                     lp,

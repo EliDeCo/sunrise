@@ -7954,6 +7954,14 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         let wearer = Wearer { id, key, at };
+        let Some(equipment) = self.live_mob_of(lp, wearer).map(Mob::equipment_stacks) else {
+            return;
+        };
+        let wears = |me: &Self, slot: EquipmentSlot| {
+            equipment[slot as usize]
+                .as_ref()
+                .filter(|stack| me.wears_when_hurt(stack, source.damage_type))
+        };
         if !mod_api::__private::listened(mod_api::HookId::ArmorHurt) {
             let mut seen = 0u8;
             for &slot in slots {
@@ -7962,11 +7970,7 @@ impl crate::game::ServerGame<'_> {
                     continue;
                 }
                 seen |= bit;
-                let worn = self
-                    .live_mob_of(lp, wearer)
-                    .and_then(|mob| mob.item_by_slot(slot))
-                    .filter(|stack| self.wears_when_hurt(stack, source.damage_type));
-                if let Some(before) = worn {
+                if let Some(before) = wears(self, slot).cloned() {
                     self.wear_mob_slot(lp, wearer, slot, before, amount);
                 }
             }
@@ -7977,12 +7981,8 @@ impl crate::game::ServerGame<'_> {
             if eligible.iter().any(|(listed, ..)| *listed == slot) {
                 continue;
             }
-            if let Some(stack) = self
-                .live_mob_of(lp, wearer)
-                .and_then(|m| m.item_by_slot(slot))
-                && self.wears_when_hurt(&stack, source.damage_type)
-            {
-                eligible.push((slot, stack, amount));
+            if let Some(stack) = wears(self, slot) {
+                eligible.push((slot, stack.clone(), amount));
             }
         }
         if eligible.is_empty() {
@@ -8005,7 +8005,13 @@ impl crate::game::ServerGame<'_> {
                 });
                 true
             }
-            Err(_) => false,
+            Err(error) => {
+                log::warn!(
+                    "armor_hurt: not wearing {} in {slot:?}: {error:?}",
+                    stack.item
+                );
+                false
+            }
         });
         let mut cancel = false;
         self.native_armor_hurt(lp, None, id, &kind, source, &mut entries, &mut cancel);
@@ -8042,6 +8048,7 @@ impl crate::game::ServerGame<'_> {
         if amount == 0 || !worn(self, lp) {
             return;
         }
+        let amount = crate::game::server_side::item_durability::wear_headroom(&before, amount);
         let (updated, broken) = self.damage_living_stack(lp, &before, amount, wearer.id);
         if !worn(self, lp) {
             return;
