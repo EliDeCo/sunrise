@@ -170,7 +170,9 @@ pub(super) fn decode_mod_block_entity(
     if matches!(nbt.get_str("components"), Some(Tag::Compound(patch)) if patch.is_empty()) {
         nbt.remove_str("components");
     }
-    crate::block_entity_nbt::lift_items(&mut nbt, items_path);
+    if mod_item_slots > 0 {
+        crate::block_entity_nbt::lift_items(&mut nbt, items_path);
+    }
     // The published shapes are no field of the mod's: saved data that does not check is dropped.
     let shapes = nbt
         .remove(&crate::containers::SHAPES_KEY.into())

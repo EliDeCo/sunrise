@@ -5581,9 +5581,10 @@ fn a_slotless_mods_scalar_items_field_stays_top_level_across_a_save_and_reload()
     let _declared = DeclaredContainer::new(0, &["Inventory", "Items"]);
     let path = ["Inventory".to_string(), "Items".to_string()];
     let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
-    let tag = parse(r#"{id:"test:cable",x:1,y:2,z:3,Items:5}"#);
+    let tag = parse(r#"{id:"test:cable",x:1,y:2,z:3,Items:5,Inventory:{Items:[]}}"#);
     let cable = decode_mod_block_entity("test:cable".into(), &tag, 0, &path).unwrap();
     assert_eq!(cable.nbt.get_str("Items"), Some(&Tag::Int(5)));
+    assert_eq!(cable.nbt.get_str("Inventory"), Some(&parse("{Items:[]}")));
     let saved = block_entity_encode::encode(
         (1, 2, 3),
         &BlockEntity::Mod(Box::new(cable)),
@@ -5591,7 +5592,11 @@ fn a_slotless_mods_scalar_items_field_stays_top_level_across_a_save_and_reload()
         &Default::default(),
     );
     assert_eq!(saved.get("Items"), Some(&Tag::Int(5)));
-    assert!(saved.get("Inventory").is_none());
+    assert_eq!(saved.get("Inventory"), Some(&parse("{Items:[]}")));
     let reloaded = decode_mod_block_entity("test:cable".into(), &saved, 0, &path).unwrap();
     assert_eq!(reloaded.nbt.get_str("Items"), Some(&Tag::Int(5)));
+    assert_eq!(
+        reloaded.nbt.get_str("Inventory"),
+        Some(&parse("{Items:[]}"))
+    );
 }

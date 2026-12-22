@@ -85,13 +85,14 @@ pub fn data_with(
 }
 
 /// The saved location of a mod block's item list: its container's `items_path`, empty for the
-/// top-level `Items`.
+/// top-level `Items`. A block without engine-managed slots keeps `Items` as the mod's own field.
 pub fn mod_items_path(block: &str) -> &'static [String] {
     #[cfg(test)]
-    if let Some((_, path)) = super::block_entity_decode::TEST_CONTAINER.get() {
-        return path;
+    if let Some((slots, path)) = super::block_entity_decode::TEST_CONTAINER.get() {
+        return if slots == 0 { &[] } else { path };
     }
     mod_api::__private::parts_installation::block_container(block)
+        .filter(|container| container.slots > 0)
         .map_or(&[], |container| container.items_path.as_slice())
 }
 
