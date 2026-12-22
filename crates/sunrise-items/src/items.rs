@@ -746,6 +746,8 @@ struct BlockBindings {
     items: FxHashMap<String, BlockItemBinding>, // LOOKUP
     #[serde(default)]
     blocks: Vec<BlockBinding>,
+    #[serde(default)]
+    item_registration_order: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -806,6 +808,27 @@ impl BlockBindings {
             .filter_map(|(item, block)| Some((item.to_owned(), holders.get(block)?.clone())))
             .collect()
     }
+
+    /// The stew items: vanilla's in registry order, then the mods' in registration order.
+    fn stew_items(
+        &self,
+        registry_order: &[Arc<str>],
+        effects: &FxHashMap<String, StewEffects>, // LOOKUP
+    ) -> Vec<Arc<str>> {
+        let registered: FxHashMap<&str, usize> = self // LOOKUP
+            .item_registration_order
+            .iter()
+            .enumerate()
+            .map(|(at, id)| (id.as_str(), at))
+            .collect();
+        let mut items: Vec<Arc<str>> = registry_order
+            .iter()
+            .filter(|item| effects.contains_key(&***item))
+            .cloned()
+            .collect();
+        items.sort_by_key(|item| registered.get(&**item).copied());
+        items
+    }
 }
 
 /// An empty catalog is useful for synthetic worlds without registered items;
@@ -817,6 +840,7 @@ pub struct Items {
     pub block_items: Arc<HashMap<String, String>>,
     // The item -> its BlockItem block -> effect holder lookup, resolved once at load.
     suspicious_stew_effects: Arc<FxHashMap<String, StewEffects>>, // LOOKUP
+    stew_items: Arc<Vec<Arc<str>>>,
     /// Registry snapshot used to validate ingredient component payloads.
     pub component_registry: Arc<sunrise_game_data::registries::Registries>,
     /// Loaded component prototypes for concrete ingredient predicates.
@@ -972,6 +996,7 @@ impl Default for Items {
             items: Default::default(),
             block_items: Default::default(),
             suspicious_stew_effects: Default::default(),
+            stew_items: Default::default(),
             component_registry: Default::default(),
             component_defaults: Default::default(),
             mob_visibility: Default::default(),
@@ -1027,6 +1052,7 @@ impl Items {
             items: Arc::clone(&self.items),
             block_items: Arc::clone(&self.block_items),
             suspicious_stew_effects: Arc::clone(&self.suspicious_stew_effects),
+            stew_items: Arc::clone(&self.stew_items),
             component_registry: Arc::clone(&self.component_registry),
             component_defaults: Arc::clone(&self.component_defaults),
             mob_visibility: Arc::clone(&self.mob_visibility),
@@ -1510,6 +1536,10 @@ impl Items {
         items.rebuild_block_tag_flags(block_tag_state_names(facts));
         Ok(items)
     }
+    pub fn suspicious_stew_items(&self) -> impl Iterator<Item = &str> {
+        self.stew_items.iter().map(|item| &**item)
+    }
+
     /// `SuspiciousEffectHolder.tryGet`: the effects supplied by the block this item places.
     pub fn suspicious_stew_effects(&self, item: &str) -> Option<&[(Arc<str>, i32)]> {
         self.suspicious_stew_effects.get(item).map(AsRef::as_ref)
@@ -1839,10 +1869,13 @@ impl Items {
             order.push(id);
         }
         let registry_order = registry_order(root, &order);
+        let stew_effects = bindings.stew_effects_by_item();
+        let stew_items = bindings.stew_items(&registry_order, &stew_effects);
         let mut table = Self {
             items: Arc::new(items),
             block_items: Default::default(),
-            suspicious_stew_effects: Arc::new(bindings.stew_effects_by_item()),
+            suspicious_stew_effects: Arc::new(stew_effects),
+            stew_items: Arc::new(stew_items),
             component_registry,
             entity_type_tags,
             mob_visibility: Arc::new(mob_visibility),

@@ -770,6 +770,7 @@ struct NewItem {
 struct Plan<'a> {
     blocks: Vec<NewBlock<'a>>,
     items: Vec<NewItem>,
+    item_registration_order: Vec<String>,
     /// Every vanilla item id, including items omitted from the search tab.
     vanilla_items: BTreeSet<String>, // LOOKUP
     effects: Vec<&'a MobEffect>,

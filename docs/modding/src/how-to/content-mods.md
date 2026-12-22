@@ -319,7 +319,7 @@ such item exists. A sign's wall form picks its sign's item through `wall_block`,
 `"suspicious_stew_effects": [{"id": "minecraft:night_vision", "duration": 100}]` makes the block a suspicious stew
 source. Entries are applied in order; duration is in ticks and defaults to 160 when omitted. An unknown mob effect is
 reported when content loads. Native `Block` declarations give the same list as `(effect ID, duration in ticks)` pairs.
-Food & Drinks and Search show one stew for each distinct list, and feeding the block's item to a brown mooshroom
+Food & Drinks and Search show one stew for each distinct list, a mod's in the order it registers the blocks, and feeding the block's item to a brown mooshroom
 lets you milk it into that stew. The item must place the block: neither `block_item` nor `pick_item` makes an item
 place it. This does not add a crafting recipe. To craft the stew, supply a `minecraft:crafting_shapeless` recipe with
 the block's item, a bowl and two `#minecraft:mushrooms`, and set `minecraft:suspicious_stew_effects` on the result.
