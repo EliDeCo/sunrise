@@ -199,6 +199,18 @@ pub trait SideOps: Sized + crate::game::HasTurn {
     ) -> Option<(Dim, &'a Mob)> {
         None
     }
+    /// The collision facts of a resident body of a parked level, read from that level's own bodies.
+    fn side_parked_collision<R>(
+        _game: &Self::Game<'_>,
+        _resident: &ServerResident,
+        _tags: &sunrise_items::items::EntityTypeTags,
+        _f: impl FnOnce(
+            sunrise_world::collision_context::CollisionContext<'_>,
+            Option<sunrise_level::collisions::PowderSnowSubject<'_>>,
+        ) -> R,
+    ) -> Option<R> {
+        None
+    }
     fn side_parked_target_visible(&self, dim: Dim, target: &Target) -> Option<bool>;
     fn side_resident_target_id(
         _lp: &crate::game::Turn<Self::TurnSide>,

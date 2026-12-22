@@ -1054,8 +1054,13 @@ pub mod tests {
 
     /// The exact handle of the local player's current replica (wire id 7).
     pub fn local_player_handle(game: &crate::game::ClientGame<'_>) -> mod_api::EntityRef {
-        game.client_entity_ref_by_wire(7)
-            .expect("the local player has a replica")
+        replica_handle(game, 7)
+    }
+
+    /// The exact handle of the replica now holding `wire`.
+    pub fn replica_handle(game: &crate::game::ClientGame<'_>, wire: u32) -> mod_api::EntityRef {
+        game.client_entity_ref_by_wire(wire)
+            .expect("the wire id has a replica")
     }
 
     /// Drive the server's side of a memory client login through to play, so a test can

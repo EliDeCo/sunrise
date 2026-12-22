@@ -52,8 +52,10 @@ pub trait LevelCollisionBackend {
     ///
     /// `Ok` with no visit means the shape is empty (passable); a shape that cannot be answered
     /// is always an error: `Err(Stale)` for a stale level or entity handle, `Err(Unavailable)`
-    /// for an unknown state, an unloaded or out-of-height `pos`, a level this side cannot read
-    /// or a shape the collision engine cannot evaluate. Loads no chunk. Reads open server
+    /// for an unknown state, an unloaded or out-of-height `pos`, a level this side cannot read,
+    /// an entity that is live but not in `level` (a player counts by the level it is in), or a
+    /// shape the collision engine cannot evaluate. The entity's facts come from its own level.
+    /// Loads no chunk. Reads open server
     /// levels, the client's current level and its viewed levels. A visitor break ends the walk.
     fn level_visit_state_collision(
         &self,

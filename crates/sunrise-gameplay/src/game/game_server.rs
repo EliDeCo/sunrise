@@ -1272,7 +1272,17 @@ impl crate::game::ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
     ) -> Result<()> {
-        let mut events = std::mem::take(&mut lp.common.lv.level_events);
+        let events = std::mem::take(&mut lp.common.lv.level_events);
+        self.server_process_events(lp, events, None)
+    }
+
+    /// Handles `events` in order; a contextual event of `cause`'s source is delivered with that cause as captured.
+    pub(in crate::game) fn server_process_events(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        mut events: Vec<LevelEvent>,
+        cause: Option<crate::game::server_side::native_game_event_context::GameEventCause>,
+    ) -> Result<()> {
         if mod_api::__private::listened(mod_api::HookId::ServerLevelEvent)
             && !crate::game::native_hooks::server_level_event::LevelEventsAsked::marked()
         {
@@ -1508,7 +1518,12 @@ impl crate::game::ServerGame<'_> {
                     self.sculk_level_event(lp, pos, event, state)
                 }
                 LevelEvent::ContextualGameEvent { at, event, context } => {
-                    self.post_contextual_game_event(lp, event, at, context);
+                    match cause.filter(|cause| context.source_entity == Some(cause.entity)) {
+                        Some(cause) => self.post_captured_game_event(lp, event, at, cause),
+                        None => {
+                            self.post_contextual_game_event(lp, event, at, context);
+                        }
+                    }
                 }
                 LevelEvent::BlockEvent {
                     pos,

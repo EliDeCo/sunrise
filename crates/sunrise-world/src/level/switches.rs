@@ -77,6 +77,14 @@ impl<L: SignalAccess + ?Sized> SignalAccess for Overlay<'_, L> {
 }
 
 impl Behaviours {
+    /// Whether `state` is a button that `press_button` would press.
+    pub fn is_unpressed_button(&self, state: BlockStateId) -> bool {
+        self.data(state).is(Class::Button) && !self.table.bool(state, self.props.powered)
+    }
+    /// Whether `state` is a lever that `pull_lever` would pull.
+    pub fn is_lever(&self, state: BlockStateId) -> bool {
+        self.data(state).is(Class::Lever)
+    }
     /// `ButtonBlock.press`; false, with nothing done, for another block or a pressed button.
     pub fn press_button<L: LevelAccess + ?Sized>(
         &self,

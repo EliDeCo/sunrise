@@ -1134,9 +1134,14 @@ impl<'g> ServerGame<'g> {
         pos: [i32; 3],
         actor: Option<mod_api::EntityRef>,
     ) -> Result<bool, mod_api::LevelWriteError> {
-        self.native_use_switch(lp, level, pos, actor, |b, level, ticks, at, by| {
-            b.press_button(level, ticks, at, by)
-        })
+        self.native_use_switch(
+            lp,
+            level,
+            pos,
+            actor,
+            sunrise_world::level::Behaviours::is_unpressed_button,
+            |b, level, ticks, at, by| b.press_button(level, ticks, at, by),
+        )
     }
     /// `LevelRef::pull_lever`; see `Behaviours::pull_lever`.
     pub(in crate::game) fn level_pull_lever(
@@ -1146,9 +1151,14 @@ impl<'g> ServerGame<'g> {
         pos: [i32; 3],
         actor: Option<mod_api::EntityRef>,
     ) -> Result<bool, mod_api::LevelWriteError> {
-        self.native_use_switch(lp, level, pos, actor, |b, level, ticks, at, by| {
-            b.pull_lever(level, ticks, at, by)
-        })
+        self.native_use_switch(
+            lp,
+            level,
+            pos,
+            actor,
+            sunrise_world::level::Behaviours::is_lever,
+            |b, level, ticks, at, by| b.pull_lever(level, ticks, at, by),
+        )
     }
     /// Runs a button or lever use in the handle's level with `actor` as its game event source.
     fn native_use_switch(
@@ -1157,6 +1167,7 @@ impl<'g> ServerGame<'g> {
         level: LevelRef,
         pos: [i32; 3],
         actor: Option<mod_api::EntityRef>,
+        usable: fn(&sunrise_world::level::Behaviours, BlockStateId) -> bool,
         use_switch: fn(
             &sunrise_world::level::Behaviours,
             &mut sunrise_gameplay_common::game::GameLevel<'_>,
@@ -1171,7 +1182,11 @@ impl<'g> ServerGame<'g> {
             mod_api::LevelWriteError::Unavailable,
             mod_api::LevelWriteError::Stale,
             |game, lp| {
-                if !game.native_level_write_position(lp, level, pos)?
+                if !game.native_level_write_position(lp, level, pos)? {
+                    return Ok(false);
+                }
+                let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
+                if !usable(game.common.res.behaviours(), state)
                     || actor.is_some_and(|actor| game.game_event_actor_target(lp, actor).is_none())
                 {
                     return Ok(false);
@@ -1187,17 +1202,27 @@ impl<'g> ServerGame<'g> {
                     SharedResources::RAND_SEQUENCES.union(SharedResources::SNAPSHOT_JOURNALS),
                 )
                 .map_err(|_| mod_api::LevelWriteError::Unsettled)?;
+                // Freeze the source now: a listener may discard it before its own event is delivered.
+                let cause = match actor {
+                    Some(actor) => match game.capture_game_event_cause(lp, actor) {
+                        Some(cause) => Some(cause),
+                        None => return Ok(false),
+                    },
+                    None => None,
+                };
                 let by = mod_api::GameEventContext {
                     source_entity: actor,
                     affected_state: None,
                 };
                 let mut used = false;
                 game.while_suspended(lp, |game, lp| {
+                    let queued = lp.common.lv.level_events.len();
                     used = game.with_level(lp, |b, level, ticks| {
                         use_switch(b, level, ticks, block_pos(pos), by)
                     });
                     if used {
-                        let _ = game.server_process_level_events(lp);
+                        let events = lp.common.lv.level_events.split_off(queued);
+                        let _ = game.server_process_events(lp, events, cause);
                     }
                 });
                 Ok(used)

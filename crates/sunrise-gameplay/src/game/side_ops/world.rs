@@ -58,6 +58,34 @@ impl SideOps for crate::game::server_side::ServerState {
         let (common, _) = game.server.levels.0.parked_level_by_instance(level)?;
         Some((common.dim(), common.bodies.mobs.get(key)?))
     }
+    fn side_parked_collision<R>(
+        game: &Self::Game<'_>,
+        resident: &ServerResident,
+        tags: &sunrise_items::items::EntityTypeTags,
+        f: impl FnOnce(
+            sunrise_world::collision_context::CollisionContext<'_>,
+            Option<sunrise_level::collisions::PowderSnowSubject<'_>>,
+        ) -> R,
+    ) -> Option<R> {
+        let ServerOccupant::Entity(key) = resident.occupant else {
+            return None;
+        };
+        let (common, _) = game
+            .server
+            .levels
+            .0
+            .parked_level_by_instance(resident.level)?;
+        let base = common.store.base(key).filter(|base| !base.is_removed())?;
+        let (context, subject) =
+            sunrise_gameplay_common::game::native_entity_refs_common::body_support_collision(
+                &common.bodies,
+                base,
+                key,
+                resident.target,
+                tags,
+            )?;
+        Some(f(context, subject))
+    }
     fn side_parked_target_visible(&self, dim: Dim, target: &Target) -> Option<bool> {
         self.levels.0.home_target_visible(dim, target)
     }

@@ -73,14 +73,14 @@ impl crate::game::ClientGame<'_> {
         entity: EntityRef,
     ) -> Result<Target, EntityReadError> {
         let (remote, id) = self.native_client_entity_context(entity)?;
+        // A replica that took over the wire id (a respawn, a reused id) has a new serial: an older handle is stale.
+        if self
+            .client_entity_ref_by_wire(entity.id().get())
+            .is_some_and(|current| current != entity)
+        {
+            return Err(EntityReadError::Stale);
+        }
         if id == remote.entity_id {
-            // A respawn mints a new replica serial on the same wire id; an older handle is stale.
-            if self
-                .client_entity_ref_by_wire(entity.id().get())
-                .is_some_and(|current| current != entity)
-            {
-                return Err(EntityReadError::Stale);
-            }
             return lp
                 .common
                 .pl

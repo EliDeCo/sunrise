@@ -18,6 +18,71 @@ use sunrise_sim::store::family::Family;
 use sunrise_sim::store::key::EntityKey;
 use sunrise_sim::store::occupant::ServerOccupant;
 
+/// The collision context and powder-snow facts of the non-player body `key` of `target` in `bodies`.
+pub fn body_support_collision<'a>(
+    bodies: &'a crate::game::resident_state::LevelBodies,
+    base: &'a sunrise_sim::store::base::EntityBase,
+    key: EntityKey,
+    target: Target,
+    tags: &sunrise_items::items::EntityTypeTags,
+) -> Option<(
+    sunrise_world::collision_context::CollisionContext<'a>,
+    Option<sunrise_level::collisions::PowderSnowSubject<'a>>,
+)> {
+    use super::entity::Entity;
+    match target {
+        Target::Mob(_) => bodies.mobs.get(key).map(|row| {
+            let (context, subject) = row.support_collision(base, Some(tags));
+            (context, Some(subject))
+        }),
+        Target::Item(_) => bodies
+            .items
+            .get(key)
+            .map(|row| Entity::support_collision(row, base, tags)),
+        Target::Orb(_) => bodies
+            .orbs
+            .get(key)
+            .map(|row| Entity::support_collision(row, base, tags)),
+        Target::Boat(_) => bodies
+            .boats
+            .get(key)
+            .map(|row| Entity::support_collision(row, base, tags)),
+        Target::Cart(_) => bodies
+            .carts
+            .get(key)
+            .map(|row| Entity::support_collision(row, base, tags)),
+        Target::Stand(_) => bodies
+            .armor_stands
+            .get(key)
+            .map(|row| Entity::support_collision(row, base, tags)),
+        Target::Tnt(_) => bodies
+            .tnts
+            .get(key)
+            .map(|row| Entity::support_collision(row, base, tags)),
+        Target::Falling(_) => bodies
+            .falling
+            .get(key)
+            .map(|row| Entity::support_collision(row, base, tags)),
+        Target::Projectile(_) => bodies
+            .projectiles
+            .get(key)
+            .map(|row| Entity::support_collision(row, base, tags)),
+        Target::Rocket(_) => bodies
+            .rockets
+            .get(key)
+            .map(|row| Entity::support_collision(row, base, tags)),
+        Target::Trident(_) => bodies
+            .tridents
+            .get(key)
+            .map(|row| Entity::support_collision(row, base, tags)),
+        Target::General(_) => bodies
+            .general
+            .get(key)
+            .map(|row| Entity::support_collision(row, base, tags)),
+        _ => None,
+    }
+}
+
 /// The mod API face of an engine direction.
 fn api_face(direction: sunrise_core::geometry::Direction) -> BlockFace {
     use sunrise_core::geometry::Direction;
@@ -457,9 +522,7 @@ pub trait NativeEntityRefsCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         let shape = match context {
             CollisionContext::Empty => shape_for(ShapeContext::empty(false), None)?,
             CollisionContext::Entity(entity) => {
-                self.entity_in_level_for_shape(lp, level, entity)?;
-                self.with_clip_entity(lp, entity, shape_for)
-                    .ok_or(LevelReadError::Stale)??
+                self.with_level_clip_entity(lp, level, entity, shape_for)??
             }
             _ => return Err(LevelReadError::Unavailable),
         };
@@ -472,32 +535,63 @@ pub trait NativeEntityRefsCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         Ok(ControlFlow::Continue(()))
     }
 
-    /// Admits `entity` as a collision source for `level`: live in that level and readable from the installed one, else Stale or Unavailable.
-    fn entity_in_level_for_shape(
+    /// Hand `f` the collision facts of the body `entity` names in `level`, read from that level's own bodies:
+    /// `Stale` for a retired handle, `Unavailable` for a live body of another level or one this turn cannot read.
+    fn with_level_clip_entity<R>(
         &self,
         lp: &crate::game::Turn<Self::TurnSide>,
         level: LevelRef,
         entity: EntityRef,
-    ) -> Result<(), LevelReadError> {
+        f: impl FnOnce(
+            sunrise_world::collision_context::CollisionContext<'_>,
+            Option<sunrise_level::collisions::PowderSnowSubject<'_>>,
+        ) -> R,
+    ) -> Result<R, LevelReadError> {
+        let refusal = |error| match error {
+            EntityReadError::Stale => LevelReadError::Stale,
+            _ => LevelReadError::Unavailable,
+        };
+        let in_level = |entity| {
+            self.entity_level(lp, entity)
+                .is_some_and(|there| there.dimension() == level.dimension())
+        };
         if !self.is_logical_server() {
+            self.native_entity_visit_target(lp, entity)
+                .map_err(refusal)?;
+            if !in_level(entity) {
+                return Err(LevelReadError::Unavailable);
+            }
             return self
-                .native_entity_visit_target(lp, entity)
-                .map(|_| ())
-                .map_err(|error| match error {
-                    EntityReadError::Stale => LevelReadError::Stale,
-                    _ => LevelReadError::Unavailable,
-                });
+                .with_clip_entity(lp, entity, f)
+                .ok_or(LevelReadError::Stale);
         }
-        self.resolve_server_entity_in(lp, entity, level.dimension())
-            .map_err(|error| match error {
-                EntityReadError::Stale => LevelReadError::Stale,
-                _ => LevelReadError::Unavailable,
-            })?;
-        // A parked level's bodies are not readable from this turn.
-        if level.dimension() != lp.common.lv.dim().key() {
+        let (target, resident) = self
+            .resolve_server_entity_in(lp, entity, level.dimension())
+            .map_err(refusal)?;
+        // Players are server-wide records, so the dimension check of the resolver does not name their level.
+        if matches!(target, Target::Player | Target::Guest(_)) && !in_level(entity) {
             return Err(LevelReadError::Unavailable);
         }
-        Ok(())
+        if level.dimension() == lp.common.lv.dim().key() {
+            return self
+                .with_clip_entity(lp, entity, f)
+                .ok_or(LevelReadError::Stale);
+        }
+        if let Some(body) = self.side_native_player_body(lp, target) {
+            let context = sunrise_sim::motion::player_context(
+                entity.id().get(),
+                body.position.y,
+                body.shift_key_down,
+                body.main_hand.as_deref(),
+            );
+            return Ok(f(context, Some(body.powder_snow_subject())));
+        }
+        let resident = resident.ok_or(LevelReadError::Unavailable)?;
+        let tags = &self.items().entity_type_tags;
+        <Self::State as crate::game::side_ops::world::SideOps>::side_parked_collision(
+            self, &resident, tags, f,
+        )
+        .ok_or(LevelReadError::Unavailable)
     }
 
     /// Hand `f` the collision context and powder-snow facts of the entity a handle names.
@@ -510,7 +604,6 @@ pub trait NativeEntityRefsCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             Option<sunrise_level::collisions::PowderSnowSubject<'_>>,
         ) -> R,
     ) -> Option<R> {
-        use super::entity::Entity;
         let target = self.native_entity_read_target(lp, entity)?;
         if let Some(body) = self.side_native_player_body(lp, target) {
             let context = sunrise_sim::motion::player_context(
@@ -525,57 +618,7 @@ pub trait NativeEntityRefsCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         let bodies = &lp.common.lv.bodies;
         let support = self.side_entity_key(lp, entity).and_then(|key| {
             let base = self.side_entity_base(lp, key)?;
-            match target {
-                Target::Mob(_) => bodies.mobs.get(key).map(|row| {
-                    let (context, subject) = row.support_collision(base, Some(tags));
-                    (context, Some(subject))
-                }),
-                Target::Item(_) => bodies
-                    .items
-                    .get(key)
-                    .map(|row| Entity::support_collision(row, base, tags)),
-                Target::Orb(_) => bodies
-                    .orbs
-                    .get(key)
-                    .map(|row| Entity::support_collision(row, base, tags)),
-                Target::Boat(_) => bodies
-                    .boats
-                    .get(key)
-                    .map(|row| Entity::support_collision(row, base, tags)),
-                Target::Cart(_) => bodies
-                    .carts
-                    .get(key)
-                    .map(|row| Entity::support_collision(row, base, tags)),
-                Target::Stand(_) => bodies
-                    .armor_stands
-                    .get(key)
-                    .map(|row| Entity::support_collision(row, base, tags)),
-                Target::Tnt(_) => bodies
-                    .tnts
-                    .get(key)
-                    .map(|row| Entity::support_collision(row, base, tags)),
-                Target::Falling(_) => bodies
-                    .falling
-                    .get(key)
-                    .map(|row| Entity::support_collision(row, base, tags)),
-                Target::Projectile(_) => bodies
-                    .projectiles
-                    .get(key)
-                    .map(|row| Entity::support_collision(row, base, tags)),
-                Target::Rocket(_) => bodies
-                    .rockets
-                    .get(key)
-                    .map(|row| Entity::support_collision(row, base, tags)),
-                Target::Trident(_) => bodies
-                    .tridents
-                    .get(key)
-                    .map(|row| Entity::support_collision(row, base, tags)),
-                Target::General(_) => bodies
-                    .general
-                    .get(key)
-                    .map(|row| Entity::support_collision(row, base, tags)),
-                _ => None,
-            }
+            body_support_collision(bodies, base, key, target, tags)
         });
         if let Some((context, subject)) = support {
             return Some(f(context, subject));

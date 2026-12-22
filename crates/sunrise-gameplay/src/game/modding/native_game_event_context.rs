@@ -5,7 +5,70 @@ use sunrise_gameplay_common::game::journal_level_effects::{DeferredGameEventPlay
 use sunrise_gameplay_common::game::transactions::After;
 use sunrise_level::sculk::Context;
 
+/// A game event's validated source and the facts listeners ask of it, captured before the event's cause can change.
+#[derive(Clone, Copy)]
+pub(in crate::game) struct GameEventCause {
+    pub entity: mod_api::EntityRef,
+    context: Context,
+    player: Option<DeferredGameEventPlayer>,
+    guest: Option<u32>,
+}
+
 impl crate::game::ServerGame<'_> {
+    /// `entity` as the source of an event with no affected state, frozen now; None when it may not source one.
+    pub(in crate::game::server_side) fn capture_game_event_cause(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        entity: mod_api::EntityRef,
+    ) -> Option<GameEventCause> {
+        let target = self.game_event_actor_target(lp, entity)?;
+        let frozen = |context, player, guest| GameEventCause {
+            entity,
+            context,
+            player,
+            guest,
+        };
+        if let Target::Guest(conn) = target {
+            return self.as_player(lp, conn, |game, lp| {
+                let context = game.player_context(lp, None);
+                frozen(context, game.deferred_player_source(lp), Some(conn))
+            });
+        }
+        Some(match target {
+            Target::Player => frozen(
+                self.player_context(lp, None),
+                self.deferred_player_source(lp),
+                None,
+            ),
+            Target::Mob(id) => frozen(self.mob_context(lp, id, None), None, None),
+            _ => frozen(
+                self.entity_event_context(lp, entity.id().get(), None),
+                None,
+                None,
+            ),
+        })
+    }
+
+    /// Posts the event for a cause captured earlier, even if its source has since left the level.
+    pub(in crate::game::server_side) fn post_captured_game_event(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        event: &'static str,
+        at: [f64; 3],
+        cause: GameEventCause,
+    ) {
+        if let Some(conn) = cause.guest
+            && self
+                .as_player(lp, conn, |game, lp| {
+                    game.deliver_game_event(lp, event, at, cause.context, cause.player);
+                })
+                .is_some()
+        {
+            return;
+        }
+        self.deliver_game_event(lp, event, at, cause.context, cause.player);
+    }
+
     /// Posts `Level.gameEvent` for a mod after validating its source; inside a transaction the event waits for the commit with the source's facts frozen now.
     pub(in crate::game::server_side) fn post_contextual_game_event(
         &mut self,

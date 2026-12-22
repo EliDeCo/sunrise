@@ -771,7 +771,7 @@ pub(crate) mod tests {
     fn collision_entity_level_isolated() {
         use mod_api::{CollisionContext, LevelReadError, SpawnReason};
         use sunrise_gameplay::game::server_side::{ServerAt, ServerAtRef};
-        use sunrise_gameplay_common::game::Dim;
+        use sunrise_gameplay_common::game::{Dim, SideGame as _};
         sunrise_gameplay::game::native_entity_refs::tests::with_resident_game(|game| {
             game.with_turn(|game, lp| {
                 let overworld = game.level(lp, "minecraft:overworld").unwrap();
@@ -826,10 +826,10 @@ pub(crate) mod tests {
                     shape(game, lp, nether, nether_pig),
                     Ok(ControlFlow::Continue(()))
                 );
-                // A live mob of the parked level is not gone: its body cannot be read from here.
+                // A live mob of a parked level answers from that level's own body.
                 assert_eq!(
                     shape(game, lp, overworld, overworld_pig),
-                    Err(LevelReadError::Unavailable)
+                    Ok(ControlFlow::Continue(()))
                 );
                 // The installed level's mob supplies no facts to another level.
                 assert_eq!(
@@ -839,6 +839,31 @@ pub(crate) mod tests {
                 assert_eq!(
                     shape(game, lp, nether, overworld_pig),
                     Err(LevelReadError::Unavailable)
+                );
+                // A player is server-wide, so only the level it is in may name it.
+                let guest = sunrise_gameplay::game::native_player_death::tests::add_guest(game, lp);
+                let guest_ref = guest.body(&game.at_ref(lp)).unwrap().entity();
+                let key = game
+                    .server
+                    .lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .guests
+                    .update(0, |guest| {
+                        guest.dimension = Dim::Nether.id().into();
+                        guest.loaded = true;
+                        guest.player
+                    });
+                let mut body = game.server.players.get_mut(key).unwrap().body_parts();
+                body.body.set_position([0.5, 64.0, 0.5]);
+                assert_eq!(
+                    shape(game, lp, overworld, guest_ref),
+                    Err(LevelReadError::Unavailable)
+                );
+                assert_eq!(
+                    shape(game, lp, nether, guest_ref),
+                    Ok(ControlFlow::Continue(()))
                 );
             });
         });
@@ -897,5 +922,208 @@ pub(crate) mod tests {
                 assert_ne!(shape(game, lp, after), Err(LevelReadError::Stale));
             });
         });
+    }
+
+    /// A handle to an entity whose wire id was reused is stale, not the entity now holding the id.
+    #[test]
+    #[ignore = "daily"]
+    fn a_state_collision_refuses_a_handle_whose_wire_id_was_reused() {
+        sunrise_gameplay_common::game::in_own_process(
+            "game::native_state_shapes::tests::a_state_collision_refuses_a_handle_whose_wire_id_was_reused",
+            collision_reused_wire_isolated,
+        );
+    }
+
+    fn collision_reused_wire_isolated() {
+        use mod_api::{CollisionContext, LevelReadError};
+        use sunrise_client_gameplay::game::client_side::{
+            ClientAtRef,
+            native_client_session::tests::{logged_client, replica_handle},
+        };
+        use sunrise_protocol::packets::play::{self, Clientbound as C};
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.with_here(|game, lp| {
+                let _server = logged_client(game, lp);
+                lp.common.lv.world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
+                );
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let scaffolding = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:scaffolding")
+                    .unwrap()
+                    .try_into_api()
+                    .unwrap();
+                let kind = game
+                    .client
+                    .remote
+                    .as_ref()
+                    .unwrap()
+                    .builtin
+                    .get("minecraft:entity_type")
+                    .unwrap()
+                    .id("minecraft:item")
+                    .unwrap();
+                let add = |uuid| {
+                    C::AddEntity(play::AddEntity {
+                        id: 31,
+                        uuid,
+                        kind,
+                        position: [0.5, 64.0, 0.5],
+                        velocity: [0.0; 3],
+                        yaw: 0,
+                        pitch: 0,
+                        head_yaw: 0,
+                        data: 0,
+                    })
+                };
+                game.handle_packet(lp, add(31)).unwrap();
+                let old = replica_handle(game, 31);
+                game.handle_packet(
+                    lp,
+                    C::RemoveEntities(play::RemoveEntities { ids: vec![31] }),
+                )
+                .unwrap();
+                game.handle_packet(lp, add(32)).unwrap();
+                let new = replica_handle(game, 31);
+                assert_ne!(old, new, "the reused id mints a new serial");
+                let shape = |game: &sunrise_client_gameplay::game::ClientGame<'_>,
+                             lp: &sunrise_client_gameplay::game::ClientTurn,
+                             entity| {
+                    level.visit_state_collision(
+                        &ClientAtRef { g: game, lp },
+                        scaffolding,
+                        [0, 64, 0],
+                        CollisionContext::Entity(entity),
+                        &mut |_| ControlFlow::Continue(()),
+                    )
+                };
+                assert_eq!(shape(game, lp, old), Err(LevelReadError::Stale));
+                assert_ne!(shape(game, lp, new), Err(LevelReadError::Stale));
+            });
+        });
+    }
+
+    /// A listener that discards the actor between the switch and its event does not lose the event.
+    #[test]
+    #[ignore = "daily"]
+    fn a_switch_event_is_delivered_after_a_listener_discards_the_actor() {
+        sunrise_gameplay_common::game::in_own_process(
+            "game::native_state_shapes::tests::a_switch_event_is_delivered_after_a_listener_discards_the_actor",
+            switch_event_after_discard_isolated,
+        );
+    }
+
+    fn switch_event_after_discard_isolated() {
+        use mod_api::{BlockUpdateFlags, EntityRef, SpawnReason};
+        use std::sync::{Arc, Mutex};
+        use sunrise_gameplay::game::server_side::ServerAt;
+        #[derive(Default)]
+        struct Listener {
+            heard: Mutex<Vec<(String, Option<u32>)>>,
+            actor: Mutex<Option<EntityRef>>,
+        }
+        struct Discarder(Arc<Listener>);
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Discarder {
+            fn vanilla_game_event(
+                &self,
+                host: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::VanillaGameEventEvent<'_>,
+            ) -> mod_api::Flow {
+                self.0
+                    .heard
+                    .lock()
+                    .unwrap()
+                    .push((event.event.to_owned(), event.cause));
+                if event.event == "minecraft:block_open"
+                    && let Some(actor) = self.0.actor.lock().unwrap().take()
+                {
+                    assert!(actor.discard(host));
+                }
+                mod_api::Flow::Continue
+            }
+        }
+        let listener = Arc::new(Listener::default());
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "discarder",
+                Box::new(Discarder(listener.clone())),
+            )]
+            .into(),
+            || {
+                sunrise_gameplay::game::native_entity_refs::tests::with_resident_game(|game| {
+                    game.with_turn(|game, lp| {
+                        let level = game.level(lp, "minecraft:overworld").unwrap();
+                        let registry = game.pack.assets.registry;
+                        let state = |name: &str, props: &[(&str, &str)]| {
+                            props.iter().fold(
+                                registry.default_state(name).unwrap(),
+                                |state, &(key, value)| {
+                                    sunrise_gameplay_common::game::native_hooks::property_change(
+                                        registry, state, key, value,
+                                    )
+                                    .unwrap_or(state)
+                                },
+                            )
+                        };
+                        let door = |half| {
+                            state("minecraft:iron_door", &[("half", half), ("facing", "west")])
+                        };
+                        let stone = state("minecraft:stone", &[]);
+                        let lever =
+                            state("minecraft:lever", &[("face", "wall"), ("facing", "west")]);
+                        let switch = [0, 65, 0];
+                        for (pos, placed) in [
+                            ([2, 63, 0], stone),
+                            ([1, 65, 0], stone),
+                            (switch, lever),
+                            ([2, 64, 0], door("lower")),
+                            ([2, 65, 0], door("upper")),
+                        ] {
+                            level
+                                .set_block(
+                                    &mut ServerAt { g: game, lp },
+                                    pos,
+                                    placed.try_into_api().unwrap(),
+                                    BlockUpdateFlags::KNOWN_SHAPE,
+                                )
+                                .unwrap();
+                        }
+                        let pig = level
+                            .spawn_mob(
+                                &mut ServerAt { g: game, lp },
+                                "minecraft:pig",
+                                [0.5, 64.0, 2.5],
+                                SpawnReason::Command,
+                            )
+                            .unwrap();
+                        *listener.actor.lock().unwrap() = Some(pig);
+                        listener.heard.lock().unwrap().clear();
+                        assert_eq!(
+                            level.pull_lever(&mut ServerAt { g: game, lp }, switch, Some(pig)),
+                            Ok(true)
+                        );
+                        let heard = listener.heard.lock().unwrap().clone();
+                        let at = |name: &str| heard.iter().position(|(event, _)| event == name);
+                        let (open, activate) =
+                            (at("minecraft:block_open"), at("minecraft:block_activate"));
+                        assert!(open.is_some(), "the door opened: {heard:?}");
+                        assert!(
+                            listener.actor.lock().unwrap().is_none(),
+                            "the listener discarded the actor"
+                        );
+                        assert!(
+                            open < activate,
+                            "the activation follows the opening: {heard:?}"
+                        );
+                        assert_eq!(heard[activate.unwrap()].1, Some(pig.id().get()));
+                    });
+                });
+            },
+        );
     }
 }
