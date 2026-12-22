@@ -1060,6 +1060,20 @@ impl crate::game::ServerGame<'_> {
         list: &[(usize, usize)],
         mut test: impl FnMut(&adv::Criterion, &dyn adv::World) -> bool,
     ) {
+        self.trigger_criteria_reading(lp, tree, list, |c, view, _| test(c, view));
+    }
+    /// `trigger_criteria_with`, for a test that also reads the acting player's turn.
+    fn trigger_criteria_reading(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        tree: &Tree,
+        list: &[(usize, usize)],
+        mut test: impl FnMut(
+            &adv::Criterion,
+            &dyn adv::World,
+            &crate::game::server_side::ServerTurn,
+        ) -> bool,
+    ) {
         if self.server.players.actor_fake() {
             return;
         }
@@ -1074,7 +1088,7 @@ impl crate::game::ServerGame<'_> {
                 {
                     continue;
                 }
-                if test(c, &view) {
+                if test(c, &view, lp) {
                     hits.push((ai, ci));
                 }
             }
@@ -1636,9 +1650,9 @@ impl crate::game::ServerGame<'_> {
         if list.is_empty() {
             return;
         }
-        let stacks: Vec<ItemView> = held().map(item_view).collect();
         let me = self.player_entity_for(lp, "minecraft:inventory_changed");
-        self.trigger_criteria(lp, &tree, &list, move |c, w| {
+        self.trigger_criteria_reading(lp, &tree, &list, move |c, w, lp| {
+            let c = &c.conditions;
             let slots = &c["slots"];
             let range = |k: &str, v: f64| {
                 let r = &slots[k];
@@ -1655,8 +1669,14 @@ impl crate::game::ServerGame<'_> {
                 .as_array()
                 .map(|a| a.iter().collect())
                 .unwrap_or_default();
-            for s in &stacks {
-                wanted.retain(|p| !adv::item(p, s, w));
+            let pl = &lp.common.pl;
+            let held = pl.inventory.iter().chain(pl.armor.iter());
+            for s in held.chain(std::iter::once(&pl.offhand)).flatten() {
+                let view = std::cell::OnceCell::new();
+                wanted.retain(|p| {
+                    let view = || view.get_or_init(|| item_view(s));
+                    !adv::item_deferred(p, &s.item, s.count, view, w)
+                });
             }
             // `InventoryChangeTrigger.TriggerInstance`'s `player`
             // (`ContextAwarePredicate`), tested by `SimpleCriterionTrigger.trigger`.

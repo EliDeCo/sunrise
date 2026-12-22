@@ -204,6 +204,29 @@ mod tests {
         assert!(!holds(16));
     }
 
+    /// A patch names `minecraft:damage` as `damage` too, set or removed.
+    #[test]
+    fn bare_patch_keys_replace_the_prototype_component() {
+        let stored = |components: &str| {
+            let snbt = format!("{{item:{{id:\"minecraft:iron_sword\",components:{components}}}}}");
+            sunrise_core::nbt::parse_snbt(&snbt).unwrap().0
+        };
+        let prototypes = |_: &str, patch: &[(String, Option<Tag>)]| {
+            let prototype: Compound = [("minecraft:damage".into(), Tag::Int(0))].into();
+            crate::loot::copy::stack_components(Some(&prototype), patch)
+        };
+        let holds = |patch: &str, damage: i32| {
+            let components: Compound =
+                [("minecraft:container".into(), Tag::List(vec![stored(patch)]))].into();
+            let matchers = json!({"predicates": {"container": {"items": {"contains": [
+                {"components": {"minecraft:damage": damage}}]}}}});
+            components_match(&matchers, &components, &prototypes, &|_, _, _| false)
+        };
+        assert!(holds("{damage:7}", 7));
+        assert!(!holds("{damage:7}", 0));
+        assert!(!holds("{\"!damage\":{}}", 0));
+    }
+
     /// `LocationCheck`'s offset codec is `Codec.INT`: a fraction truncates, a 33-bit value
     /// wraps, a negative one stays negative, and a string refuses to load.
     #[test]
