@@ -22,6 +22,7 @@ pub fn bind_world_registry_tags(
     structure_holders: Option<&std::collections::BTreeSet<String>>, // LOOKUP
 ) -> Result<()> {
     items.bind_enchantment_tags(root, tag_files)?;
+    items.bind_instrument_tags(root, tag_files)?;
     items.bind_registry_tags(
         root,
         tag_files,

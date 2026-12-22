@@ -640,3 +640,394 @@ fn luck_reaches_a_nested_tables_pools() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+const REGULAR_GOAT_HORNS: [&str; 4] = [
+    "minecraft:ponder_goat_horn",
+    "minecraft:sing_goat_horn",
+    "minecraft:seek_goat_horn",
+    "minecraft:feel_goat_horn",
+];
+
+fn write_regular_goat_horn_data(root: &std::path::Path) {
+    let inst_dir = root.join("data/minecraft/instrument");
+    let tag_dir = root.join("data/minecraft/tags/instrument");
+    fs::create_dir_all(&inst_dir).unwrap();
+    fs::create_dir_all(&tag_dir).unwrap();
+    for (idx, id) in REGULAR_GOAT_HORNS.iter().enumerate() {
+        let name = id.strip_prefix("minecraft:").unwrap();
+        fs::write(
+            inst_dir.join(format!("{name}.json")),
+            format!(
+                r#"{{"description":{{"translate":"instrument.minecraft.{name}"}},"range":256.0,"sound_event":"minecraft:item.goat_horn.sound.{idx}","use_duration":7.0}}"#
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        tag_dir.join("regular_goat_horns.json"),
+        r#"{"values":["minecraft:ponder_goat_horn","minecraft:sing_goat_horn","minecraft:seek_goat_horn","minecraft:feel_goat_horn"]}"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn set_instrument_tag_picks_in_vanilla_order_and_advances_rng() {
+    let seq = NEXT_LUCK_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "sunrise-loot-instrument-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("data/minecraft/loot_table/test")).unwrap();
+    fs::write(root.join("items.json"), r#"{"minecraft:goat_horn":{}}"#).unwrap();
+    write_regular_goat_horn_data(&root);
+    fs::write(
+        root.join("data/minecraft/loot_table/test/horn.json"),
+        r##"{"type":"minecraft:chest","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:goat_horn"}],"modifier":{"type":"minecraft:set_instrument","options":"#minecraft:regular_goat_horns"}}]}"##,
+    )
+    .unwrap();
+
+    let defaults = sunrise_world::item_defaults::shared(&root).unwrap();
+    let items = Items::catalog(&root, &PackOverlay::NONE, &defaults).unwrap();
+    let rows = Rows::of_items(&items);
+    let reads = StubReads::new();
+    let facts = blank_facts();
+
+    let mut seen = std::collections::BTreeSet::new();
+    // Seeds below 4096 share their first power-of-two draw, so spread them.
+    for seed in (0..64).map(|i| i << 32) {
+        let mut random = LegacyRandom::new(seed);
+        let stacks = roll_named(
+            &items,
+            &rows,
+            &reads,
+            &facts,
+            "minecraft:test/horn",
+            &mut random,
+        )
+        .unwrap();
+        assert_eq!(stacks.len(), 1, "seed {seed}");
+        assert_eq!(stacks[0].item.as_ref(), "minecraft:goat_horn");
+
+        let mut reference = LegacyRandom::new(seed);
+        let pick = reference.next_int_bound(4).unwrap() as usize;
+        let expected = REGULAR_GOAT_HORNS[pick];
+        let got = stacks[0]
+            .data()
+            .and_then(|d| d.other("minecraft:instrument"))
+            .and_then(|tag| match tag {
+                sunrise_core::nbt::Tag::String(s) => Some(s.to_string_lossy()),
+                _ => None,
+            });
+        assert_eq!(got.as_deref(), Some(expected), "seed {seed}");
+        assert_eq!(
+            crate::items::instrument_id(&stacks[0]).as_deref(),
+            Some(expected),
+            "seed {seed}"
+        );
+        assert_eq!(
+            <(u64, Option<f64>)>::from(&random),
+            <(u64, Option<f64>)>::from(&reference),
+            "seed {seed}"
+        );
+        seen.insert(expected);
+    }
+    assert_eq!(seen.len(), REGULAR_GOAT_HORNS.len());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pillager_outpost_chest_sets_goat_horn_instruments_and_preserves_java_rng_stream() {
+    let seq = NEXT_LUCK_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root =
+        std::env::temp_dir().join(format!("sunrise-loot-outpost-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("data/minecraft/loot_table/chests")).unwrap();
+    fs::create_dir_all(root.join("data/minecraft/enchantment")).unwrap();
+    fs::create_dir_all(root.join("data/minecraft/tags/enchantment")).unwrap();
+    fs::write(
+        root.join("items.json"),
+        r#"{
+            "minecraft:crossbow":{"minecraft:max_stack_size":1},
+            "minecraft:wheat":{"minecraft:max_stack_size":64},
+            "minecraft:potato":{"minecraft:max_stack_size":64},
+            "minecraft:carrot":{"minecraft:max_stack_size":64},
+            "minecraft:dark_oak_log":{"minecraft:max_stack_size":64},
+            "minecraft:experience_bottle":{"minecraft:max_stack_size":64},
+            "minecraft:string":{"minecraft:max_stack_size":64},
+            "minecraft:arrow":{"minecraft:max_stack_size":64},
+            "minecraft:tripwire_hook":{"minecraft:max_stack_size":64},
+            "minecraft:iron_ingot":{"minecraft:max_stack_size":64},
+            "minecraft:book":{"minecraft:max_stack_size":64},
+            "minecraft:enchanted_book":{"minecraft:max_stack_size":1},
+            "minecraft:goat_horn":{"minecraft:max_stack_size":1},
+            "minecraft:sentry_armor_trim_smithing_template":{"minecraft:max_stack_size":64}
+        }"#,
+    )
+    .unwrap();
+    write_regular_goat_horn_data(&root);
+    fs::write(
+        root.join("data/minecraft/enchantment/unbreaking.json"),
+        r##"{"anvil_cost":2,"description":{"translate":"enchantment.minecraft.unbreaking"},"max_cost":{"base":55,"per_level_above_first":8},"max_level":3,"min_cost":{"base":5,"per_level_above_first":8},"slots":["any"],"supported_items":"#minecraft:enchantable/durability","weight":5}"##,
+    )
+    .unwrap();
+    fs::write(
+        root.join("data/minecraft/tags/enchantment/on_random_loot.json"),
+        r#"{"values":["minecraft:unbreaking"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("data/minecraft/loot_table/chests/pillager_outpost.json"),
+        r##"{
+            "type":"minecraft:chest",
+            "pools":[
+                {"rolls":{"type":"minecraft:uniform","min":0,"max":1},"entries":[{"type":"minecraft:item","name":"minecraft:crossbow"}]},
+                {"rolls":{"type":"minecraft:uniform","min":2,"max":3},"entries":[
+                    {"type":"minecraft:item","name":"minecraft:wheat","weight":7,"modifier":{"type":"minecraft:set_count","count":{"type":"minecraft:uniform","min":3,"max":5}}},
+                    {"type":"minecraft:item","name":"minecraft:potato","weight":5,"modifier":{"type":"minecraft:set_count","count":{"type":"minecraft:uniform","min":2,"max":5}}},
+                    {"type":"minecraft:item","name":"minecraft:carrot","weight":5,"modifier":{"type":"minecraft:set_count","count":{"type":"minecraft:uniform","min":3,"max":5}}}
+                ]},
+                {"rolls":{"type":"minecraft:uniform","min":1,"max":3},"entries":[
+                    {"type":"minecraft:item","name":"minecraft:dark_oak_log","modifier":{"type":"minecraft:set_count","count":{"type":"minecraft:uniform","min":2,"max":3}}}
+                ]},
+                {"rolls":{"type":"minecraft:uniform","min":2,"max":3},"entries":[
+                    {"type":"minecraft:item","name":"minecraft:experience_bottle","weight":7},
+                    {"type":"minecraft:item","name":"minecraft:string","weight":4,"modifier":{"type":"minecraft:set_count","count":{"type":"minecraft:uniform","min":1,"max":6}}},
+                    {"type":"minecraft:item","name":"minecraft:arrow","weight":4,"modifier":{"type":"minecraft:set_count","count":{"type":"minecraft:uniform","min":2,"max":7}}},
+                    {"type":"minecraft:item","name":"minecraft:tripwire_hook","weight":3,"modifier":{"type":"minecraft:set_count","count":{"type":"minecraft:uniform","min":1,"max":3}}},
+                    {"type":"minecraft:item","name":"minecraft:iron_ingot","weight":3,"modifier":{"type":"minecraft:set_count","count":{"type":"minecraft:uniform","min":1,"max":3}}},
+                    {"type":"minecraft:item","name":"minecraft:book","modifier":{"type":"minecraft:enchant_randomly","options":"#minecraft:on_random_loot"}}
+                ]},
+                {"rolls":{"type":"minecraft:uniform","min":0,"max":1},"entries":[{"type":"minecraft:item","name":"minecraft:goat_horn"}],"modifier":{"type":"minecraft:set_instrument","options":"#minecraft:regular_goat_horns"}},
+                {"rolls":1,"entries":[
+                    {"type":"minecraft:empty","weight":3},
+                    {"type":"minecraft:item","name":"minecraft:sentry_armor_trim_smithing_template","modifier":{"type":"minecraft:set_count","count":2}}
+                ]}
+            ],
+            "random_sequence":"minecraft:chests/pillager_outpost"
+        }"##,
+    )
+    .unwrap();
+
+    let defaults = sunrise_world::item_defaults::shared(&root).unwrap();
+    let items = Items::catalog(&root, &PackOverlay::NONE, &defaults).unwrap();
+    let rows = Rows::of_items(&items);
+    let reads = StubReads::new();
+    let facts = blank_facts();
+
+    let mut horn_count = 0usize;
+    let mut seen_horns = std::collections::BTreeSet::new();
+    let mut trim_after_horn = 0usize;
+    for seed in 0..120 {
+        let mut random = LegacyRandom::new(seed);
+        let stacks = roll_named(
+            &items,
+            &rows,
+            &reads,
+            &facts,
+            "minecraft:chests/pillager_outpost",
+            &mut random,
+        )
+        .unwrap();
+
+        // Mirror Java 26.3's exact RNG draws across all 6 pools of `chests/pillager_outpost`.
+        let mut r = LegacyRandom::new(seed);
+        let uniform = |r: &mut LegacyRandom, min: i32, max: i32| -> i32 {
+            min + r.next_int_bound(max - min + 1).unwrap()
+        };
+        let mut expected: Vec<(String, i32, Option<String>)> = Vec::new();
+        // Pool 0: crossbow
+        for _ in 0..uniform(&mut r, 0, 1) {
+            expected.push(("minecraft:crossbow".into(), 1, None));
+        }
+        // Pool 1: wheat(7), potato(5), carrot(5)
+        for _ in 0..uniform(&mut r, 2, 3) {
+            let pick = r.next_int_bound(17).unwrap();
+            if pick < 7 {
+                expected.push(("minecraft:wheat".into(), uniform(&mut r, 3, 5), None));
+            } else if pick < 12 {
+                expected.push(("minecraft:potato".into(), uniform(&mut r, 2, 5), None));
+            } else {
+                expected.push(("minecraft:carrot".into(), uniform(&mut r, 3, 5), None));
+            }
+        }
+        // Pool 2: dark_oak_log
+        for _ in 0..uniform(&mut r, 1, 3) {
+            expected.push(("minecraft:dark_oak_log".into(), uniform(&mut r, 2, 3), None));
+        }
+        // Pool 3: exp_bottle(7), string(4), arrow(4), tripwire_hook(3), iron_ingot(3), book(1)
+        for _ in 0..uniform(&mut r, 2, 3) {
+            let pick = r.next_int_bound(22).unwrap();
+            if pick < 7 {
+                expected.push(("minecraft:experience_bottle".into(), 1, None));
+            } else if pick < 11 {
+                expected.push(("minecraft:string".into(), uniform(&mut r, 1, 6), None));
+            } else if pick < 15 {
+                expected.push(("minecraft:arrow".into(), uniform(&mut r, 2, 7), None));
+            } else if pick < 18 {
+                expected.push((
+                    "minecraft:tripwire_hook".into(),
+                    uniform(&mut r, 1, 3),
+                    None,
+                ));
+            } else if pick < 21 {
+                expected.push(("minecraft:iron_ingot".into(), uniform(&mut r, 1, 3), None));
+            } else {
+                let _ = r.next_int_bound(1).unwrap();
+                let _ = uniform(&mut r, 1, 3);
+                expected.push(("minecraft:enchanted_book".into(), 1, None));
+            }
+        }
+        // Pool 4: goat_horn with set_instrument #minecraft:regular_goat_horns
+        let rolled_horn = uniform(&mut r, 0, 1) == 1;
+        if rolled_horn {
+            let inst = REGULAR_GOAT_HORNS[r.next_int_bound(4).unwrap() as usize];
+            expected.push(("minecraft:goat_horn".into(), 1, Some(inst.into())));
+            horn_count += 1;
+            seen_horns.insert(inst);
+        }
+        // Pool 5: empty(3), sentry_armor_trim_smithing_template(1, count 2)
+        if r.next_int_bound(4).unwrap() == 3 {
+            expected.push((
+                "minecraft:sentry_armor_trim_smithing_template".into(),
+                2,
+                None,
+            ));
+            if rolled_horn {
+                trim_after_horn += 1;
+            }
+        }
+
+        let got: Vec<(String, i32, Option<String>)> = stacks
+            .iter()
+            .map(|s| {
+                let explicit_inst = s
+                    .data()
+                    .and_then(|d| d.other("minecraft:instrument"))
+                    .and_then(|tag| match tag {
+                        sunrise_core::nbt::Tag::String(v) => Some(v.to_string_lossy()),
+                        _ => None,
+                    });
+                (s.item.to_string(), s.count as i32, explicit_inst)
+            })
+            .collect();
+        assert_eq!(got, expected, "seed {seed}");
+        assert_eq!(
+            <(u64, Option<f64>)>::from(&random),
+            <(u64, Option<f64>)>::from(&r),
+            "seed {seed} RNG state drifted"
+        );
+    }
+    assert!(horn_count > 40, "expected horns across 120 seeds");
+    assert_eq!(seen_horns.len(), REGULAR_GOAT_HORNS.len());
+    assert!(
+        trim_after_horn > 0,
+        "expected seeds with both horn and Pool 5 trim"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_catalog_refuses_an_unknown_instrument_or_instrument_tag() {
+    for (options, known) in [
+        ("minecraft:ponder_goat_horn", true),
+        ("minecraft:missing_horn", false),
+        ("#minecraft:missing_horns", false),
+    ] {
+        let seq = NEXT_LUCK_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "sunrise-loot-instrument-unknown-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data/minecraft/loot_table/test")).unwrap();
+        fs::write(root.join("items.json"), r#"{"minecraft:goat_horn":{}}"#).unwrap();
+        write_regular_goat_horn_data(&root);
+        fs::write(
+            root.join("data/minecraft/loot_table/test/horn.json"),
+            format!(
+                r#"{{"pools":[{{"rolls":1,"entries":[{{"type":"minecraft:item","name":"minecraft:goat_horn"}}],"modifier":{{"type":"minecraft:set_instrument","options":"{options}"}}}}]}}"#
+            ),
+        )
+        .unwrap();
+        let defaults = sunrise_world::item_defaults::shared(&root).unwrap();
+        match Items::catalog(&root, &PackOverlay::NONE, &defaults) {
+            Ok(_) => assert!(known, "{options} loaded"),
+            Err(error) => {
+                let error = error.to_string();
+                assert!(
+                    !known && error.contains("missing_horn"),
+                    "{options}: {error}"
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn set_random_potion_tag_picks_in_vanilla_order_and_advances_rng() {
+    let seq = NEXT_LUCK_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "sunrise-loot-potion-tag-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("data/minecraft/loot_table/test")).unwrap();
+    fs::create_dir_all(root.join("data/minecraft/tags/potion")).unwrap();
+    fs::write(root.join("items.json"), r#"{"minecraft:potion":{}}"#).unwrap();
+    fs::write(
+        root.join("data/minecraft/tags/potion/test_potions.json"),
+        r#"{"values":["minecraft:water","minecraft:night_vision","minecraft:swiftness"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("data/minecraft/loot_table/test/potion.json"),
+        r##"{"type":"minecraft:chest","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:potion"}],"modifier":{"type":"minecraft:set_random_potion","options":"#minecraft:test_potions"}}]}"##,
+    )
+    .unwrap();
+
+    let defaults = sunrise_world::item_defaults::shared(&root).unwrap();
+    let mut items = Items::catalog(&root, &PackOverlay::NONE, &defaults).unwrap();
+    items.set_tags(
+        crate::items::TagRegistry::Potion,
+        std::collections::HashMap::from([(
+            "minecraft:test_potions".into(),
+            vec![
+                "minecraft:water".into(),
+                "minecraft:night_vision".into(),
+                "minecraft:swiftness".into(),
+            ],
+        )]),
+    );
+    let rows = Rows::of_items(&items);
+    let reads = StubReads::new();
+    let facts = blank_facts();
+    let order = [
+        "minecraft:water",
+        "minecraft:night_vision",
+        "minecraft:swiftness",
+    ];
+
+    for seed in 0..24 {
+        let mut random = LegacyRandom::new(seed);
+        let stacks = roll_named(
+            &items,
+            &rows,
+            &reads,
+            &facts,
+            "minecraft:test/potion",
+            &mut random,
+        )
+        .unwrap();
+        let mut reference = LegacyRandom::new(seed);
+        let expected = order[reference.next_int_bound(3).unwrap() as usize];
+        assert_eq!(stacks[0].potion(), Some(expected), "seed {seed}");
+        assert_eq!(
+            <(u64, Option<f64>)>::from(&random),
+            <(u64, Option<f64>)>::from(&reference),
+            "seed {seed}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}

@@ -195,6 +195,7 @@ impl MapRegistries for WorldRegistries<'_> {
                 if let Some(tag_registry) = match registry {
                     "minecraft:worldgen/biome" => Some(TagRegistry::Biome),
                     "minecraft:enchantment" => Some(TagRegistry::Enchantment),
+                    "minecraft:instrument" => Some(TagRegistry::Instrument),
                     "minecraft:worldgen/structure" => Some(TagRegistry::Structure),
                     "minecraft:potion" => Some(TagRegistry::Potion),
                     "minecraft:damage_type" => Some(TagRegistry::DamageType),

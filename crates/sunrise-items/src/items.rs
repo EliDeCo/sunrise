@@ -866,7 +866,7 @@ pub struct Items {
     /// place, first occurrence kept), the order `TagSlotDisplay` resolves.
     pub item_tag_order: HashMap<String, Vec<String>>,
     pub(crate) item_tag_names: Option<ItemTagNames>,
-    tags_loaded: [bool; 10],
+    tags_loaded: [bool; 11],
     /// Block tags in the same order.
     pub block_tag_order: HashMap<String, Vec<String>>,
     /// Fluid tags in the same order.
@@ -875,6 +875,8 @@ pub struct Items {
     pub biome_tag_order: Arc<HashMap<String, Vec<String>>>,
     /// Enchantment tags in `TagLoader` order (`enchantment`).
     pub enchantment_tag_order: Arc<HashMap<String, Vec<String>>>,
+    /// Instrument tags in `TagLoader` order (`instrument`).
+    pub instrument_tag_order: Arc<HashMap<String, Vec<String>>>,
     /// Structure tags in `TagLoader` order (`worldgen/structure`).
     pub structure_tag_order: Arc<HashMap<String, Vec<String>>>,
     /// Potion tags in `TagLoader` order (`potion`).
@@ -901,6 +903,8 @@ pub struct Items {
 struct CatalogSources {
     rows: [FxHashMap<String, u32>; 4], // LOOKUP
     block_tags: FxHashSet<String>,     // LOOKUP
+    instruments: Arc<HashMap<String, Instrument>>,
+    instrument_tags: Arc<HashMap<String, Vec<String>>>,
     registry: Option<Arc<dyn sunrise_world::loot::bind::LootRegistry>>,
 }
 
@@ -932,6 +936,8 @@ impl CatalogSources {
         Self {
             rows,
             block_tags: items.block_tags.keys().cloned().collect(), // ORDER-FREE: collected into a set
+            instruments: Arc::clone(&items.instruments),
+            instrument_tags: Arc::clone(&items.instrument_tag_order),
             registry: sunrise_world::native_load_hooks::loot_registry(),
         }
     }
@@ -962,18 +968,20 @@ impl sunrise_world::loot::bind::GenerationSources for CatalogSources {
 
     fn has_entry(
         &self,
-        _registry: sunrise_world::loot::kinds::RegistryKind,
-        _id: &Identifier,
+        registry: sunrise_world::loot::kinds::RegistryKind,
+        id: &Identifier,
     ) -> bool {
-        true
+        registry != sunrise_world::loot::kinds::RegistryKind::Instrument
+            || self.instruments.contains_key(id.as_str())
     }
 
     fn has_tag(
         &self,
-        _registry: sunrise_world::loot::kinds::RegistryKind,
-        _tag: &Identifier,
+        registry: sunrise_world::loot::kinds::RegistryKind,
+        tag: &Identifier,
     ) -> bool {
-        true
+        registry != sunrise_world::loot::kinds::RegistryKind::Instrument
+            || self.instrument_tags.contains_key(tag.as_str())
     }
 
     fn has_row_tag(&self, registry: sunrise_world::rows::RowRegistry, tag: &Identifier) -> bool {
@@ -1013,6 +1021,7 @@ impl Default for Items {
             fluid_tag_order: Default::default(),
             biome_tag_order: Default::default(),
             enchantment_tag_order: Default::default(),
+            instrument_tag_order: Default::default(),
             structure_tag_order: Default::default(),
             potion_tag_order: Default::default(),
             damage_type_tag_order: Default::default(),
@@ -1097,6 +1106,7 @@ impl Items {
             },
             biome_tag_order: Arc::clone(&self.biome_tag_order),
             enchantment_tag_order: Arc::clone(&self.enchantment_tag_order),
+            instrument_tag_order: Arc::clone(&self.instrument_tag_order),
             structure_tag_order: Arc::clone(&self.structure_tag_order),
             potion_tag_order: Arc::clone(&self.potion_tag_order),
             damage_type_tag_order: Arc::clone(&self.damage_type_tag_order),
@@ -1368,6 +1378,7 @@ pub enum TagRegistry {
     EntityType,
     Biome,
     Enchantment,
+    Instrument,
     Structure,
     Potion,
     DamageType,
@@ -1977,6 +1988,15 @@ impl Items {
         Ok(())
     }
 
+    /// Bind `instrument` tags against the currently installed instrument definitions.
+    pub fn bind_instrument_tags(&mut self, root: &Path, overlay: &PackOverlay) -> Result<()> {
+        let tags = tag_layers::load(root, "instrument", overlay, |id| {
+            self.instruments.contains_key(id)
+        })?;
+        self.set_tags(TagRegistry::Instrument, tags);
+        Ok(())
+    }
+
     /// Load from resource files when there is no staged world registry snapshot.
     pub fn load_resource_registries(
         &mut self,
@@ -1989,6 +2009,7 @@ impl Items {
             load_instruments(root, overlay),
         );
         self.bind_enchantment_tags(root, overlay)?;
+        self.bind_instrument_tags(root, overlay)?;
         Ok(())
     }
 
@@ -2113,6 +2134,11 @@ impl Items {
                 &previous.enchantment_tag_order,
             ),
             (
+                TagRegistry::Instrument,
+                &mut self.instrument_tag_order,
+                &previous.instrument_tag_order,
+            ),
+            (
                 TagRegistry::Structure,
                 &mut self.structure_tag_order,
                 &previous.structure_tag_order,
@@ -2188,6 +2214,10 @@ impl Items {
                 self.enchantment_tag_order = Arc::new(tags);
                 self.tags_loaded[registry as usize] = true;
             }
+            TagRegistry::Instrument => {
+                self.instrument_tag_order = Arc::new(tags);
+                self.tags_loaded[registry as usize] = true;
+            }
             TagRegistry::Structure => {
                 self.structure_tag_order = Arc::new(tags);
                 self.tags_loaded[registry as usize] = true;
@@ -2236,6 +2266,7 @@ impl Items {
             TagRegistry::EntityType => self.entity_type_tags.ordered(),
             TagRegistry::Biome => &self.biome_tag_order,
             TagRegistry::Enchantment => &self.enchantment_tag_order,
+            TagRegistry::Instrument => &self.instrument_tag_order,
             TagRegistry::Structure => &self.structure_tag_order,
             TagRegistry::Potion => &self.potion_tag_order,
             TagRegistry::DamageType => &self.damage_type_tag_order,
