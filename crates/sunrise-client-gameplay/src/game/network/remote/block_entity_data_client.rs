@@ -14,6 +14,22 @@ impl crate::game::ClientGame<'_> {
         source: BlockEntityDataSource,
         tag: &Tag,
     ) {
+        if let Some(p) = self
+            .client
+            .remote
+            .as_mut()
+            .and_then(|r| r.predictions.get_mut(&pos))
+            && (!p.data_before.is_empty() || !p.entity_data.is_empty())
+        {
+            if source != BlockEntityDataSource::Chunk {
+                self.keep_entity_data_for_ack(pos, kind, source, tag);
+                return;
+            }
+            // A fresh chunk supersedes all packets for the previous resident.
+            p.entity_data.clear();
+            p.data_before.clear();
+            p.data_writes.clear();
+        }
         let Some(name) = self
             .client
             .remote
@@ -75,7 +91,11 @@ impl crate::game::ClientGame<'_> {
                     name,
                 ) == Some(true)
             {
+                let revision = m.revision();
                 m.merge_update_tag(fields);
+                if m.revision() != revision {
+                    self.invalidate_predicted_entity_render(lp, pos);
+                }
                 if source == BlockEntityDataSource::UpdatePacket || !fields.is_empty() {
                     self.notify_block_entity_data_received(lp, pos, source, fields);
                 }
@@ -185,6 +205,17 @@ impl crate::game::ClientGame<'_> {
             .as_mut()
             .and_then(|r| r.predictions.get_mut(&pos))
         {
+            if prediction.entity_data.len() == KEPT
+                && !prediction.data_before.is_empty()
+                && let Some((last_kind, last_source, Tag::Compound(kept))) =
+                    prediction.entity_data.last_mut()
+                && *last_kind == kind
+                && *last_source == source
+                && let Tag::Compound(fields) = tag
+            {
+                kept.extend(fields.clone());
+                return;
+            }
             if prediction.entity_data.len() == KEPT {
                 prediction.entity_data.remove(0);
             }

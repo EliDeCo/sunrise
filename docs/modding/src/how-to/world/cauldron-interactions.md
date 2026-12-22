@@ -213,6 +213,21 @@ block-use packet again. This local phase still runs if the server's item-on-bloc
 phase consumes the click. Only a pass on both sides allows the same hand's air
 use and then, if that passes, the other hand's turn.
 
+For a client mod's own block-use callback, `ClientHost::predict_set_block` can
+predict a block-state write. `ClientHost::predict_set_block_entity_data(pos,
+&data)` replaces the mod-owned NBT payload of the locally loaded block
+entity at `pos`. It returns `false` outside a block-use prediction, when the
+target is not a loaded mod block entity, or when the data cannot be applied.
+The change is immediately visible to client reads and rendering. The server
+remains authoritative. At acknowledgement the client restores the original
+payload, then applies the server updates received while prediction was pending.
+An acknowledgement without an update restores the original payload exactly.
+
+Several pending block-use predictions can overlap the same position. Each
+acknowledgement or rollback settles only the writes covered by that prediction
+sequence; later pending writes remain visible until they settle. Once no
+prediction remains, the latest server NBT is visible.
+
 The original swing policy applies. Changing the selected slot, held stacks,
 eye position, aim direction or reach before the result supersedes the pending
 item turn. For example, walking without turning cannot redirect an empty

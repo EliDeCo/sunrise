@@ -1,6 +1,6 @@
 //! The client's open use prediction (`BlockStatePredictionHandler.startPredicting`) and mods' writes in it.
 use crate::game::ClientGame;
-use mod_api::{BlockUpdateFlags, Hand};
+use mod_api::{BlockUpdateFlags, Compound, Hand};
 use sunrise_core::position::BlockPos;
 use sunrise_gameplay_common::game::cake_eligibility::CakeEligibilityGameExt1 as _;
 use sunrise_gameplay_common::game::commands_common::Slot;
@@ -121,6 +121,23 @@ impl ClientGame<'_> {
         }
         self.predict_blocks(lp, &changes, open.sequence);
         true
+    }
+
+    /// Predict a loaded mod block entity's payload until the server acknowledges this use.
+    pub fn predict_set_block_entity_data(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: [i32; 3],
+        data: &Compound,
+    ) -> bool {
+        let Some(open) = self.use_prediction() else {
+            return false;
+        };
+        let [x, y, z] = pos;
+        if !lp.common.lv.world.is_loaded_at(x, y, z) {
+            return false;
+        }
+        self.predict_block_entity_data(lp, pos, data, open.sequence)
     }
 
     /// `Inventory.setItem` while predicting: the slot keeps the write until the server's slot sync.

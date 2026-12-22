@@ -13,6 +13,10 @@ pub trait UsePredictionClientHost {
         flags: BlockUpdateFlags,
     ) -> bool;
     /// Side: client.
+    /// Replaces a loaded mod block entity's payload during a predicted block use. Returns false outside that scope or if the write is rejected.
+    /// The acknowledgement restores the previous payload and applies any server updates received during prediction.
+    fn predict_set_block_entity_data(&mut self, pos: [i32; 3], data: &Compound) -> bool;
+    /// Side: client.
     /// `Inventory.setItem` in a block use's prediction, numbered as `PlayerRef::with_inventory`; as in vanilla only the server's slot sync corrects it. False elsewhere, past slot 42 or for a bad stack.
     fn predict_set_inventory_slot(&mut self, slot: u32, stack: Option<ItemStack>) -> bool;
 }
