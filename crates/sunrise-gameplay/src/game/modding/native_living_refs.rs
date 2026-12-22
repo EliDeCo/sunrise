@@ -115,6 +115,27 @@ pub(in crate::game::server_side) fn equipment_stack(stack: Option<ItemStack>) ->
     stack.filter(|s| s.count > 0 && &*s.item != "minecraft:air")
 }
 
+/// What a wear did to a slot.
+pub(in crate::game) enum Worn {
+    /// The slot is gone, a hook rewrote it, or the target takes no wear: nothing was written.
+    Skipped,
+    /// The wear left the stack as it was.
+    Unchanged,
+    /// The worn stack is written; the stack that broke, if it did.
+    Written(Option<ItemStack>),
+}
+
+/// How many writes a mob's hands and armour have taken; none for another target.
+pub(in crate::game) fn equipment_writes(
+    lp: &crate::game::server_side::ServerTurn,
+    target: Target,
+) -> Option<u64> {
+    match target {
+        Target::Mob(id) => mob_body(lp, id).map(Mob::equipment_writes),
+        _ => None,
+    }
+}
+
 impl ServerGame<'_> {
     /// What a living handle names now: a player, a mob, an armor stand or the dragon.
     pub(in crate::game) fn native_living_target(
@@ -1092,40 +1113,65 @@ impl ServerGame<'_> {
                 })
                 .flatten();
         }
-        let stack = self
-            .equipment_stack_for(lp, target, slot)?
-            .project()
-            .into_owned();
+        match self.worn_equipment(lp, living, target, slot, amount) {
+            Worn::Written(broken) => broken,
+            Worn::Unchanged | Worn::Skipped => None,
+        }
+    }
+
+    /// The wear of a mob's, stand's or dragon's `slot`, and what became of it: the wear is not
+    /// written when a hook it asked has written the slot meanwhile, whatever value it left.
+    pub(in crate::game) fn worn_equipment(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        living: LivingRef,
+        target: Target,
+        slot: EquipmentSlot,
+        amount: i32,
+    ) -> Worn {
+        let Some(stack) = self
+            .equipment_stack_for(lp, target, slot)
+            .map(|stack| stack.project().into_owned())
+        else {
+            return Worn::Skipped;
+        };
+        let writes = equipment_writes(lp, target);
         let wearer = super::durability::Wearer::Living(living.id().get());
         let (updated, broken) = self.damage_stack_worn(lp, &stack, amount, wearer);
+        if equipment_writes(lp, target) != writes {
+            return Worn::Skipped;
+        }
         if updated.as_ref() == Some(&stack) {
-            return None;
+            return Worn::Unchanged;
         }
         if self
-            .living_equipment_stack(lp, living, slot)?
-            .project()
-            .as_ref()
-            != &stack
+            .living_equipment_stack(lp, living, slot)
+            .is_none_or(|now| now.project().as_ref() != &stack)
         {
-            return None;
+            return Worn::Skipped;
         }
         match target {
             Target::Mob(id) => {
-                mob_body_mut(lp, id)?.set_equipment_stack(slot as usize, updated);
+                let Some(mob) = mob_body_mut(lp, id) else {
+                    return Worn::Skipped;
+                };
+                mob.set_equipment_stack(slot as usize, updated);
             }
             Target::Stand(id) => {
                 let lv = &mut lp.common.lv;
-                body_by_id_mut(&lv.store, &mut lv.bodies.armor_stands, id)?
-                    .equipment
-                    .set(slot as usize, updated);
+                let Some(stand) = body_by_id_mut(&lv.store, &mut lv.bodies.armor_stands, id) else {
+                    return Worn::Skipped;
+                };
+                stand.equipment.set(slot as usize, updated);
             }
             Target::Dragon(id) => {
                 let lv = &mut lp.common.lv;
-                body_by_id_mut(&lv.store, &mut lv.bodies.dragons, id)?
-                    .equipment
-                    .set(slot as usize, updated);
+                let Some(dragon) = body_by_id_mut(&lv.store, &mut lv.bodies.dragons, id) else {
+                    return Worn::Skipped;
+                };
+                dragon.equipment.set(slot as usize, updated);
             }
-            _ => return None,
+            _ => return Worn::Skipped,
         }
         if broken.is_some() {
             let event =
@@ -1134,7 +1180,7 @@ impl ServerGame<'_> {
             // the coupled break event on the same immediate side of the rollback boundary.
             self.broadcast_entity_event_immediate(lp, living.entity(), event as u8);
         }
-        broken
+        Worn::Written(broken)
     }
 
     pub fn damage_player_equipment(

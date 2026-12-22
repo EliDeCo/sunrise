@@ -15,8 +15,9 @@ pub enum MobCrossbowError {
     /// or the Ender Dragon.
     Stale,
     /// A transaction is open (the level tick's own around each listener
-    /// too), a suspended one is parked, the mob's crossbow is mid-volley, or
-    /// the mob is held out of the level for its own tick.
+    /// too), a suspended one is parked, a root commit is still telling its
+    /// listeners, the mob's crossbow is mid-volley, or the mob is held out of
+    /// the level for its own tick.
     Busy,
     /// The hand holds no `minecraft:crossbow`.
     NotCrossbow,

@@ -452,7 +452,7 @@ pub trait MobsBackendMut {
     ) -> Result<u32, MobCrossbowError>;
     /// Side: server.
     /// `CrossbowItem.performShooting` for the loaded crossbow in the mob's `hand`, along `aim`
-    /// (any non-zero length) at `power` in `0..=10` with `inaccuracy` in `0..=100`: anything
+    /// (a finite vector that can be normalised) at `power` in `0..=10` with `inaccuracy` in `0..=100`: anything
     /// outside is `InvalidShot`. Vanilla's mobs shoot at power 1.6 with inaccuracy
     /// `14 - 4 * difficulty`, aiming a third of the way up the target and lifting the aim by a
     /// fifth of the horizontal distance.

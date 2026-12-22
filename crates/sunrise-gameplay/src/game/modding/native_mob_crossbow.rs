@@ -1,10 +1,11 @@
 //! A mob's crossbow for native server mods, through a `MobRef`: `CrossbowItem.tryLoadProjectiles`
 //! from a stack the mod holds, and `CrossbowItem.performShooting` along the mod's aim.
 use super::native_living_flags::live_mob;
+use super::native_living_refs::{Worn, equipment_writes};
 use super::native_mob_refs::{mob_body_mut, mob_key, mob_row};
 use crate::game::server_side::ServerTurn;
 use crate::game::{ServerGame, commands::Target};
-use glam::{DQuat, DVec3};
+use glam::DVec3;
 use mod_api::{EquipmentSlot, LivingRef, MobCrossbowError, MobRef, ProjectileRef};
 use std::cell::RefCell;
 use sunrise_core::{geometry::Vec3, random::RandomSource as _};
@@ -148,8 +149,10 @@ impl ServerGame<'_> {
         if self.common.native_lifecycle.epoch() != Some(entity.epoch()) {
             return Err(MobCrossbowError::Stale);
         }
-        // The writes are final, so no open frame, parked ones included, may hold the caller's debit.
+        // The writes are final, so no open frame, parked ones included, may hold the caller's debit,
+        // and a root commit telling its joins would queue the shot's join behind a listener.
         if self.common.transactions.open_frames().next().is_some()
+            || self.common.transactions.is_committing()
             || self.server.held_out.contains(&entity.id().get())
         {
             return Err(MobCrossbowError::Busy);
@@ -248,6 +251,9 @@ impl ServerGame<'_> {
         let spread = self
             .entity_enchantment_value(lp, &weapon, id, &kind, "minecraft:projectile_spread", 0.0)
             .max(0.0);
+        // Every callback the volley runs may rewrite the hands, whatever it writes there: the
+        // writes the hands have taken tell, and only this volley's own are expected.
+        let mut expected = equipment_writes(lp, Target::Mob(id));
         let mut shots = Vec::new();
         for (index, ammo) in charged.iter().enumerate() {
             // Every projectile reads the shooter as it is now: a hook the last one ran may have
@@ -273,7 +279,7 @@ impl ServerGame<'_> {
             );
             let joined = if rocket {
                 let at = Vec3::new(eye[0], eye[1] - f64::from(0.15_f32), eye[2]);
-                self.launch_angled_rocket(lp, at, ammo, Some(Who::Mob(id)), |random| {
+                self.store_angled_rocket(lp, at, ammo, Some(Who::Mob(id)), |random| {
                     let mut shot = Projectile::new(ProjectileKind::Snowball, at, None);
                     let mut velocity = Vec3::ZERO;
                     shot.shoot(
@@ -285,7 +291,11 @@ impl ServerGame<'_> {
                     );
                     velocity
                 })
-                .and_then(|key| lp.common.lv.store.base(key).map(|base| base.id.get()))
+                .and_then(|key| {
+                    let rocket = lp.common.lv.store.base(key)?.id.get();
+                    // `addFreshEntity`: a join listener may keep it out, and it then never flew.
+                    self.add_fresh(lp, key, rocket).then_some(rocket)
+                })
             } else {
                 let at = Vec3::new(eye[0], eye[1] - f64::from(0.1_f32), eye[2]);
                 let bolt = Volley {
@@ -300,22 +310,24 @@ impl ServerGame<'_> {
             {
                 shots.push(shot);
             }
-            // A join hook may have replaced the crossbow: the stack in the hand is then not the
-            // one that fired, and is neither worn nor fired again.
-            if self.mob_hand_crossbow(lp, id, slot).as_ref() != Some(&weapon) {
+            // A hook the join ran may have written the hand, even with the stack it held: that is
+            // then not the crossbow that fired, and is neither worn nor fired again.
+            if equipment_writes(lp, Target::Mob(id)) != expected
+                || self.mob_hand_crossbow(lp, id, slot).as_ref() != Some(&weapon)
+            {
                 break;
             }
             let wear = if rocket { 3 } else { 1 };
-            let broken = self
-                .living_hurt_and_break(lp, LivingRef::new(entity), slot, wear)
-                .is_some();
-            if broken {
-                break;
-            }
-            // Only the wear may differ: `damage_item` can have put another stack in the hand.
-            match self.mob_hand_crossbow(lp, id, slot) {
-                Some(worn) if worn_only(&worn, &weapon) => weapon = worn,
-                _ => break,
+            match self.worn_equipment(lp, LivingRef::new(entity), Target::Mob(id), slot, wear) {
+                Worn::Skipped | Worn::Written(Some(_)) => break,
+                Worn::Unchanged => {}
+                Worn::Written(None) => {
+                    let Some(worn) = self.mob_hand_crossbow(lp, id, slot) else {
+                        break;
+                    };
+                    weapon = worn;
+                    expected = equipment_writes(lp, Target::Mob(id));
+                }
             }
         }
         Ok(shots)
@@ -363,13 +375,6 @@ impl ServerGame<'_> {
     }
 }
 
-/// Whether `worn` is `weapon` with other damage and nothing else changed.
-fn worn_only(worn: &ItemStack, weapon: &ItemStack) -> bool {
-    let mut same = worn.clone();
-    same.damage = weapon.damage;
-    same == *weapon
-}
-
 /// Whether the mob is still in the level with health left.
 fn mob_alive(lp: &ServerTurn, id: u32) -> bool {
     live_mob(lp, id).is_some()
@@ -378,19 +383,98 @@ fn mob_alive(lp: &ServerTurn, id: u32) -> bool {
             .is_some_and(|synced| synced.health() > 0.0)
 }
 
-/// `CrossbowItem.getProjectileShotVector`: `aim` turned `degrees` about its own up axis.
+/// `CrossbowItem.getProjectileShotVector` in floats, as the game computes it with JOML: `aim`
+/// turned `degrees` about the axis `aim` turned a quarter about `aim x up` gives. JOML does not
+/// normalise those axes, so an elevated aim turns by less than `degrees`.
 fn turned(aim: DVec3, shooter_up: DVec3, degrees: f32) -> [f64; 3] {
     let aim = aim.normalize();
-    let mut right = aim.cross(DVec3::Y);
-    if right.length_squared() <= 1.0e-7 {
-        right = aim.cross(shooter_up);
+    let dir = normalized([aim.x as f32, aim.y as f32, aim.z as f32]);
+    let mut axis = cross(dir, [0.0, 1.0, 0.0]);
+    if dot(axis, axis) <= 1.0e-7 {
+        axis = cross(
+            dir,
+            [
+                shooter_up.x as f32,
+                shooter_up.y as f32,
+                shooter_up.z as f32,
+            ],
+        );
     }
-    let right = right
-        .try_normalize()
-        .unwrap_or_else(|| aim.any_orthonormal_vector());
-    let up = (DQuat::from_axis_angle(right, std::f64::consts::FRAC_PI_2) * aim).normalize();
+    let up = rotate_axis(dir, 1.570_796_4, axis);
+    // `angle * (float) (Math.PI / 180.0)`.
     let radians = degrees * sunrise_core::jmath::to_radians(1.0) as f32;
-    (DQuat::from_axis_angle(up, f64::from(radians)) * aim).to_array()
+    let [x, y, z] = rotate_axis(dir, radians, up);
+    [f64::from(x), f64::from(y), f64::from(z)]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// JOML `Vector3f.normalize`.
+fn normalized(v: [f32; 3]) -> [f32; 3] {
+    let inverse = 1.0 / dot(v, v).sqrt();
+    [v[0] * inverse, v[1] * inverse, v[2] * inverse]
+}
+
+/// JOML `Math.sin` and `Math.cosFromSin` of a float angle.
+fn sin_cos(angle: f32) -> (f32, f32) {
+    let sin = f64::from(angle).sin() as f32;
+    let cos = (1.0 - sin * sin).sqrt();
+    let quarter = angle + std::f32::consts::FRAC_PI_2;
+    let wrapped = quarter - (quarter / std::f32::consts::TAU).trunc() * std::f32::consts::TAU;
+    let wrapped = if wrapped < 0.0 {
+        std::f32::consts::TAU + wrapped
+    } else {
+        wrapped
+    };
+    (
+        sin,
+        if wrapped >= std::f32::consts::PI {
+            -cos
+        } else {
+            cos
+        },
+    )
+}
+
+/// JOML `Vector3f.rotateAxis`: a turn about the axes `x`, `y` or `z` has its own formula, any other
+/// axis, normalised or not, goes through the quaternion its half angle makes of it.
+fn rotate_axis(v: [f32; 3], angle: f32, axis: [f32; 3]) -> [f32; 3] {
+    let [x, y, z] = v;
+    let [ax, ay, az] = axis;
+    let one = |f: f32| f.to_bits() & 0x7fff_ffff == 0x3f80_0000;
+    if ay == 0.0 && az == 0.0 && one(ax) {
+        let (sin, cos) = sin_cos(ax * angle);
+        return [x, y * cos - z * sin, y * sin + z * cos];
+    }
+    if ax == 0.0 && az == 0.0 && one(ay) {
+        let (sin, cos) = sin_cos(ay * angle);
+        return [x * cos + z * sin, y, -x * sin + z * cos];
+    }
+    if ax == 0.0 && ay == 0.0 && one(az) {
+        let (sin, cos) = sin_cos(az * angle);
+        return [x * cos - y * sin, x * sin + y * cos, z];
+    }
+    let half = angle * 0.5;
+    let (sin, cos) = sin_cos(half);
+    let (qx, qy, qz, qw) = (ax * sin, ay * sin, az * sin, cos);
+    let (w2, x2, y2, z2) = (qw * qw, qx * qx, qy * qy, qz * qz);
+    let (zw, xy, xz, yw, yz, xw) = (qz * qw, qx * qy, qx * qz, qy * qw, qy * qz, qx * qw);
+    let (dzw, dxy, dxz, dyw, dyz, dxw) = (zw + zw, xy + xy, xz + xz, yw + yw, yz + yz, xw + xw);
+    [
+        (w2 + x2 - z2 - y2) * x + (-dzw + dxy) * y + (dyw + dxz) * z,
+        (dxy + dzw) * x + (y2 - z2 + w2 - x2) * y + (dyz - dxw) * z,
+        (dxz - dyw) * x + (dyz + dxw) * y + (z2 - y2 - x2 + w2) * z,
+    ]
 }
 
 #[cfg(test)]
@@ -780,6 +864,18 @@ mod tests {
                     Ok(true)
                 );
             }
+            if self.case == "damaged"
+                && let Some(living) = event.entity
+            {
+                // The same crossbow, enchantments and all, but worn differently.
+                let hand =
+                    living.with_hand_item(&*host, mod_api::Hand::Main, |view| view.project());
+                let mut worn = hand.flatten().unwrap();
+                worn.set_damage(7);
+                let written =
+                    living.set_equipment(host, mod_api::EquipmentSlot::MainHand, Some(worn));
+                assert_eq!(written, Ok(true));
+            }
             Flow::Continue
         }
     }
@@ -805,6 +901,24 @@ mod tests {
                 ("vetoed", "minecraft:firework_rocket", _) => return Flow::Cancel,
                 ("removed", "minecraft:arrow", Some(mob)) => {
                     assert!(mob.entity().discard(host));
+                }
+                ("equal", "minecraft:arrow", Some(mob)) => {
+                    // An equal-valued stack written back is still a replacement.
+                    let living = mob.living();
+                    let hand =
+                        living.with_hand_item(&*host, mod_api::Hand::Main, |view| view.project());
+                    let slot = mod_api::EquipmentSlot::MainHand;
+                    assert!(living.set_equipment(host, slot, hand.flatten()).is_ok());
+                }
+                ("committing_shoot", "minecraft:falling_block", Some(mob)) => {
+                    let aim = [1.0, 0.0, 0.0];
+                    let fired = mob.shoot_crossbow(host, mod_api::Hand::Main, aim, 1.6, 0.0);
+                    probe.calls.lock().unwrap().push(format!("{fired:?}"));
+                }
+                ("committing_load", "minecraft:falling_block", Some(mob)) => {
+                    let ammo = api("minecraft:arrow", 1);
+                    let drawn = mob.load_crossbow(host, mod_api::Hand::Main, &ammo);
+                    probe.calls.lock().unwrap().push(format!("{drawn:?}"));
                 }
                 ("reentered", "minecraft:arrow", Some(mob)) => {
                     let aim = [1.0, 0.0, 0.0];
@@ -873,13 +987,60 @@ mod tests {
             .count()
     }
 
+    /// A join listener told at a root commit asks the mob to load or shoot: refused before it acts.
+    fn committing_join(
+        game: &mut ServerGame<'_>,
+        lp: &mut ServerTurn,
+        mob: MobRef,
+        probe: &Probe,
+        case: &str,
+    ) {
+        use sunrise_gameplay_common::game::api_values::TryIntoApi as _;
+        hold(lp, 5000, ItemStack::new(CROSSBOW, 1));
+        if case == "committing_shoot" {
+            let arrow = api("minecraft:arrow", 1);
+            assert_eq!(
+                mob.load_crossbow(&mut game.at(lp), mod_api::Hand::Main, &arrow),
+                Ok(1)
+            );
+        }
+        let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+        let sand = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:sand")
+            .unwrap();
+        let sand: mod_api::BlockState = sand.try_into_api().unwrap();
+        let spawned = game.at(lp).transaction(|host, _| {
+            let at = [1.5, 70.0, 2.5];
+            let fall = mod_api::Falling::default();
+            level.spawn_falling_block(host, sand, at, [0.0; 3], fall)
+        });
+        assert!(spawned.is_ok());
+        let joins = probe.joins.lock().unwrap();
+        assert_eq!(*joins, ["minecraft:falling_block"]);
+        assert_eq!(*probe.calls.lock().unwrap(), ["Err(Busy)"]);
+        // The refused call changed nothing in the crossbow.
+        let ammo = usize::from(case == "committing_shoot");
+        assert_eq!(held(game, lp, 5000).0.len(), ammo);
+    }
+
     #[test]
     #[ignore = "daily"]
     fn a_hook_in_a_volley_cannot_redirect_or_outlive_it() {
         if run_fresh_cases(
             "game::server_side::native_mob_crossbow::tests::a_hook_in_a_volley_cannot_redirect_or_outlive_it",
             "SUNRISE_MOB_CROSSBOW_HOOK_CASE",
-            &["replaced", "removed", "reentered"],
+            &[
+                "replaced",
+                "removed",
+                "reentered",
+                "equal",
+                "damaged",
+                "committing_shoot",
+                "committing_load",
+            ],
         ) {
             return;
         }
@@ -889,6 +1050,10 @@ mod tests {
         {
             "replaced" => "replaced",
             "removed" => "removed",
+            "equal" => "equal",
+            "damaged" => "damaged",
+            "committing_shoot" => "committing_shoot",
+            "committing_load" => "committing_load",
             _ => "reentered",
         };
         with_probe(case, |game, probe| {
@@ -900,8 +1065,20 @@ mod tests {
                 );
                 let (_, mob) = spawn(game, lp, 5000);
                 *probe.mob.lock().unwrap() = Some(mob);
+                if case.starts_with("committing") {
+                    committing_join(game, lp, mob, probe, case);
+                    return;
+                }
                 let shots = volley_of(game, lp, mob, "minecraft:arrow").unwrap();
                 match case {
+                    // A hook that wrote an equal stack, or the same crossbow with other wear,
+                    // replaced the hand just as much: the volley stops there and wears nothing.
+                    "equal" | "damaged" => {
+                        assert_eq!(shots.len(), 1);
+                        assert_eq!(arrows_joined(probe), 1);
+                        let damage = if case == "equal" { 0 } else { 7 };
+                        assert_eq!(held(game, lp, 5000), (vec![], damage));
+                    }
                     // The wear hook put a plain crossbow in the hand: it is neither worn nor
                     // fired from, and the volley's other two arrows stay in the old one.
                     "replaced" => {
@@ -979,11 +1156,16 @@ mod tests {
     fn a_turned_aim_fans_about_its_own_up_axis() {
         let south = DVec3::Z;
         let at = |degrees| DVec3::from_array(turned(south, DVec3::Y, degrees));
-        assert!(at(0.0).abs_diff_eq(south, 1.0e-6));
+        assert!(at(0.0).abs_diff_eq(south, 1.0e-5));
         let left = at(10.0);
         let angle = 10.0_f64.to_radians();
-        assert!(left.abs_diff_eq(DVec3::new(angle.sin(), 0.0, angle.cos()), 1.0e-6));
-        assert!(at(-10.0).abs_diff_eq(DVec3::new(-left.x, 0.0, left.z), 1.0e-6));
+        assert!(left.abs_diff_eq(DVec3::new(angle.sin(), 0.0, angle.cos()), 1.0e-5));
+        assert!(at(-10.0).abs_diff_eq(DVec3::new(-left.x, 0.0, left.z), 1.0e-5));
         assert!(DVec3::from_array(turned(DVec3::Y, DVec3::Y, 10.0)).is_finite());
+        // Vanilla's JOML rotation leaves an aim off every axis shy of the nominal angle.
+        let aim = DVec3::new(1.0, 1.0, 0.0);
+        let fanned = DVec3::from_array(turned(aim, DVec3::Y, 10.0));
+        let deflection = fanned.angle_between(aim).to_degrees();
+        assert!((deflection - 7.08).abs() < 0.01, "{deflection}");
     }
 }

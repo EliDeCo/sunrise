@@ -603,6 +603,20 @@ impl crate::game::ServerGame<'_> {
         stack: &ItemStack,
         owner: Option<Who>,
         shoot: impl FnOnce(&mut sunrise_core::random::LegacyRandom) -> Vec3,
+    ) {
+        if let Some(key) = self.store_angled_rocket(lp, at, stack, owner, shoot) {
+            self.lan_add_joined(lp, key);
+        }
+    }
+    /// [`Self::launch_angled_rocket`] up to the rocket being in the store: its join is left to the
+    /// caller, who may admit it at once (`add_fresh`) and learn of a join listener's veto.
+    pub(in crate::game) fn store_angled_rocket(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        at: Vec3,
+        stack: &ItemStack,
+        owner: Option<Who>,
+        shoot: impl FnOnce(&mut sunrise_core::random::LegacyRandom) -> Vec3,
     ) -> Option<sunrise_sim::store::key::EntityKey> {
         let mut own = random_source::entity();
         let (mut base, mut rocket) = self.new_rocket(at, stack, false, &mut own);
@@ -615,10 +629,7 @@ impl crate::game::ServerGame<'_> {
             .players
             .actor_conn()
             .filter(|_| owner == Some(Who::Player));
-        let key = self.spawn_rocket(lp, base, rocket, own)?;
-        let id = lp.common.lv.store.base(key)?.id.get();
-        // `addFreshEntity`: a join listener may keep it out, and the rocket is then not launched.
-        self.add_fresh(lp, key, id).then_some(key)
+        self.spawn_rocket(lp, base, rocket, own)
     }
     /// `FireworkRocketItem.useOn`: launch from the clicked point.
     pub fn launch_firework(
