@@ -163,6 +163,7 @@ pub struct BlockEntityTypeBuilder<'a> {
     pub(crate) blocks: Vec<String>,
     pub(crate) transform: Option<Arc<dyn BlockEntityTransform>>,
     pub(crate) ticker: Option<Arc<crate::parts::BlockEntityTickerSelector>>,
+    pub(crate) implicit_components: Vec<(String, String)>,
 }
 
 impl BlockEntityTypeBuilder<'_> {
@@ -193,6 +194,13 @@ impl BlockEntityTypeBuilder<'_> {
         self
     }
 
+    /// Map a block entity NBT `key` to an item data `component` ID in both directions.
+    pub fn implicit_component(mut self, key: &str, component: &str) -> Self {
+        self.implicit_components
+            .push((key.to_owned(), component.to_owned()));
+        self
+    }
+
     /// Register the type and return its typed key.
     pub fn build(self) -> BlockEntityTypeKey {
         let key = self
@@ -203,6 +211,10 @@ impl BlockEntityTypeBuilder<'_> {
         }
         if let Some(select) = self.ticker {
             self.registrar.set_block_entity_ticker_selector(key, select);
+        }
+        if !self.implicit_components.is_empty() {
+            self.registrar
+                .set_block_entity_implicit_components(key, self.implicit_components);
         }
         key
     }

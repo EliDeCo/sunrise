@@ -272,6 +272,33 @@ differ as each line below says:
   `BlockEntityRef::data` exposes only any raw payload copy, while `/data get` can surface it from a
   matching loaded source.
 
+### Implicit item components
+
+Declare a bidirectional mapping between a top-level block entity NBT key and an item data component
+ID with `.implicit_component(key, component)` on `BlockEntityTypeBuilder`:
+
+```rust,ignore
+let cell = r.block_entity_type("cell")
+    .blocks(&["cell"])
+    .implicit_component("CustomName", "minecraft:custom_name")
+    .implicit_component("Energy", "mymod:energy")
+    .build();
+```
+
+Each entry carries the same NBT value in both directions, matching vanilla's
+`collectImplicitComponents`, `applyImplicitComponents`, and `removeComponentsFromTag`:
+
+- On Ctrl + Pick Block and `minecraft:copy_components` loot, each declared `key` is removed from
+  `minecraft:block_entity_data` and emitted as `component` on the item. It overrides any same-named
+  entry in the block entity's `components` patch, clears that entry when the key is unset, and is
+  omitted from a picked item's patch when its value equals the item prototype's default.
+- On item placement, `component` is consumed and written back to `key` instead of remaining in the
+  block entity's `components` patch. When the item's patch omits `component`, it falls back to the
+  item prototype's default unless the item explicitly removes it (`!<component>`). Any change made
+  to the block entity by a declared mapping counts as loaded custom data.
+- Declared mappings apply only to mod block entity types; vanilla types keep their built-in
+  implicit components.
+
 ### Reading data loaded by the server
 
 Implement `BlockEntityPart::block_entity_load_additional` to refresh mod-owned state after the server

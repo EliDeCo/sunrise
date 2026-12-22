@@ -59,6 +59,8 @@ pub(crate) const UNSUBSCRIBED: &str = "view_tick:unsubscribed";
 pub(crate) const MACHINE: &str = "view_tick:machine";
 pub(crate) const CONTAINER_MACHINE: &str = "view_tick:container_machine";
 pub(crate) const UNSUBSCRIBED_MACHINE: &str = "view_tick:unsubscribed_machine";
+pub(crate) const IMPLICIT: &str = "view_tick:implicit";
+pub(crate) const IMPLICIT_MACHINE: &str = "view_tick:implicit_machine";
 
 pub(crate) fn row(kind: &str, value: i32) -> BlockEntity {
     BlockEntity::Mod(Box::new(ModBlockEntity::new(
@@ -80,10 +82,10 @@ pub(crate) fn place_subject(
         .world
         .chunks
         .insert(CHUNK, Arc::new(Chunk::empty(0, 0)));
-    let block_id = if kind == UNSUBSCRIBED {
-        UNSUBSCRIBED_MACHINE
-    } else {
-        MACHINE
+    let block_id = match kind {
+        UNSUBSCRIBED => UNSUBSCRIBED_MACHINE,
+        IMPLICIT => IMPLICIT_MACHINE,
+        _ => MACHINE,
     };
     let block = game.pack.assets.registry.default_state(block_id).unwrap();
     lp.common.lv.world.set(POS.0, POS.1, POS.2, block).unwrap();
@@ -1254,6 +1256,11 @@ impl Hooks for Effects {
         r.block_entity_type("unsubscribed")
             .blocks(&[UNSUBSCRIBED_MACHINE])
             .build();
+        r.block_entity_type("implicit")
+            .blocks(&[IMPLICIT_MACHINE])
+            .implicit_component("Energy", "test:energy")
+            .implicit_component("CustomName", "minecraft:custom_name")
+            .build();
         let container_machine = r.block_key(CONTAINER_MACHINE);
         r.block_container(
             &container_machine,
@@ -1273,6 +1280,9 @@ impl Hooks for Effects {
             .unwrap();
         event
             .register(mod_api::Block::new(UNSUBSCRIBED_MACHINE, "minecraft:stone").with_item(false))
+            .unwrap();
+        event
+            .register(mod_api::Block::new(IMPLICIT_MACHINE, "minecraft:furnace").with_item(true))
             .unwrap();
     }
 }
@@ -1789,6 +1799,128 @@ fn chunk_save_reloads_reordered_slotless_items() {
             };
             assert!(entity.items.is_empty());
             assert_eq!(entity.nbt.get_str("Items"), Some(&reordered));
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn implicit_components_place_reload_pick_and_copy() {
+    use std::borrow::Cow;
+    use sunrise_gameplay_common::game::block_items::{self, BlockItemsGameExt1};
+    use sunrise_sim::{block_entity_item, save};
+
+    const NAME: &str = "cut_layout::game::server_side::native_hooks_server::block_entity_tick::tick_tests::implicit_components_place_reload_pick_and_copy";
+    if run_fresh_cases(NAME, "SUNRISE_RESIDENT_VIEW_IMPLICIT_COMPONENTS", &["run"]) {
+        return;
+    }
+    with_ticker(|game, _| {
+        assert_eq!(
+            mod_api::__private::block_entity_implicit_components(IMPLICIT).to_vec(),
+            vec![
+                ("Energy".to_owned(), "test:energy".to_owned()),
+                ("CustomName".to_owned(), "minecraft:custom_name".to_owned()),
+            ]
+        );
+        game.with_turn(|game, lp| {
+            let stack = sunrise_items::item_data::parse_stack(
+                r#"{id:"minecraft:furnace",count:1,components:{"test:energy":500,"minecraft:custom_name":"Boiler","minecraft:custom_data":{extra:7}}}"#,
+            )
+            .unwrap()
+            .unwrap();
+            let carried = block_items::components(&stack);
+            assert_eq!(carried.get_str("test:energy"), Some(&Tag::Int(500)));
+            let name = carried.get_str("minecraft:custom_name").cloned().unwrap();
+            let extra = carried.get_str("minecraft:custom_data").cloned().unwrap();
+
+            // Placement: the block entity placed from the stack, through the production path.
+            place_subject(game, lp, IMPLICIT);
+            game.apply_placed_item(lp, [POS.0, POS.1, POS.2], &stack, false);
+            let key: Pos = POS;
+            let saved = game.saved_block_entity(lp, key, false).expect("placed entity");
+            assert_eq!(saved.get("Energy"), Some(&Tag::Int(500)));
+            assert_eq!(saved.get("CustomName"), Some(&name));
+            let Some(Tag::Compound(components)) = saved.get("components") else {
+                panic!("the placed entity keeps its extra component");
+            };
+            assert_eq!(components.len(), 1);
+            assert_eq!(components.get_str("minecraft:custom_data"), Some(&extra));
+
+            let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+            let subject = game.block_entity(lp, level, AT).unwrap();
+            let expect_data = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                               lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                               subject: BlockEntityRef| {
+                let data = subject
+                    .data(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp })
+                    .unwrap();
+                assert_eq!(data.get_str("Energy"), Some(&Tag::Int(500)));
+                assert_eq!(data.get_str("CustomName"), Some(&name));
+            };
+            expect_data(game, lp, subject);
+
+            // Chunk save and reload keeps the implicit NBT and the extra component.
+            let save_reload = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                               lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+                let snapshots =
+                    game.with_entities(lp, [lp.common.lv.world.chunks.get(&CHUNK).unwrap()]);
+                let registry = game.pack.assets.registry;
+                let biomes = game.res.biomes();
+                let encoded = save::encode(&snapshots[0], registry, biomes, game.res.items());
+                save::decode(&encoded, registry, biomes).unwrap()
+            };
+            let mut loaded = save_reload(game, lp);
+            let BlockEntity::Mod(entity) = &loaded.block_entities[0].1 else {
+                panic!("expected a mod block entity");
+            };
+            assert_eq!(entity.nbt.get_str("Energy"), Some(&Tag::Int(500)));
+            assert_eq!(entity.nbt.get_str("CustomName"), Some(&name));
+            lp.common.lv.world.install_chunk_block_entities(&mut loaded);
+            lp.common.lv.world.chunks.insert(CHUNK, Arc::new(loaded));
+            lp.common.lv.world.modified.clear();
+            let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+            let subject = game.block_entity(lp, level, AT).unwrap();
+            game.fire_pending_block_entity_loads(lp);
+            expect_data(game, lp, subject);
+            let reloaded = save_reload(game, lp);
+            let BlockEntity::Mod(entity) = &reloaded.block_entities[0].1 else {
+                panic!("expected a mod block entity");
+            };
+            assert_eq!(entity.nbt.get_str("Energy"), Some(&Tag::Int(500)));
+
+            // Pick with data: the implicit NBT and the extra come back as stack components.
+            let picked = game.picked_stack(lp, [POS.0, POS.1, POS.2], true).expect("picked");
+            let picked = block_items::components(&picked);
+            assert_eq!(picked.get_str("test:energy"), Some(&Tag::Int(500)));
+            assert_eq!(picked.get_str("minecraft:custom_name"), Some(&name));
+            assert_eq!(picked.get_str("minecraft:custom_data"), Some(&extra));
+
+            // Loot copy_components over the production collected components.
+            let saved = game.saved_block_entity(lp, key, false).expect("reloaded entity");
+            assert_eq!(saved.get("components"), Some(&Tag::Compound(components.clone())));
+            let collected = block_entity_item::collected_components(&saved);
+            assert_eq!(collected.get_str("test:energy"), Some(&Tag::Int(500)));
+            assert_eq!(collected.get_str("minecraft:custom_name"), Some(&name));
+            assert_eq!(collected.get_str("minecraft:custom_data"), Some(&extra));
+            let copy = |function: &str| {
+                let function = serde_json::from_str::<serde_json::Value>(function).unwrap();
+                let mut copied = Vec::new();
+                sunrise_world::loot::copy::copy_components(
+                    &function,
+                    |source| (source == "block_entity").then(|| Cow::Borrowed(&collected)),
+                    |id, value| copied.push((id, value.clone())),
+                );
+                copied.sort_by(|a, b| a.0.cmp(&b.0));
+                copied
+            };
+            assert_eq!(
+                copy(r#"{"source":"block_entity","include":["test:energy","minecraft:custom_name"]}"#),
+                vec![
+                    ("minecraft:custom_name".to_owned(), name.clone()),
+                    ("test:energy".to_owned(), Tag::Int(500)),
+                ]
+            );
+            assert_eq!(copy(r#"{"source":"block_entity"}"#).len(), 3);
         });
     });
 }

@@ -149,11 +149,7 @@ impl crate::game::CommonGame<'_> {
         if matches!(entity, BlockEntity::Banner(_) | BlockEntity::Sign(_)) {
             return false;
         }
-        let name = if matches!(entity, BlockEntity::Mod(_)) {
-            save::text(tag.get("CustomName")).map(|name| Tag::String(name.as_str().into()))
-        } else {
-            tag.get("CustomName").and_then(block_entity_nbt::component)
-        };
+        let name = tag.get("CustomName").and_then(block_entity_nbt::component);
         if lp.lv.world.block_names.get(&key) == name.as_ref() {
             return false;
         }
@@ -223,7 +219,11 @@ pub trait BlockItemsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         stack: &mut ItemStack,
     ) {
         if let Some(saved) = self.saved_block_entity(lp, (pos[0], pos[1], pos[2]), true) {
-            apply_patch(stack, block_entity_item::pick(&saved));
+            let defaults = self.res.items().component_defaults.get(stack.item.as_ref());
+            apply_patch(
+                stack,
+                block_entity_item::pick_with_defaults(&saved, defaults),
+            );
         }
     }
 
@@ -324,7 +324,8 @@ pub trait BlockItemsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             && (banner || pot || statue)
             && let Some(saved) = self.saved_block_entity(lp, key, false)
         {
-            let mut picked = block_entity_item::pick(&saved);
+            let defaults = self.res.items().component_defaults.get(stack.item.as_ref());
+            let mut picked = block_entity_item::pick_with_defaults(&saved, defaults);
             if pot {
                 picked.retain(|k, _| *k == JavaString::from("minecraft:pot_decorations"));
             }
@@ -347,8 +348,13 @@ pub trait BlockItemsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         let key = (pos[0], pos[1], pos[2]);
         self.pending.clear(pos);
         let saved = self.saved_block_entity(lp, key, false)?;
-        let (placed, custom_data_loaded) =
-            block_entity_item::place_with_load_result(&saved, &components(stack), game_master);
+        let defaults = self.res.items().component_defaults.get(stack.item.as_ref());
+        let (placed, custom_data_loaded) = block_entity_item::place_with_load_result(
+            &saved,
+            &components(stack),
+            game_master,
+            defaults,
+        );
         if placed == saved {
             return None;
         }

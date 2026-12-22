@@ -85,6 +85,13 @@ pub fn block_entity_transforms() -> std::collections::HashMap<String, Registered
     })
 }
 
+/// Implicit block entity NBT-to-component mappings registered for `id`.
+pub fn block_entity_implicit_components(id: &str) -> &'static [(String, String)] {
+    installed()
+        .and_then(|table| table.block_entity_implicit_components.get(id))
+        .map_or(&[], Vec::as_slice)
+}
+
 /// Owned declarations of the block entity types mods registered.
 /// The game converts these snapshots to its content model when registration freezes.
 pub fn block_entity_types() -> &'static [(&'static str, BlockEntityTypeDecl)] {
@@ -290,6 +297,7 @@ impl dyn Registrar + '_ {
             transform: None,
             ticker: None,
             blocks: Vec::new(),
+            implicit_components: Vec::new(),
         }
     }
     /// Attach a Part to a registered native type, including one another mod declares later.
@@ -400,6 +408,12 @@ pub trait BlockEntitiesRegistrar {
         &mut self,
         key: crate::BlockEntityTypeKey,
         step: Arc<dyn crate::BlockEntityTransform>,
+    );
+    /// Set the implicit NBT-to-component mappings of a type declared by this mod.
+    fn set_block_entity_implicit_components(
+        &mut self,
+        key: crate::BlockEntityTypeKey,
+        parts: Vec<(String, String)>,
     );
     // hidden: the type builder calls it; mods select tickers on the builder.
     #[doc(hidden)]
