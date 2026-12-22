@@ -16,8 +16,8 @@ pub mod schema;
 pub mod tree;
 pub mod visit;
 pub use location::{
-    LootLocation, block_entity_matches, components_match, location_offset, location_offset_tag,
-    reads_block_entity,
+    LootLocation, block_entity_matches, component_value_equals, components_match,
+    exact_components_match, location_offset, location_offset_tag, reads_block_entity,
 };
 pub use luck::{MAX_BONUS_ROLLS, MAX_LUCK, bounded_luck, entry_weight, pool_rolls, weight_draw};
 pub mod number;

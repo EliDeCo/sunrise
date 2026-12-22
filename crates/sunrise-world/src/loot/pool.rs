@@ -397,9 +397,12 @@ fn provide_slots<'i, I: LootItems + 'i, S: LootSession<'i, I>>(
                     Some(mut candidate) => {
                         filter_holds(item_filter, &mut candidate, items).then_some(Some(candidate))
                     }
-                    None => item_predicates::matches(item_filter, &empty_stack(), |r, t, i| {
-                        contains_tag(items, r, t, i)
-                    })
+                    None => item_predicates::matches(
+                        item_filter,
+                        &empty_stack(),
+                        &|_| None,
+                        |r, t, i| contains_tag(items, r, t, i),
+                    )
                     .then_some(None),
                 };
                 kept.extend(held);

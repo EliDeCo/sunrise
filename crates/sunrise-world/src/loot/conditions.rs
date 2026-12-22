@@ -184,9 +184,12 @@ fn evaluate<'i, I: LootItems + 'i, S: LootSession<'i, I>>(
                             i32::try_from(count.get()).unwrap_or(i32::MAX)
                         });
                     let stack = ComponentStack::new(tool.item_id(), count, &components);
-                    Ok(item_predicates::matches(predicate, &stack, |r, t, i| {
-                        contains_tag(items, r, t, i)
-                    }))
+                    Ok(item_predicates::matches_effective(
+                        predicate,
+                        &stack,
+                        &|s| items.stack_components(s).ok(),
+                        |r, t, i| contains_tag(items, r, t, i),
+                    ))
                 }
             })
         }
@@ -639,7 +642,12 @@ impl<'c, I: LootItems> EntityMatch<'c, I> {
 
     fn item_holds(&self, predicate: &Value, stack: &dyn LootStackAccess) -> bool {
         let items = self.items;
-        item_predicates::matches(predicate, stack, |r, t, i| contains_tag(items, r, t, i))
+        item_predicates::matches(
+            predicate,
+            stack,
+            &|s| items.stack_components(s).ok(),
+            |r, t, i| contains_tag(items, r, t, i),
+        )
     }
 
     /// `DamageSourcePredicate.matches`: its type tags, then the direct and causing entities, then `isDirect`.

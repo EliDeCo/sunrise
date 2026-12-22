@@ -116,22 +116,8 @@ pub fn components_match(
     components: &Compound,
     contains_tag: &dyn Fn(&str, &str, &str) -> bool,
 ) -> bool {
-    let exact = matchers["components"].as_object().into_iter().flatten();
-    for (id, want) in exact {
-        let id = full_id(id);
-        let Some(have) = components.get(&id.as_str().into()) else {
-            return false;
-        };
-        let want = if id == "minecraft:custom_data" {
-            super::nbt_predicate_tag(want)
-        } else {
-            super::json_tag(want)
-        };
-        let decode = |tag: &Tag| crate::component_value::source::from_component_tag(&id, tag).ok();
-        match (want.as_ref().and_then(decode), decode(have)) {
-            (Some(want), Some(have)) if want == have => {}
-            _ => return false,
-        }
+    if !exact_components_match(&matchers["components"], components) {
+        return false;
     }
     let Some(partial) = matchers["predicates"]
         .as_object()
@@ -145,7 +131,40 @@ pub fn components_match(
         .collect();
     let predicate = serde_json::json!({ "predicates": predicates });
     let stack = super::item_predicates::ComponentStack::new("minecraft:air", 1, components);
-    super::item_predicates::matches(&predicate, &stack, contains_tag)
+    super::item_predicates::matches_effective(&predicate, &stack, &|_| None, contains_tag)
+}
+
+/// `DataComponentExactPredicate.test` over a stack's effective components.
+pub fn exact_components_match(expected: &Value, components: &Compound) -> bool {
+    expected
+        .as_object()
+        .into_iter()
+        .flatten()
+        .all(|(id, want)| {
+            let id = full_id(id);
+            let want = if id == "minecraft:custom_data" {
+                super::nbt_predicate_tag(want)
+            } else {
+                super::json_tag(want)
+            };
+            match (want, components.get(&id.as_str().into())) {
+                (Some(want), Some(have)) => component_value_equals(&id, &want, have),
+                _ => false,
+            }
+        })
+}
+
+/// Equal as values of component `id`'s codec; a component with no known codec compares tags.
+pub fn component_value_equals(id: &str, want: &Tag, have: &Tag) -> bool {
+    let decode = |tag: &Tag| crate::component_value::source::from_component_tag(id, tag).ok();
+    match (decode(want), decode(have)) {
+        (Some(want), Some(have)) => want == have,
+        (None, None) => {
+            sunrise_core::nbt::compare_nbt(want, Some(have))
+                && sunrise_core::nbt::compare_nbt(have, Some(want))
+        }
+        _ => false,
+    }
 }
 
 fn full_id(id: &str) -> String {

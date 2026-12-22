@@ -536,10 +536,7 @@ impl<'a> LootItems for ItemCaps<'a> {
     /// `ItemStack.getComponents`: the prototype with the stack's patch over it.
     fn stack_components(&self, s: &dyn LootStackAccess) -> Result<Compound, LootError> {
         let stack = self.from_view(s)?.into_item_stack(self.items);
-        Ok(sunrise_world::loot::copy::components_with_patch(
-            self.items.component_defaults.get(stack.item.as_ref()),
-            crate::item_data::component_snapshot(&stack).as_ref(),
-        ))
+        Ok(crate::item_data::effective_components(&stack, self.items))
     }
 
     /// The tool's components: its prototype, its enchantments and, for a resident stack, its own patch.

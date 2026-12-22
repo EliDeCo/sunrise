@@ -124,9 +124,12 @@ pub(super) fn filter_holds<I: LootItems>(
     items: &I,
 ) -> bool {
     let view = items.edit(stack).as_view();
-    item_predicates::matches(filter, view, |registry, tag, id| {
-        contains_tag(items, registry, tag, id)
-    })
+    item_predicates::matches(
+        filter,
+        view,
+        &|s| items.stack_components(s).ok(),
+        |registry, tag, id| contains_tag(items, registry, tag, id),
+    )
 }
 
 /// Whether `id` is in `tag` of `registry`: the row tables where the registry has rows, else `LootItems::in_tag`.

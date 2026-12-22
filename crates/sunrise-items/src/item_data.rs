@@ -2336,6 +2336,17 @@ pub fn component_snapshot(stack: &ItemStack) -> Option<Tag> {
     encode_persistent_components(stack, true, &|_| true)
 }
 
+/// `ItemStack.getComponents`: the item's prototype with the stack's patch over it.
+pub fn effective_components(
+    stack: &ItemStack,
+    items: &crate::items::Items,
+) -> sunrise_core::nbt::Compound {
+    sunrise_world::loot::copy::components_with_patch(
+        items.component_defaults.get(stack.item.as_ref()),
+        component_snapshot(stack).as_ref(),
+    )
+}
+
 /// Encode the persistable extra patch for a snapshot whose typed scalar already carries damage.
 pub fn encode_extra_components(stack: &ItemStack) -> Option<Tag> {
     encode_extra_components_matching(stack, |_| true)

@@ -900,6 +900,10 @@ pub(crate) mod mob_display_name_tests;
 pub(crate) mod item_count_predicate_tests;
 
 #[cfg(test)]
+#[path = "component_default_predicate_tests.rs"]
+pub(crate) mod component_default_predicate_tests;
+
+#[cfg(test)]
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
 
 pub(crate) mod world_cmds;

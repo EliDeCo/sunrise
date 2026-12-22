@@ -76,6 +76,9 @@ impl adv::World for View<'_, '_> {
     fn predicate(&self, id: &str) -> Option<&Value> {
         self.0.server.fns.0.store.predicates.get(id)
     }
+    fn item_components(&self, stack: &ItemStack) -> sunrise_core::nbt::Compound {
+        sunrise_items::item_data::effective_components(stack, self.0.items())
+    }
     fn dimension(&self) -> &str {
         self.1.common.lv.dim().id()
     }
@@ -255,6 +258,7 @@ pub(in crate::game) fn item_view(s: &ItemStack) -> ItemView {
         potion: s.potion().map(str::to_owned),
         custom_name: s.custom_name().is_some(),
         custom_data: None,
+        stack: Some(s.clone()),
     }
 }
 impl crate::game::ServerGame<'_> {
@@ -937,10 +941,15 @@ impl crate::game::ServerGame<'_> {
             finalize::FEET,
         ]) {
             if let Some(view) = view {
-                let data = finalize::item_stack(m, slot)
+                let stack = finalize::item_stack(m, slot);
+                let data = stack
+                    .as_ref()
                     .and_then(|stack| stack.custom_data().cloned())
                     .unwrap_or_default();
                 view.custom_data = Some(sunrise_core::nbt::Tag::Compound(data));
+                if stack.is_some() {
+                    view.stack = stack;
+                }
             }
         }
 

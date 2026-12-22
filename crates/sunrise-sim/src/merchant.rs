@@ -1314,6 +1314,36 @@ mod tests {
     }
 
     #[test]
+    fn trade_costs_read_prototype_components_under_the_patch() {
+        let mut items = items();
+        items.component_defaults = std::sync::Arc::new(HashMap::from([(
+            "minecraft:ender_pearl".into(),
+            crate::json_nbt::json_to_compound(
+                json!({"minecraft:max_stack_size":16}).as_object().unwrap(),
+            )
+            .unwrap(),
+        )]));
+        let pearl = |id: &str, value: sunrise_core::nbt::Tag| {
+            let patch = sunrise_core::nbt::Tag::compound([(id, value)]);
+            let (damage, extra) = crate::item_data::decode_components(Some(&patch));
+            let mut stack = ItemStack::new("minecraft:ender_pearl", 1);
+            (stack.damage, stack.extra) = (damage, extra);
+            stack
+        };
+        let size = |n| pearl("minecraft:max_stack_size", sunrise_core::nbt::Tag::Int(n));
+        let removed = pearl(
+            "!minecraft:max_stack_size",
+            sunrise_core::nbt::Tag::Compound(Default::default()),
+        );
+        let mut o = offer(1, None);
+        o.base_cost_a.stack = size(16);
+        let plain = ItemStack::new("minecraft:ender_pearl", 1);
+        assert!(o.satisfied_by(&items, Some(&plain), None));
+        assert!(!o.satisfied_by(&items, Some(&size(17)), None));
+        assert!(!o.satisfied_by(&items, Some(&removed), None));
+    }
+
+    #[test]
     fn renamed_water_bottle_pays_but_changed_potion_contents_do_not() {
         let items = items();
         let mut o = offer(1, None);
@@ -1327,13 +1357,13 @@ mod tests {
         assert_eq!(payment.unwrap().count, 1);
         assert!(
             !o.base_cost_a
-                .test(&bottle.clone().with_potion("minecraft:awkward"))
+                .test(&items, &bottle.clone().with_potion("minecraft:awkward"))
         );
         bottle
             .data_mut()
             .potion_extra
             .push(("custom_color".into(), sunrise_core::nbt::Tag::Int(123)));
-        assert!(!o.base_cost_a.test(&bottle));
+        assert!(!o.base_cost_a.test(&items, &bottle));
     }
 
     #[test]

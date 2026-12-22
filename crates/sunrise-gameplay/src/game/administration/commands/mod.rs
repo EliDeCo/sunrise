@@ -2067,10 +2067,7 @@ impl crate::game::ServerGame<'_> {
             .strip_prefix('[')
             .and_then(|t| t.strip_suffix(']'))
             .unwrap_or("");
-        let components = match sunrise_items::item_data::component_snapshot(stack) {
-            Some(sunrise_core::nbt::Tag::Compound(c)) => c,
-            _ => Default::default(),
-        };
+        let components = sunrise_items::item_data::effective_components(stack, self.items());
         let test = |term: &str| -> bool {
             let term = java_trim(term);
             let (negated, term) = match term.strip_prefix('!') {
@@ -2098,8 +2095,7 @@ impl crate::game::ServerGame<'_> {
                         .map(|(t, _)| t);
                     match (present, value) {
                         (Some(have), Some(want)) => {
-                            sunrise_game_data::nbt_path::compare_nbt(&want, Some(have))
-                                && sunrise_game_data::nbt_path::compare_nbt(have, Some(&want))
+                            sunrise_world::loot::component_value_equals(&id, &want, have)
                         }
                         _ => false,
                     }
@@ -2151,13 +2147,13 @@ impl crate::game::ServerGame<'_> {
                                 }
                         }
                         ("minecraft:enchantments" | "minecraft:stored_enchantments", Some(v)) => {
-                            let levels = if id == "minecraft:enchantments" {
-                                stack.enchantments()
-                            } else {
-                                stack.stored_enchantments()
-                            };
+                            let levels: Vec<_> =
+                                sunrise_world::loot::item_predicates::enchantment_levels(present)
+                                    .into_iter()
+                                    .map(|(id, level)| (id.into(), level.max(0) as u32))
+                                    .collect();
                             self.stack_component_present(stack, &id)
-                                && self.enchantments_predicate(&v, levels)
+                                && self.enchantments_predicate(&v, &levels)
                         }
                         (_, Some(v)) => present.is_some_and(|have| {
                             sunrise_game_data::nbt_path::compare_nbt(&v, Some(have))

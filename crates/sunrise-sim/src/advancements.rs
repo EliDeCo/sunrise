@@ -981,6 +981,11 @@ pub trait World {
     fn predicate(&self, _id: &str) -> Option<&Value> {
         None
     }
+    /// `ItemStack.getComponents`; a world without item prototypes answers the patch alone.
+    fn item_components(&self, stack: &crate::items::ItemStack) -> sunrise_core::nbt::Compound {
+        let patch = crate::item_data::component_snapshot(stack);
+        sunrise_world::loot::copy::components_with_patch(None, patch.as_ref())
+    }
 }
 /// An item stack as predicates see it.
 #[derive(Clone, Debug, Default)]
@@ -991,9 +996,10 @@ pub struct ItemView {
     pub enchantments: Vec<(String, u32)>,
     pub potion: Option<String>,
     pub custom_name: bool,
-    /// Typed snapshot for supported mob equipment views. `None` leaves this
-    /// family unprojected and unsupported; an empty compound is actual absence.
+    /// Typed snapshot for mob equipment views; `None` reads `stack`'s.
     pub custom_data: Option<sunrise_core::nbt::Tag>,
+    /// The stack itself, whose components component tests read.
+    pub stack: Option<crate::items::ItemStack>,
 }
 /// Query snapshot of supported known movement, in blocks/tick, and actual fall distance.
 #[derive(Clone, Copy, Debug)]
@@ -1258,22 +1264,34 @@ pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
     if !range_i(&v["count"], i64::from(it.count)) {
         return false;
     }
-    // Data components: exact matches on the few the data uses.
-    let comps = &v["components"];
-    if let Some(p) = keyed(comps, "minecraft:potion_contents").and_then(Value::as_str)
-        && !it.potion.as_deref().is_some_and(|h| full(h) == full(p))
-    {
+    let (comps, preds) = (&v["components"], &v["predicates"]);
+    let tests = |v: &Value| v.as_object().is_some_and(|map| !map.is_empty());
+    if !tests(comps) && !tests(preds) {
+        return true;
+    }
+    // `ItemStack.EMPTY` has no components.
+    let have = if it.count == 0 || it.id == "minecraft:air" {
+        Some(Default::default())
+    } else {
+        it.stack.as_ref().map(|stack| w.item_components(stack))
+    };
+    let none = Default::default();
+    if !sunrise_world::loot::exact_components_match(comps, have.as_ref().unwrap_or(&none)) {
         return false;
     }
-    if let Some(d) = keyed(comps, "minecraft:damage").and_then(Value::as_u64)
-        && u64::from(it.damage) != d
-    {
-        return false;
-    }
-    let preds = &v["predicates"];
     if let Some(list) = keyed(preds, "minecraft:enchantments").and_then(Value::as_array) {
+        let enchantments: Vec<(String, u32)> = have.as_ref().map_or_else(
+            || it.enchantments.clone(),
+            |c| {
+                let levels = c.get_str("minecraft:enchantments");
+                sunrise_world::loot::item_predicates::enchantment_levels(levels)
+                    .into_iter()
+                    .map(|(id, level)| (id, level.max(0) as u32))
+                    .collect()
+            },
+        );
         for e in list {
-            let ok = it.enchantments.iter().any(|(id, lvl)| {
+            let ok = enchantments.iter().any(|(id, lvl)| {
                 id_matches(&e["enchantments"], "enchantment", id, w)
                     && range_i(&e["levels"], i64::from(*lvl))
             });
@@ -1284,14 +1302,20 @@ pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
     }
     if let Some(d) = keyed(preds, "minecraft:damage").and_then(Value::as_object) {
         let damage = Value::Object(d.clone());
-        if !range_i(&damage["damage"], i64::from(it.damage)) {
+        let absent = have
+            .as_ref()
+            .is_some_and(|c| c.get_str("minecraft:damage").is_none());
+        if absent || !range_i(&damage["damage"], i64::from(it.damage)) {
             return false;
         }
     }
-    // `CustomDataPredicate.matches`: typed subset matching of a projected
-    // stack snapshot. Unprojected consumers keep their unsupported behavior.
+    // `CustomDataPredicate.matches`: typed subset matching of the stack's data.
+    let own = have.as_ref().map(|c| {
+        let data = c.get_str("minecraft:custom_data").cloned();
+        data.unwrap_or_else(|| sunrise_core::nbt::Tag::Compound(Default::default()))
+    });
     if let Some(pattern) = keyed(preds, "minecraft:custom_data").and_then(Value::as_str)
-        && let Some(actual) = it.custom_data.as_ref()
+        && let Some(actual) = it.custom_data.as_ref().or(own.as_ref())
     {
         let Ok(pattern @ sunrise_core::nbt::Tag::Compound(_)) =
             crate::command::snbt::parse_fully(pattern)
@@ -2948,13 +2972,21 @@ mod tests {
             id: "minecraft:potion".into(),
             count: 1,
             potion: Some("minecraft:swiftness".into()),
+            stack: Some(
+                crate::items::ItemStack::new("minecraft:potion", 1)
+                    .with_potion("minecraft:swiftness"),
+            ),
             ..Default::default()
         };
+        let mut held = crate::items::ItemStack::new("minecraft:iron_sword", 1);
+        held.damage = 3;
+        held.enchant("minecraft:sharpness", 2);
         let sword = ItemView {
             id: "minecraft:iron_sword".into(),
             count: 1,
             damage: 3,
             enchantments: vec![("minecraft:sharpness".into(), 2)],
+            stack: Some(held),
             ..Default::default()
         };
         let cases = [
