@@ -6,6 +6,7 @@ fn mob_from_nbt_at(
     registry: Option<&BlockRegistry>,
     random: sunrise_core::random::LegacyRandom,
     authoritative: bool,
+    live: Option<&Mob>,
 ) -> (Mob, MobSyncedWork) {
     let [yaw, pitch] = rotation(tag);
     let empty = Compound::new();
@@ -19,6 +20,10 @@ fn mob_from_nbt_at(
         Mob::remote_with_random(kind, yaw, random)
     };
     let mut synced = MobSyncedWork::for_mob(&m, None);
+    // Before the species loads, which may set the base again (a cube's size, a wild wolf's 8).
+    if let Some(live) = live {
+        crate::mobs::finalize::keep_max_health(&mut m, live);
+    }
     m.previous = base.position();
     base.velocity = motion(tag);
     base.yaw = yaw;
@@ -78,11 +83,7 @@ fn mob_from_nbt_at(
                     )
                 }
                 "minecraft:max_health" => {
-                    m.attrs.max_health = m
-                        .kind
-                        .attribute_bounds
-                        .sanitize(crate::mobs::finalize::Attr::MaxHealth, v)
-                        as f32
+                    m.attrs.max_health = crate::mobs::finalize::max_health(&m)
                 }
                 "minecraft:movement_speed"
                     if crate::mobs::finalize::base_value(
@@ -511,11 +512,15 @@ fn mob_from_nbt_at(
         crate::mobs::tame::restore_sitting(&mut m, flag(tag, "Sitting"));
     }
     if m.species() == crate::mobs::Species::Wolf {
-        let health = synced.health();
         m.extra.owner = crate::save::uuid_from_tag(tag.get("Owner"));
-        let tame = m.extra.owner.is_some();
-        crate::mobs::tame::set_tame(&mut m, &mut synced, tame);
-        synced.set_health(health);
+        // TamableAnimal.readAdditionalSaveData: `setTame(true, false)` with an owner, `(false, true)` without.
+        if m.extra.owner.is_some() {
+            m.extra.tame = true;
+        } else {
+            crate::mobs::tame::set_tame(&mut m, &mut synced, false);
+            // Health loaded under the saved maximum; the first tick clamps it.
+            m.extra.max_health_dirty = true;
+        }
         crate::mobs::tame::restore_sitting(&mut m, flag(tag, "Sitting"));
         let legacy = |c: i64| u8::try_from(c as i8).ok().filter(|c| *c < 16).unwrap_or(0);
         m.extra.color = number(tag.get("CollarColor")).map_or(crate::mobs::tame::RED, legacy);

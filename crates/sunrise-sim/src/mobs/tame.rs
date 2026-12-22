@@ -195,24 +195,17 @@ pub(super) fn angry_at_player(m: &Mob, w: &MobWorld) -> bool {
 pub fn angry(m: &Mob) -> bool {
     m.extra.anger > 0
 }
-/// `TamableAnimal.applyTamingSideEffects` for wolves: 40 health when tame.
+/// `TamableAnimal.setTame(tame, true)`; only `Wolf.applyTamingSideEffects` has side effects.
 pub fn set_tame(m: &mut Mob, synced: &mut MobSyncedWork, tame: bool) {
-    use super::finalize::{Attr, has_base, set_base};
+    use super::finalize::{Attr, set_base};
     m.extra.tame = tame;
+    if m.species() != Species::Wolf {
+        return;
+    }
+    set_base(m, Attr::MaxHealth, if tame { 40.0 } else { 8.0 });
     if tame {
-        synced.set_health(40.0);
+        synced.set_health(m.attrs.max_health.min(40.0));
     }
-    // `setBaseValue`: the base is stored, so `/attribute` and the next refresh read it. An
-    // untamed wolf with no stored base already reads the type's 8.
-    if m.species() == Species::Wolf && (tame || has_base(m, Attr::MaxHealth)) {
-        set_base(m, Attr::MaxHealth, wolf_health_base(tame));
-    } else {
-        m.attrs.max_health = if tame { 40.0 } else { 8.0 };
-    }
-}
-/// The max_health base `Wolf.applyTamingSideEffects` sets.
-pub(crate) fn wolf_health_base(tame: bool) -> f64 {
-    if tame { 40.0 } else { 8.0 }
 }
 /// `TamableAnimal.getOwner`: the player the saved owner UUID names, when it
 /// is the one this mob sees; anyone else nearby is not its owner.

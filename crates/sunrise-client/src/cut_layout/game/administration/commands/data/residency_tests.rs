@@ -1,6 +1,6 @@
 use sunrise_core::nbt::Tag;
 use sunrise_gameplay::game::commands::data::set_key;
-use sunrise_gameplay::game::native_entity_refs::tests::with_game;
+use sunrise_gameplay::game::native_entity_refs::tests::{with_game, with_resident_game};
 use sunrise_gameplay_common::game::commands_common::Target;
 use sunrise_mod_runtime::attachments::{AttachmentLifetime, Attachments, index::AttachmentIndex};
 use sunrise_sim::store::family::Family;
@@ -207,6 +207,81 @@ fn data_edits_keep_hit_cooldown_separate_from_saved_immunity() {
             let mob = lp.common.lv.bodies.mobs.get(key).unwrap();
             assert_eq!(mob.invulnerable, 20);
             assert_eq!(mob.invulnerable_time, 7);
+        });
+    });
+}
+
+/// A wolf summoned in a ticking column, with its key.
+fn summon_wolf(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    nbt: &str,
+) -> sunrise_sim::store::key::EntityKey {
+    game.build_registries();
+    game.set_allow_commands(true);
+    assert!(game.run_command(lp, &format!("summon wolf 8.5 65 8.5 {nbt}")));
+    lp.common
+        .lv
+        .bodies
+        .mobs
+        .iter()
+        .find(|(_, m)| m.species() == sunrise_sim::mobs::Species::Wolf)
+        .unwrap()
+        .0
+}
+
+/// The mob's max health and health.
+fn health_of(
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    key: sunrise_sim::store::key::EntityKey,
+) -> (f32, f32) {
+    let max = lp.common.lv.bodies.mobs.get(key).unwrap().attrs.max_health;
+    let synced = sunrise_sim::mobs::mob_synced_ref(&lp.common.lv.store, key).unwrap();
+    (max, synced.health())
+}
+
+/// `Entity.load` overlays the saved attributes on the live ones, so an omitted max health stays.
+#[test]
+#[ignore = "daily"]
+fn removing_attributes_keeps_a_tamed_wolfs_max_health() {
+    with_resident_game(|game| {
+        game.with_turn(|game, lp| {
+            let key = summon_wolf(game, lp, "{NoAI:1b,NoGravity:1b}");
+            game.with_mob_turn(lp, key, |t| {
+                sunrise_sim::mobs::tame::set_tame(t.mob, t.synced, true);
+                t.mob.extra.owner = Some([1, 2, 3, 4]);
+                t.synced.set_health(31.0);
+            })
+            .unwrap();
+            assert!(game.run_command(lp, "data remove entity @e[type=wolf,limit=1] attributes"));
+            assert_eq!(health_of(lp, key), (40.0, 31.0));
+            assert!(game.run_command(
+                lp,
+                "attribute @e[type=wolf,limit=1] minecraft:max_health modifier add test:boost 4 add_value"
+            ));
+            assert!(game.run_command(
+                lp,
+                r#"data remove entity @e[type=wolf,limit=1] attributes[{id:"minecraft:max_health"}]"#
+            ));
+            assert_eq!(health_of(lp, key), (44.0, 31.0));
+        });
+    });
+}
+
+/// `setTame(false, true)` lowers the base after Health loaded; the first tick's `refreshDirtyAttributes` clamps.
+#[test]
+#[ignore = "daily"]
+fn an_ownerless_wolf_saved_above_eight_health_is_clamped_on_its_first_tick() {
+    with_resident_game(|game| {
+        game.with_turn(|game, lp| {
+            let key = summon_wolf(
+                game,
+                lp,
+                r#"{NoAI:1b,NoGravity:1b,Health:20f,attributes:[{id:"minecraft:max_health",base:20d}]}"#,
+            );
+            assert_eq!(health_of(lp, key), (8.0, 20.0));
+            game.tick_creature_entities(lp).unwrap();
+            assert_eq!(health_of(lp, key), (8.0, 8.0));
         });
     });
 }

@@ -242,11 +242,12 @@ impl crate::game::ServerGame<'_> {
                 if let Some(k) = kind {
                     set_key(&mut tag, "id", Tag::String(k.as_str().into()));
                 }
-                let (loaded_base, mut new, mut synced) = entity_nbt::mob_from_nbt(
+                let (loaded_base, mut new, mut synced) = entity_nbt::mob_from_nbt_into(
                     &tag,
                     self.common.res.mob_types(),
                     id,
                     Some(self.common.pack.assets.registry),
+                    key.and_then(|key| lp.common.lv.bodies.mobs.get(key)),
                 )
                 .ok_or_else(stale)?;
                 sunrise_sim::mobs::armor::prepare(&new, self.common.motion.attributes());

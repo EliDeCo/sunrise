@@ -2316,6 +2316,13 @@ pub fn finish_tick(
     start: Option<OldLiving>,
 ) -> bool {
     count_fall_fly_ticks(m, synced.read());
+    // LivingEntity.tick: `refreshDirtyAttributes` lowers a health above the new maximum.
+    if start.is_none()
+        && std::mem::take(&mut m.extra.max_health_dirty)
+        && synced.health() > m.attrs.max_health
+    {
+        synced.set_health(m.attrs.max_health);
+    }
     if m.species() == Species::SulfurCube && synced.alive() {
         // SulfurCube.doPush applies the body's contact damage even with NoAI. Player contact keeps its existing player_push route.
         super::sulfur_cube::mob_contacts(m, base, w, events);
