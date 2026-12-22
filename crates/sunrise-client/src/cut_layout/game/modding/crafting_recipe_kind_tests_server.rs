@@ -1,6 +1,6 @@
 use crate::game::crafting_recipe_kind_tests::Probe;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
@@ -80,7 +80,7 @@ impl mod_api::CraftingRecipeKind for Flagged {
     }
 }
 
-struct SpecialProbe;
+struct SpecialProbe(Arc<Mutex<Vec<String>>>);
 #[mod_api::__subscriptions]
 impl mod_api::Hooks for SpecialProbe {
     fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
@@ -98,12 +98,21 @@ impl mod_api::Hooks for SpecialProbe {
             ));
         }
     }
+    fn player_recipe_discovered(
+        &self,
+        _: &mut dyn mod_api::ServerHost,
+        event: &mut mod_api::PlayerRecipeDiscoveredEvent<'_>,
+    ) -> mod_api::Flow {
+        self.0.lock().unwrap().push(event.recipe.to_owned());
+        mod_api::Flow::Continue
+    }
 }
 
 #[test]
 #[ignore = "daily"]
 fn special_mod_crafting_recipe_is_unknown_to_recipe_command() {
-    let entry = mod_api::ModEntry::new("special_probe", Box::new(SpecialProbe));
+    let discovered = Arc::new(Mutex::new(Vec::new()));
+    let entry = mod_api::ModEntry::new("special_probe", Box::new(SpecialProbe(discovered.clone())));
     let mods: mod_api::Mods = vec![entry].into();
     sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
@@ -127,27 +136,36 @@ fn special_mod_crafting_recipe_is_unknown_to_recipe_command() {
                     record.server.data.recipe_book.knows(id)
                 };
                 let (plain, hidden) = ("special_probe:plain", "special_probe:hidden");
-                assert!(game.recipes().recipe(hidden).is_some());
+                assert!(game.recipes().recipe(hidden).is_some_and(|r| r.is_special()));
+                assert!(game.recipes().recipe(plain).is_some_and(|r| !r.is_special()));
                 for verb in ["give", "take"] {
                     let line = format!("recipe {verb} @a {hidden}");
                     let result = game.native_run_command_with_output(lp, &line);
                     assert!(!result.success, "{result:?}");
                     assert_eq!(result.feedback, [format!("Unknown recipe: {hidden}")]);
                 }
-                let result = game.native_run_command_with_output(lp, "recipe give @a *");
-                assert!(result.success, "{result:?}");
+                // A mod recipe has no book display, so the command counts nothing; the book is what changes.
+                game.native_run_command_with_output(lp, "recipe give @a *");
                 assert!(knows(game, plain));
                 assert!(!knows(game, hidden));
-                let result = game.native_run_command_with_output(lp, "recipe take @a *");
-                assert!(result.success, "{result:?}");
+                let found = discovered.lock().unwrap().clone();
+                assert!(found.iter().any(|id| id == plain));
+                assert!(!found.iter().any(|id| id == hidden));
+                // A special recipe already known (an older save) survives `take *` and goes on a direct reset.
+                {
+                    let host = game.server.lan.as_ref().unwrap();
+                    let record = game.server.players.by_conn_mut(host, 12).unwrap();
+                    record.server.data.recipe_book.recipes.insert(hidden.to_owned());
+                }
+                lp.pl.data.recipe_book.recipes.insert(hidden.to_owned());
+                game.native_run_command_with_output(lp, "recipe take @a *");
                 assert!(!knows(game, plain));
-                let line = format!("recipe give @a {plain}");
-                let result = game.native_run_command_with_output(lp, &line);
-                assert!(result.success, "{result:?}");
-                assert!(knows(game, plain));
-                // The path the host's `player_award_recipes` takes.
+                assert!(knows(game, hidden));
+                game.change_recipes(lp, false, &[hidden.to_owned()]);
+                assert!(!lp.pl.data.recipe_book.knows(hidden));
+                // The host's own award path learns the plain one and still skips the special one.
                 let ids = [plain.to_owned(), hidden.to_owned()];
-                assert_eq!(game.change_recipes(lp, true, &ids), 1);
+                game.change_recipes(lp, true, &ids);
                 assert!(lp.pl.data.recipe_book.knows(plain));
                 assert!(!lp.pl.data.recipe_book.knows(hidden));
             });

@@ -1359,16 +1359,20 @@ impl RecipeIndex {
     fn from_source_refs<'a>(
         sources: impl IntoIterator<Item = (String, &'a serde_json::Value)>,
     ) -> Self {
-        Self::from_known_entries(sources.into_iter().map(|(id, v)| {
+        Self::from_known_entries(sources.into_iter().filter_map(|(id, v)| {
             let kind = v["type"].as_str().unwrap_or_default();
-            let special = mod_api::__private::parts_installation::recipe_serializer(kind)
-                .is_some_and(|(recipe_type, _)| recipe_type == "minecraft:crafting")
-                || kind.starts_with("minecraft:crafting_special_")
-                || kind == "minecraft:crafting_decorated_pot"
-                // A brewing recipe has no recipe book display of its own
-                // (`BrewingRecipe`), so it never takes display numbers.
-                || kind == "minecraft:brewing";
-            let displays = if special {
+            let mod_crafting = mod_api::__private::parts_installation::recipe_serializer(kind)
+                .is_some_and(|(recipe_type, _)| recipe_type == "minecraft:crafting");
+            let special = if mod_crafting {
+                crate::crafting::mod_kinds::special(v)?
+            } else {
+                kind.starts_with("minecraft:crafting_special_")
+                    || kind == "minecraft:crafting_decorated_pot"
+                    // A brewing recipe has no recipe book display of its own
+                    // (`BrewingRecipe`), so it never takes display numbers.
+                    || kind == "minecraft:brewing"
+            };
+            let displays = if special || mod_crafting {
                 0
             } else if kind == "minecraft:crafting_transmute" {
                 // TransmuteRecipe.display: one per material count.
@@ -1378,7 +1382,7 @@ impl RecipeIndex {
             } else {
                 1
             };
-            (
+            Some((
                 id,
                 KnownEntry {
                     special,
@@ -1387,7 +1391,7 @@ impl RecipeIndex {
                     notify: v["show_notification"].as_bool().unwrap_or(true),
                     result: sunrise_world::loot::recipe_result_id(&v["result"]).map(str::to_owned),
                 },
-            )
+            ))
         }))
     }
     pub fn contains(&self, id: &str) -> bool {

@@ -16,9 +16,14 @@ impl std::fmt::Debug for ModRecipe {
     }
 }
 impl ModRecipe {
+    /// `Recipe.isSpecial` as the registered kind answered it at decode.
     pub fn is_special(&self) -> bool {
         self.loaded.is_special()
     }
+}
+/// Whether the registered kind decodes `json` as special; None when it does not decode.
+pub(crate) fn special(json: &Value) -> Option<bool> {
+    decode_reported("", json, &mut |_| {}).map(|recipe| recipe.is_special())
 }
 use sunrise_items::recipe_sources::source_path;
 /// Resolve the file's serializer before parsing, after source conditions have run.

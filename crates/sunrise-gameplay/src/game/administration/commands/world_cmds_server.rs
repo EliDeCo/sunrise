@@ -25,17 +25,14 @@ impl crate::game::ServerGame<'_> {
         give: bool,
         recipes: &[String],
     ) -> i32 {
-        let (recipes, custom_count) = self.change_mod_crafting_recipes(lp, give, recipes);
         if give {
-            if custom_count != 0 {
-                self.invalidate_mod_book_placement_knowledge(lp);
-            }
-            return custom_count + self.award_recipes(lp, &recipes) as i32;
+            return self.award_recipes(lp, recipes) as i32;
         }
         let index = &server_world_stations!(self).recipe_index;
-        let removed = lp.pl.data.recipe_book.remove_recipes(index, &recipes);
-        let count = custom_count + removed.len() as i32;
-        if count != 0 {
+        let known = lp.pl.data.recipe_book.recipes.len();
+        let removed = lp.pl.data.recipe_book.remove_recipes(index, recipes);
+        let count = removed.len() as i32;
+        if lp.pl.data.recipe_book.recipes.len() != known {
             self.invalidate_mod_book_placement_knowledge(lp);
         }
         // A network player's client drops them from its book.
@@ -1119,7 +1116,5 @@ use sunrise_gameplay_common::game::side_ops::presentation::PresentationSideGameE
 use sunrise_gameplay_common::game::tables::GameItems as _;
 
 use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt2 as _;
-
-use sunrise_gameplay_common::game::mod_crafting_commands::ModCraftingCommandsGameExt1 as _;
 
 use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;

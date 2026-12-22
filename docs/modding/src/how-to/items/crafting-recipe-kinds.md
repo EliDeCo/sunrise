@@ -48,10 +48,13 @@ copying the item NBT format.
 ## Special recipes
 
 `is_special(value)` is Java's `Recipe.isSpecial`, asked once per decoded value. It
-defaults to `false`. A recipe that returns `true` is unknown to `/recipe give` and
-`/recipe take` (`Unknown recipe`), is left out of `*`, and awarding it to a player
-does nothing. It still matches and crafts, including under the `limited_crafting`
-game rule. Kinds that keep the default also craft under that rule, learned or not.
+defaults to `false`, which makes the recipe an ordinary one: a player learns it from
+`/recipe give`, an advancement reward, a knowledge book or by crafting it (firing
+`player_recipe_discovered`), and under the `limited_crafting` game rule it crafts only
+once learned. A recipe that returns `true` is special: it is unknown to `/recipe give`
+and `/recipe take` (`Unknown recipe`), is left out of `*`, is never awarded, and crafts
+even under `limited_crafting`. Mod crafting recipes have no recipe book display, so
+a learned one is not shown in the book and `/recipe` counts no displays for it.
 
 ## Frozen tag reads and default remainders
 
