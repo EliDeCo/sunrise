@@ -6,3 +6,7 @@ sunrise-client cut_layout::game::lan_actions::tick::building_cache_tests::a_gues
 # LevelRef::press_button, pull_lever, switch_would_power and visit_state_collision.
 sunrise-client cut_layout::game::native_state_shapes::tests::a_mob_presses_and_pulls_with_vanilla_activation_and_the_power_is_predicted lib daily child-process
 sunrise-client cut_layout::game::native_state_shapes::tests::a_proposed_states_collision_answers_the_entity_and_reports_errors lib daily child-process
+sunrise-client cut_layout::game::native_state_shapes::tests::a_switch_use_inside_a_transaction_is_refused_before_it_writes lib daily child-process
+sunrise-client cut_layout::game::native_state_shapes::tests::a_dead_guest_cannot_use_a_switch lib daily child-process
+sunrise-client cut_layout::game::native_state_shapes::tests::a_state_collision_resolves_the_entity_in_the_requested_level lib daily child-process
+sunrise-client cut_layout::game::native_state_shapes::tests::a_state_collision_refuses_the_local_player_handle_from_before_a_respawn lib daily child-process

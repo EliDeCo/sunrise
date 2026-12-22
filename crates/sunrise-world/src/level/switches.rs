@@ -112,6 +112,7 @@ impl Behaviours {
     /// Whether `target` (either half of a door) has a neighbour signal once the button or lever
     /// at `switch` is used; None when `switch` holds neither. Signals carried by wire,
     /// repeaters or other components update only after a real use and are not simulated.
+    /// Signal Parts of other blocks read the live level, not the used switch.
     pub fn powered_after_use<L: SignalAccess + ?Sized>(
         &self,
         level: &L,

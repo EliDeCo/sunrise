@@ -614,4 +614,288 @@ pub(crate) mod tests {
             });
         });
     }
+
+    /// Puts a wall lever at `[0, 65, 0]` on stone at `[1, 65, 0]`; returns the lever position.
+    fn place_wall_lever(
+        game: &mut sunrise_gameplay::game::ServerGame<'_>,
+        lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+        level: mod_api::LevelRef,
+    ) -> [i32; 3] {
+        use mod_api::BlockUpdateFlags;
+        use sunrise_gameplay::game::server_side::ServerAt;
+        let registry = game.pack.assets.registry;
+        let lever = [("face", "wall"), ("facing", "west")].iter().fold(
+            registry.default_state("minecraft:lever").unwrap(),
+            |state, &(key, value)| {
+                sunrise_gameplay_common::game::native_hooks::property_change(
+                    registry, state, key, value,
+                )
+                .unwrap_or(state)
+            },
+        );
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        for (pos, placed) in [([1, 65, 0], stone), ([0, 65, 0], lever)] {
+            level
+                .set_block(
+                    &mut ServerAt { g: game, lp },
+                    pos,
+                    placed.try_into_api().unwrap(),
+                    BlockUpdateFlags::KNOWN_SHAPE,
+                )
+                .unwrap();
+        }
+        [0, 65, 0]
+    }
+
+    fn lever_powered(
+        game: &sunrise_gameplay::game::ServerGame<'_>,
+        lp: &sunrise_gameplay::game::server_side::ServerTurn,
+        pos: [i32; 3],
+    ) -> bool {
+        let id = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
+        game.pack.assets.registry.state(id).unwrap().properties["powered"] == "true"
+    }
+
+    /// A switch use inside any open or suspended transaction is refused before it writes, whatever it holds.
+    #[test]
+    #[ignore = "daily"]
+    fn a_switch_use_inside_a_transaction_is_refused_before_it_writes() {
+        sunrise_gameplay_common::game::in_own_process(
+            "game::native_state_shapes::tests::a_switch_use_inside_a_transaction_is_refused_before_it_writes",
+            switch_in_transaction_isolated,
+        );
+    }
+
+    fn switch_in_transaction_isolated() {
+        use mod_api::{HostTransaction, LevelWriteError, ServerHost, TransactionError};
+        use sunrise_gameplay::game::server_side::ServerAt;
+        sunrise_gameplay::game::native_entity_refs::tests::with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let lever = place_wall_lever(game, lp, level);
+                let held: Result<(), TransactionError<()>> = (&mut ServerAt { g: game, lp }
+                    as &mut dyn ServerHost)
+                    .transaction(|host, _| {
+                        assert_eq!(
+                            level.pull_lever(host, lever, None),
+                            Err(LevelWriteError::Unsettled)
+                        );
+                        Err(())
+                    });
+                assert_eq!(held, Err(TransactionError::Aborted(())));
+                assert!(!lever_powered(game, lp, lever));
+                // A frame moved aside by a suspension still holds state a listener could reach.
+                game.common.transactions.frames.push(Box::default());
+                let parked = game.common.transactions.suspend();
+                assert!(game.common.transactions.is_empty());
+                assert_eq!(
+                    level.pull_lever(&mut ServerAt { g: game, lp }, lever, None),
+                    Err(LevelWriteError::Unsettled)
+                );
+                assert!(!lever_powered(game, lp, lever));
+                game.common.transactions.resume(parked);
+                game.common.transactions.frames.pop();
+                assert_eq!(
+                    level.pull_lever(&mut ServerAt { g: game, lp }, lever, None),
+                    Ok(true)
+                );
+                assert!(lever_powered(game, lp, lever));
+            });
+        });
+    }
+
+    /// A dead LAN guest is no actor: the switch is left as it was, not flipped with its event dropped.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dead_guest_cannot_use_a_switch() {
+        sunrise_gameplay_common::game::in_own_process(
+            "game::native_state_shapes::tests::a_dead_guest_cannot_use_a_switch",
+            dead_guest_switch_isolated,
+        );
+    }
+
+    fn dead_guest_switch_isolated() {
+        use sunrise_gameplay::game::server_side::ServerAt;
+        use sunrise_gameplay_common::game::SideGame as _;
+        sunrise_gameplay::game::native_entity_refs::tests::with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let lever = place_wall_lever(game, lp, level);
+                let guest = sunrise_gameplay::game::native_player_death::tests::add_guest(game, lp);
+                let actor = guest.body(&game.at_ref(lp)).unwrap().entity();
+                let set_dead = |game: &mut sunrise_gameplay::game::ServerGame<'_>, dead: bool| {
+                    let key = game
+                        .server
+                        .lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .guests
+                        .update(0, |guest| {
+                            guest.dimension =
+                                sunrise_gameplay_common::game::Dim::Overworld.id().into();
+                            guest.loaded = true;
+                            guest.player
+                        });
+                    let mut body = game.server.players.get_mut(key).unwrap().body_parts();
+                    body.body.set_position([0.5, 65.0, 0.5]);
+                    body.body.set_health(if dead { 0.0 } else { 20.0 });
+                    body.death.dead = dead;
+                };
+                set_dead(game, true);
+                assert_eq!(
+                    level.pull_lever(&mut ServerAt { g: game, lp }, lever, Some(actor)),
+                    Ok(false)
+                );
+                assert!(!lever_powered(game, lp, lever));
+                set_dead(game, false);
+                assert_eq!(
+                    level.pull_lever(&mut ServerAt { g: game, lp }, lever, Some(actor)),
+                    Ok(true)
+                );
+                assert!(lever_powered(game, lp, lever));
+            });
+        });
+    }
+
+    /// A collision query names the entity in the requested level, not in the one installed.
+    #[test]
+    #[ignore = "daily"]
+    fn a_state_collision_resolves_the_entity_in_the_requested_level() {
+        sunrise_gameplay_common::game::in_own_process(
+            "game::native_state_shapes::tests::a_state_collision_resolves_the_entity_in_the_requested_level",
+            collision_entity_level_isolated,
+        );
+    }
+
+    fn collision_entity_level_isolated() {
+        use mod_api::{CollisionContext, LevelReadError, SpawnReason};
+        use sunrise_gameplay::game::server_side::{ServerAt, ServerAtRef};
+        use sunrise_gameplay_common::game::Dim;
+        sunrise_gameplay::game::native_entity_refs::tests::with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                let overworld = game.level(lp, "minecraft:overworld").unwrap();
+                let overworld_pig = overworld
+                    .spawn_mob(
+                        &mut ServerAt { g: game, lp },
+                        "minecraft:pig",
+                        [0.5, 64.0, 0.5],
+                        SpawnReason::Command,
+                    )
+                    .unwrap();
+                let scaffolding = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:scaffolding")
+                    .unwrap()
+                    .try_into_api()
+                    .unwrap();
+                let shape = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                             lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                             level: mod_api::LevelRef,
+                             entity: mod_api::EntityRef| {
+                    level.visit_state_collision(
+                        &ServerAtRef { g: game, lp },
+                        scaffolding,
+                        [0, 64, 0],
+                        CollisionContext::Entity(entity),
+                        &mut |_| ControlFlow::Continue(()),
+                    )
+                };
+                assert_eq!(
+                    shape(game, lp, overworld, overworld_pig),
+                    Ok(ControlFlow::Continue(()))
+                );
+                game.set_root_dim(lp, Dim::Nether).unwrap();
+                let nether = game.level(lp, "minecraft:the_nether").unwrap();
+                sunrise_gameplay::game::native_entity_refs::tests::prepare_entity_ticking_neighborhood(
+                    game,
+                    lp,
+                    sunrise_core::position::ChunkPos::new(0, 0),
+                );
+                let nether_pig = nether
+                    .spawn_mob(
+                        &mut ServerAt { g: game, lp },
+                        "minecraft:pig",
+                        [0.5, 64.0, 0.5],
+                        SpawnReason::Command,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    shape(game, lp, nether, nether_pig),
+                    Ok(ControlFlow::Continue(()))
+                );
+                // A live mob of the parked level is not gone: its body cannot be read from here.
+                assert_eq!(
+                    shape(game, lp, overworld, overworld_pig),
+                    Err(LevelReadError::Unavailable)
+                );
+                // The installed level's mob supplies no facts to another level.
+                assert_eq!(
+                    shape(game, lp, overworld, nether_pig),
+                    Err(LevelReadError::Unavailable)
+                );
+                assert_eq!(
+                    shape(game, lp, nether, overworld_pig),
+                    Err(LevelReadError::Unavailable)
+                );
+            });
+        });
+    }
+
+    /// A handle to the local player from before a same-level respawn is stale, not the new body.
+    #[test]
+    #[ignore = "daily"]
+    fn a_state_collision_refuses_the_local_player_handle_from_before_a_respawn() {
+        sunrise_gameplay_common::game::in_own_process(
+            "game::native_state_shapes::tests::a_state_collision_refuses_the_local_player_handle_from_before_a_respawn",
+            collision_respawned_player_isolated,
+        );
+    }
+
+    fn collision_respawned_player_isolated() {
+        use mod_api::{CollisionContext, LevelReadError};
+        use sunrise_client_gameplay::game::client_side::{
+            ClientAtRef,
+            native_client_session::tests::{
+                local_player_handle, logged_client, respawn_logged_client,
+            },
+        };
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.with_here(|game, lp| {
+                let _server = logged_client(game, lp);
+                lp.common.lv.world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
+                );
+                let level = game.level(lp, "minecraft:overworld").unwrap();
+                let scaffolding = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:scaffolding")
+                    .unwrap()
+                    .try_into_api()
+                    .unwrap();
+                let before = local_player_handle(game);
+                respawn_logged_client(game);
+                let after = local_player_handle(game);
+                assert_ne!(before, after, "the respawn mints a new serial");
+                let shape = |game: &sunrise_client_gameplay::game::ClientGame<'_>,
+                             lp: &sunrise_client_gameplay::game::ClientTurn,
+                             entity| {
+                    level.visit_state_collision(
+                        &ClientAtRef { g: game, lp },
+                        scaffolding,
+                        [0, 64, 0],
+                        CollisionContext::Entity(entity),
+                        &mut |_| ControlFlow::Continue(()),
+                    )
+                };
+                assert_eq!(shape(game, lp, before), Err(LevelReadError::Stale));
+                assert_ne!(shape(game, lp, after), Err(LevelReadError::Stale));
+            });
+        });
+    }
 }

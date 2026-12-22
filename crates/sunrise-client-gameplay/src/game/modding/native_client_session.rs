@@ -1046,6 +1046,18 @@ pub mod tests {
         server
     }
 
+    /// A same-level respawn of the local player `logged_client` admitted: the old replica retires and the new one mints a new serial.
+    pub fn respawn_logged_client(game: &mut crate::game::ClientGame<'_>) {
+        game.bind_local_replica(mod_api::EntityId::new(7).unwrap(), 42, false)
+            .expect("the respawned local player is admitted");
+    }
+
+    /// The exact handle of the local player's current replica (wire id 7).
+    pub fn local_player_handle(game: &crate::game::ClientGame<'_>) -> mod_api::EntityRef {
+        game.client_entity_ref_by_wire(7)
+            .expect("the local player has a replica")
+    }
+
     /// Drive the server's side of a memory client login through to play, so a test can
     /// read packets from the ordinary client sender.
     pub fn finish_login(

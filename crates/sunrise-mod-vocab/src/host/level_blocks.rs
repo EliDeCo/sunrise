@@ -269,9 +269,9 @@ pub trait LevelBlocksBackendMut {
     /// neighbours, schedules its release, sounds and raises `block_activate` with `actor` as the
     /// source. No player is needed and no reach, sight or game rule is checked. `Ok(false)`,
     /// with nothing done, for another block, a button already pressed, an unloaded,
-    /// out-of-height or carrier-fenced position, or an `actor` not live in that level.
-    /// Stale/unavailable levels return typed errors. Irrevocable: runs at once; refused with
-    /// `Unsettled` while an open transaction holds state it could touch.
+    /// out-of-height or carrier-fenced position, or an `actor` not live in that level (a dead LAN guest included).
+    /// Stale/unavailable levels return typed errors. Irrevocable: runs at once, and its game
+    /// event runs listeners anywhere, so it is refused with `Unsettled` while any transaction is open.
     fn level_press_button(
         &mut self,
         level: LevelRef,

@@ -456,9 +456,11 @@ pub trait NativeEntityRefsCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         };
         let shape = match context {
             CollisionContext::Empty => shape_for(ShapeContext::empty(false), None)?,
-            CollisionContext::Entity(entity) => self
-                .with_clip_entity(lp, entity, shape_for)
-                .ok_or(LevelReadError::Stale)??,
+            CollisionContext::Entity(entity) => {
+                self.entity_in_level_for_shape(lp, level, entity)?;
+                self.with_clip_entity(lp, entity, shape_for)
+                    .ok_or(LevelReadError::Stale)??
+            }
             _ => return Err(LevelReadError::Unavailable),
         };
         for bounds in shape.boxes() {
@@ -468,6 +470,34 @@ pub trait NativeEntityRefsCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             }
         }
         Ok(ControlFlow::Continue(()))
+    }
+
+    /// Admits `entity` as a collision source for `level`: live in that level and readable from the installed one, else Stale or Unavailable.
+    fn entity_in_level_for_shape(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        level: LevelRef,
+        entity: EntityRef,
+    ) -> Result<(), LevelReadError> {
+        if !self.is_logical_server() {
+            return self
+                .native_entity_visit_target(lp, entity)
+                .map(|_| ())
+                .map_err(|error| match error {
+                    EntityReadError::Stale => LevelReadError::Stale,
+                    _ => LevelReadError::Unavailable,
+                });
+        }
+        self.resolve_server_entity_in(lp, entity, level.dimension())
+            .map_err(|error| match error {
+                EntityReadError::Stale => LevelReadError::Stale,
+                _ => LevelReadError::Unavailable,
+            })?;
+        // A parked level's bodies are not readable from this turn.
+        if level.dimension() != lp.common.lv.dim().key() {
+            return Err(LevelReadError::Unavailable);
+        }
+        Ok(())
     }
 
     /// Hand `f` the collision context and powder-snow facts of the entity a handle names.

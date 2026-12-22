@@ -27,19 +27,10 @@ impl crate::game::ServerGame<'_> {
             self.deliver_game_event(lp, event, at, context, None);
             return true;
         };
-        let Some(target) = self.native_entity_target(lp, entity) else {
+        let Some(target) = self.game_event_actor_target(lp, entity) else {
             return false;
         };
-        if !self.native_entity_here(lp, entity) {
-            return false;
-        }
         if let Target::Guest(conn) = target {
-            let alive = self
-                .command_guest(conn)
-                .is_some_and(|guest| !self.parked_guest_read(guest).body.death.dead);
-            if !alive {
-                return false;
-            }
             // Capture inside that exact guest's turn so cause and identity bind to its body.
             return self
                 .as_player(lp, conn, |game, lp| {
@@ -62,6 +53,27 @@ impl crate::game::ServerGame<'_> {
         };
         self.deliver_game_event(lp, event, at, context, player);
         true
+    }
+
+    /// The actor's target when it may source a game event now: resident in the installed level and, for a LAN guest, alive.
+    pub(in crate::game::server_side) fn game_event_actor_target(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        entity: mod_api::EntityRef,
+    ) -> Option<Target> {
+        let target = self.native_entity_target(lp, entity)?;
+        if !self.native_entity_here(lp, entity) {
+            return None;
+        }
+        if let Target::Guest(conn) = target {
+            let alive = self
+                .command_guest(conn)
+                .is_some_and(|guest| !self.parked_guest_read(guest).body.death.dead);
+            if !alive {
+                return None;
+            }
+        }
+        Some(target)
     }
 
     /// The installed actor as a deferred event's source: its exact lock and facts, never reduced to a record or a connection.

@@ -12,6 +12,7 @@ use mod_api::{
     PlayerRef, RespawnData, TicketController, TicketOwner,
 };
 use sunrise_core::{geometry::Direction, position::BlockPos};
+use sunrise_gameplay_common::game::irrevocable_gate::SharedResources;
 use sunrise_gameplay_common::game::native_level_refs_common::{block_pos, horizontal_in_bounds};
 use sunrise_gameplay_common::game::native_level_signals::ReadLevel;
 use sunrise_gameplay_common::game::native_state_shapes::NativeStateShapesGameExt1 as _;
@@ -1171,13 +1172,21 @@ impl<'g> ServerGame<'g> {
             mod_api::LevelWriteError::Stale,
             |game, lp| {
                 if !game.native_level_write_position(lp, level, pos)?
-                    || actor.is_some_and(|actor| !game.native_entity_here(lp, actor))
+                    || actor.is_some_and(|actor| game.game_event_actor_target(lp, actor).is_none())
                 {
                     return Ok(false);
                 }
-                if game.common.transactions.overlaps(lp.common.lv.dim()) {
+                // The strict gate misses frames moved aside by a suspension, so look at those too.
+                if game.common.transactions.open_frames().next().is_some() {
                     return Err(mod_api::LevelWriteError::Unsettled);
                 }
+                // The game event runs arbitrary listeners with the whole server, so no frame or commit may be open anywhere.
+                game.admit_irrevocable_strict(
+                    lp,
+                    Some(LevelKey::of(&lp.common.lv)),
+                    SharedResources::RAND_SEQUENCES.union(SharedResources::SNAPSHOT_JOURNALS),
+                )
+                .map_err(|_| mod_api::LevelWriteError::Unsettled)?;
                 let by = mod_api::GameEventContext {
                     source_entity: actor,
                     affected_state: None,
@@ -1187,7 +1196,9 @@ impl<'g> ServerGame<'g> {
                     used = game.with_level(lp, |b, level, ticks| {
                         use_switch(b, level, ticks, block_pos(pos), by)
                     });
-                    let _ = game.server_process_level_events(lp);
+                    if used {
+                        let _ = game.server_process_level_events(lp);
+                    }
                 });
                 Ok(used)
             },
