@@ -788,6 +788,7 @@ fn creative_tabs_keep_vanilla_items_missing_from_search() {
     let plan = Plan {
         blocks: Vec::new(),
         items: Vec::new(),
+        item_registration_order: Vec::new(),
         vanilla_items: tab.items.iter().cloned().collect(),
         effects: Vec::new(),
         fluids: Vec::new(),
@@ -2103,16 +2104,11 @@ fn a_superflat_structure_override_naming_no_set_lets_every_set_generate() {
     );
 }
 
-#[test]
-fn declared_stew_effects_generate_food_and_search_variants_and_work_in_recipes() {
-    use crate::crafting::Recipes;
-    use crate::items::ItemStack;
+/// Vanilla items, two stew flowers and a Food & Drinks tab with two vanilla stew rows.
+fn stew_base(name: &str) -> PathBuf {
     use serde_json::json;
-    use sunrise_items::creative_catalog::{Catalog, Holders, Parameters};
-    use sunrise_world::loot::PackOverlay;
 
-    let (base, _) = block_base("stew-effects", &[]);
-    let scratch = base.parent().unwrap();
+    let (base, _) = block_base(name, &[]);
     fs::create_dir_all(base.join("assets/minecraft/blockstates")).unwrap();
     fs::write(base.join("assets/minecraft/blockstates/test.json"), "{}").unwrap();
     let write = |name, value: serde_json::Value| {
@@ -2185,6 +2181,18 @@ fn declared_stew_effects_generate_food_and_search_variants_and_work_in_recipes()
             ]
         }),
     );
+    base
+}
+
+#[test]
+fn declared_stew_effects_generate_food_and_search_variants_and_work_in_recipes() {
+    use crate::crafting::Recipes;
+    use crate::items::ItemStack;
+    use sunrise_items::creative_catalog::{Catalog, Holders, Parameters};
+    use sunrise_world::loot::PackOverlay;
+
+    let base = stew_base("stew-effects");
+    let scratch = base.parent().unwrap();
     let recipe = r##"{"type":"minecraft:crafting_shapeless",
         "ingredients":["testmod:amber", "minecraft:bowl", "#minecraft:mushrooms", "#minecraft:mushrooms"],
         "result":{"id":"minecraft:suspicious_stew", "components":{"minecraft:suspicious_stew_effects":[
@@ -2296,6 +2304,126 @@ fn declared_stew_effects_generate_food_and_search_variants_and_work_in_recipes()
             check_stew(&stack, &expected_a);
         }
     }
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+/// A block whose stew is luck for `duration`, which tells the flowers apart.
+fn stew_flower(id: &str, duration: i32) -> sunrise_mod_package::content::Block {
+    sunrise_mod_package::content::Block {
+        id: id.into(),
+        template: "minecraft:test".into(),
+        item: true,
+        suspicious_stew_effects: Some(vec![sunrise_mod_package::content::StewEffect {
+            id: "minecraft:luck".into(),
+            duration,
+        }]),
+        ..Default::default()
+    }
+}
+
+/// Each Food & Drinks stew's first effect with `mods` loaded in this order.
+fn food_stews(base: &Path, mods: &[ContentMod]) -> Vec<(String, i32)> {
+    use sunrise_items::creative_catalog::{Catalog, Holders, Parameters};
+    use sunrise_world::loot::PackOverlay;
+
+    let scratch = base.parent().unwrap();
+    let root = scratch.join("out");
+    build_fixture(base, Path::new(""), mods, &root).unwrap();
+    let resources = resolved_server_resources(
+        base,
+        root.clone(),
+        Path::new(""),
+        mods,
+        scratch.join("cache"),
+    )
+    .unwrap();
+    let files = content_files(&resources);
+    let overlay = PackOverlay::new(&files);
+    let defaults = sunrise_world::item_defaults::read(&root).unwrap();
+    let items = Items::catalog(&root, &overlay, &defaults).unwrap();
+    let catalog = Catalog::parse(
+        &serde_json::from_slice(&fs::read(root.join("creative-inventory.json")).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let params = Parameters {
+        features: &[],
+        operator: false,
+        holders: &Holders::default(),
+        items: &items,
+    };
+    let lists = catalog.build(params, None, |_, _, _| {});
+    lists[0]
+        .display
+        .iter()
+        .filter(|stack| &*stack.item == "minecraft:suspicious_stew")
+        .map(|stack| {
+            let (id, ticks) = &stack.data().unwrap().stew_effects[0];
+            (id.to_string(), *ticks)
+        })
+        .collect()
+}
+
+/// The two vanilla stews, then luck stews of these durations.
+fn stews_after_vanilla(durations: [i32; 2]) -> Vec<(String, i32)> {
+    [("night_vision", 100), ("blindness", 220)]
+        .into_iter()
+        .chain(durations.map(|duration| ("luck", duration)))
+        .map(|(id, ticks)| (format!("minecraft:{id}"), ticks))
+        .collect()
+}
+
+#[test]
+fn mod_flower_stews_follow_the_mods_registration_order() {
+    let base = stew_base("stew-order");
+    let scratch = base.parent().unwrap();
+    let mut m = folder_mod(
+        &scratch.join("good"),
+        &[("sunrise-mod.toml", &manifest("testmod", ""))],
+    );
+    m.content
+        .declare(
+            &[
+                stew_flower("testmod:z_flower", 11),
+                stew_flower("testmod:a_flower", 22),
+            ],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(food_stews(&base, &[m]), stews_after_vanilla([11, 22]));
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn mod_flower_stews_follow_mod_load_order() {
+    use sunrise_mod_package::dependencies::{Overrides, resolve_manifests};
+    use sunrise_mod_package::manifest::Side;
+
+    let base = stew_base("stew-load-order");
+    let scratch = base.parent().unwrap();
+    let mut mods = Vec::new();
+    let mut manifests = Vec::new();
+    for (id, dependencies, duration) in [
+        ("aaddon", "[dependencies]\nzbase = \"*\"\n", 22),
+        ("zbase", "", 11),
+    ] {
+        let dir = scratch.join(id);
+        let text = manifest(id, "") + dependencies;
+        let mut m = folder_mod(&dir, &[("sunrise-mod.toml", &text)]);
+        m.content
+            .declare(&[stew_flower(&format!("{id}:flower"), duration)], &[])
+            .unwrap();
+        mods.push(Some(m));
+        manifests.push(sunrise_mod_package::Package::read(&dir).unwrap().manifest);
+    }
+    let order = resolve_manifests(
+        &manifests.iter().collect::<Vec<_>>(),
+        Side::Both,
+        &Overrides::default(),
+    )
+    .unwrap()
+    .order;
+    let mods: Vec<ContentMod> = order.into_iter().filter_map(|i| mods[i].take()).collect();
+    assert_eq!(food_stews(&base, &mods), stews_after_vanilla([11, 22]));
     fs::remove_dir_all(scratch).unwrap();
 }
 

@@ -724,6 +724,14 @@ impl<'a> Plan<'a> {
                 });
             }
         }
+        // Java's item registry order (`mods` is in load order): creative rows follow it, ids don't.
+        let item_registration_order = mods
+            .iter()
+            .flat_map(|m| {
+                let blocks = m.content.blocks.iter().filter(|b| b.item).map(|b| &b.id);
+                blocks.chain(m.content.items.iter().map(|i| &i.id)).cloned()
+            })
+            .collect();
         // Block items and standalone items share the same registry. Sort
         // them together by mod ID and entry name before assigning IDs.
         items.sort_by(|a, b| a.rename.to.cmp(&b.rename.to));
@@ -734,6 +742,7 @@ impl<'a> Plan<'a> {
         Ok(Plan {
             blocks,
             items,
+            item_registration_order,
             vanilla_items,
             effects,
             fluids: fluids(mods),
@@ -1375,6 +1384,9 @@ impl<'a> Plan<'a> {
                     }
                 }
                 self.items(doc.at("items").ok_or("no items")?, false)?;
+                let order = self.item_registration_order.iter();
+                let order = J::Arr(order.map(|id| J::Str(id.clone())).collect());
+                doc.set("item_registration_order", order);
                 for odds in ["fire/burnOdds", "fire/igniteOdds"] {
                     if let Some(map) = doc.at(odds) {
                         self.names(map, false);

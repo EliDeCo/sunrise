@@ -324,6 +324,11 @@ lets you milk it into that stew. The item must place the block: neither `block_i
 place it. This does not add a crafting recipe. To craft the stew, supply a `minecraft:crafting_shapeless` recipe with
 the block's item, a bowl and two `#minecraft:mushrooms`, and set `minecraft:suspicious_stew_effects` on the result.
 
+In the stew list, mods' stews follow vanilla's, one mod after another in load order. Within a mod they follow the items
+that place these blocks: first the items generated for blocks, then the items declared separately, so an order that
+interleaves the two is not kept. In each of those two groups, declaration files come first, in sorted path order, then
+native declarations in the order the mod submits them.
+
 `push_reaction` sets vanilla's `BlockBehaviour.Properties.pushReaction` to `"PUSH_PULL"`, `"PUSH"`, `"POPPED"`, `"IMMOVEABLE"`, or `"IGNORE_ENTITY"`.
 
 `random_ticks` makes a block tick randomly whatever its template does, as vanilla's
