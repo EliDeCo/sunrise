@@ -209,6 +209,7 @@ impl crate::game::ServerGame<'_> {
                         level.spill.orbs.len(),
                         level.spill.removed.len(),
                         level.spill.used.len(),
+                        level.spill.teleports.len(),
                     );
                     b.drop_resources(level, ticks, write.pos, broken);
                     let spill = &mut *level.spill;
@@ -223,6 +224,7 @@ impl crate::game::ServerGame<'_> {
                         orbs: spill.orbs.split_off(from.2),
                         removed: spill.removed.split_off(from.3),
                         used,
+                        teleports: spill.teleports.split_off(from.5),
                     }
                 })
             }

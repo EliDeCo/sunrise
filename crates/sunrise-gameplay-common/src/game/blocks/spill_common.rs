@@ -546,6 +546,39 @@ pub struct Spill {
     /// Runs of `spawns` a player's use popped (a picked berry bush), for the
     /// mods' `native_loot_drops`.
     pub used: Vec<UsedDrops>,
+    /// Teleports a block hook asked for through its level write host, which the server runs once
+    /// the hook has returned.
+    pub teleports: Vec<EntityTeleport>,
+}
+
+/// One entity move a block hook asked for: within the entity's own level, or to `dimension`.
+pub struct EntityTeleport {
+    pub entity: mod_api::EntityRef,
+    pub dimension: Option<String>,
+    pub pos: [f64; 3],
+    pub rotation: Option<[f32; 2]>,
+}
+
+impl EntityTeleport {
+    /// None for another open's handle, an empty dimension or a non-finite place or rotation.
+    pub fn accept(
+        epoch: Option<mod_api::WorldEpoch>,
+        entity: mod_api::EntityRef,
+        dimension: Option<&str>,
+        pos: [f64; 3],
+        rotation: Option<[f32; 2]>,
+    ) -> Option<Self> {
+        (epoch == Some(entity.epoch())
+            && !dimension.is_some_and(str::is_empty)
+            && pos.iter().all(|v| v.is_finite())
+            && !rotation.is_some_and(|r| !r.iter().all(|v| v.is_finite())))
+        .then(|| Self {
+            entity,
+            dimension: dimension.map(str::to_owned),
+            pos,
+            rotation,
+        })
+    }
 }
 
 /// `spawns[start..end]` came from `table` at the block `pos` in `state`.
@@ -564,6 +597,7 @@ impl Spill {
             && self.orbs.is_empty()
             && self.removed.is_empty()
             && self.used.is_empty()
+            && self.teleports.is_empty()
     }
 }
 

@@ -738,6 +738,51 @@ fn a_traveller_arriving_inside_an_aborted_action_stays() {
 
 #[test]
 #[ignore = "daily"]
+fn a_hook_teleport_into_another_level_follows_its_transaction() {
+    const NAME: &str = "game::server_side::transaction_entities_tests::a_hook_teleport_into_another_level_follows_its_transaction";
+    with_observer(NAME, |game, lp| {
+        use crate::game::server_side::journal_level_write::JournalLevelWrite;
+        use mod_api::LevelWriteHost;
+        game.set_root_dim(lp, Dim::Nether).unwrap();
+        lp.common
+            .lv
+            .world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        game.set_root_dim(lp, Dim::Overworld).unwrap();
+        let pig = summon(game, lp, "minecraft:pig", "{}").unwrap();
+        let entity = game.entity(lp, pig).unwrap();
+        let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+        for commit in [false, true] {
+            game.storage_scope(lp, |game, lp, _| {
+                let mut journal = JournalLevelWrite::new(lp, game, level).unwrap();
+                let writer: &mut dyn LevelWriteHost = &mut journal;
+                assert!(writer.entity_teleport_to_level(
+                    entity,
+                    "minecraft:the_nether",
+                    [1.5, 70.0, 1.5],
+                    None
+                ));
+                ((), commit)
+            });
+            game.drain_transfers(lp);
+            assert_eq!(
+                mob_key(lp, pig).is_some(),
+                !commit,
+                "an abort keeps the pig here and a commit sends it on"
+            );
+        }
+        game.set_root_dim(lp, Dim::Nether).unwrap();
+        assert_eq!(
+            lp.common.lv.bodies.mobs.iter().count(),
+            1,
+            "the committed move arrived"
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn an_aborted_spawn_is_in_no_tracking_pass() {
     const NAME: &str =
         "game::server_side::transaction_entities_tests::an_aborted_spawn_is_in_no_tracking_pass";

@@ -26,7 +26,7 @@ use mod_api::{
 #[allow(unused_imports)]
 use sunrise_core::geometry::{Aabb, Direction, Vec3};
 use sunrise_gameplay_common::game::native_entity_refs_common::{
-    server_occupant_incarnation, server_occupant_matches_incarnation,
+    server_occupant_incarnation, server_occupant_matches_incarnation, visit_server_store_in,
 };
 use sunrise_gameplay_common::game::side_ops::world::{ServerResident, SideOps as _};
 #[allow(unused_imports)]
@@ -35,10 +35,7 @@ use sunrise_gameplay_common::game::transactions::After;
 use sunrise_items::items::ItemStack;
 use sunrise_level::chunk::{CellAppearance, CellEdit};
 use sunrise_level::containers::BlockEntity;
-use sunrise_sim::store::{
-    occupant::ServerOccupant,
-    query::{QueryControl, QueryHit, QueryRoute},
-};
+use sunrise_sim::store::occupant::ServerOccupant;
 #[allow(unused_imports)]
 use sunrise_world::registry::BlockStateId;
 
@@ -187,30 +184,22 @@ impl crate::game::ServerGame<'_> {
             Vec3::new(min[0], min[1], min[2]),
             Vec3::new(max[0], max[1], max[2]),
         );
-        let store = &lp.common.lv.store;
-        let mut flow = ControlFlow::Continue(());
-        store.visit(bounds, QueryRoute::Untyped { except: None }, |hit| {
-            let id = match hit {
-                QueryHit::Occupant(occupant) => {
-                    match occupant.entity_key().and_then(|key| store.base(key)) {
-                        Some(base) => base.id,
-                        None => return QueryControl::Continue,
-                    }
+        Ok(visit_server_store_in(
+            &lp.common.lv.store,
+            bounds,
+            &mut |id, _| {
+                let entity = EntityRef::new(level.epoch(), id, Incarnation::ENTITY);
+                if self
+                    .native_entity_target(lp, entity)
+                    .is_some_and(|target| self.entity_target_accessible(lp, target))
+                    && visit(entity).is_break()
+                {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
                 }
-                QueryHit::Part { part_id, .. } => part_id,
-            };
-            let entity = EntityRef::new(level.epoch(), id, Incarnation::ENTITY);
-            if self
-                .native_entity_target(lp, entity)
-                .is_some_and(|target| self.entity_target_accessible(lp, target))
-                && visit(entity).is_break()
-            {
-                flow = ControlFlow::Break(());
-                return QueryControl::Stop;
-            }
-            QueryControl::Continue
-        });
-        Ok(flow)
+            },
+        ))
     }
 
     /// [`LevelRef::visit_entities_in_parked`]: `server_level_visit_entities_in` with `level` in

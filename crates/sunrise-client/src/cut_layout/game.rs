@@ -322,6 +322,9 @@ mod native_level_block_states_tests;
 #[path = "game/modding/native_level_bonemeal_tests.rs"]
 mod native_level_bonemeal_tests;
 #[cfg(test)]
+#[path = "game/modding/native_level_move_entities_tests.rs"]
+mod native_level_move_entities_tests;
+#[cfg(test)]
 #[path = "game/modding/native_live_holder_tests.rs"]
 mod native_live_holder_tests;
 #[cfg(test)]

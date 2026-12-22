@@ -3142,6 +3142,11 @@ impl crate::game::ServerGame<'_> {
         }));
         scratch.clear();
         self.server.level_access_scratch = scratch;
+        // Teleports asked for inside a transaction belong to it.
+        if self.has_open_transaction() && !self.server.spill.0.teleports.is_empty() {
+            let teleports = std::mem::take(&mut self.server.spill.0.teleports);
+            self.queue_hook_teleports(lp, teleports);
+        }
         match out {
             Ok(result) => result,
             Err(payload) => std::panic::resume_unwind(payload),

@@ -2350,6 +2350,54 @@ pub trait LevelWriteHost: LevelTicksHost + LevelRandomHost {
     ) -> bool {
         unimplemented!("LevelWriteHost::game_event")
     }
+    /// Visit the non-player entities in this level's entity store whose boxes meet the box, in
+    /// `LevelRef::visit_entities_in` order (players are not included, since they do not have
+    /// entity-store boxes). Return `Break` from the visitor to stop; the
+    /// result is `Ok(Break(()))` for an early stop and `Ok(Continue(()))` otherwise. The visitor
+    /// only reads, so collect the handles and write after the visit returns. Non-finite bounds and
+    /// a client's level return [`LevelReadError::Unavailable`](crate::LevelReadError::Unavailable)
+    /// without calling it.
+    fn visit_entities_in(
+        &self,
+        _min: [f64; 3],
+        _max: [f64; 3],
+        _visit: &mut dyn FnMut(crate::EntityRef) -> core::ops::ControlFlow<()>,
+    ) -> Result<core::ops::ControlFlow<()>, crate::LevelReadError> {
+        unimplemented!("LevelWriteHost::visit_entities_in")
+    }
+    /// Teleport an entity in its own level to `pos`, as `/tp` does and the host's
+    /// `entity_teleport_to` does: a rider gets off and its passengers go with it, and `rotation`
+    /// (yaw, pitch in degrees) also turns it. The move is queued, never made during the call: inside
+    /// a transaction, as through its journal, it runs at the outermost commit and an abort drops it,
+    /// so reads before then see the entity where it was. From a block hook that writes the level
+    /// directly (`random_tick`, `scheduled_tick`, `neighbor_changed` and the like) with no
+    /// transaction open, it runs when the batch of block updates the hook ran in has finished, not at
+    /// the call. True means accepted, and a refusal on
+    /// running (a stale handle, a position outside the world's bounds or an entity `/tp` cannot
+    /// place) is only logged. False off an authoritative server, for a handle of another open, or a
+    /// non-finite place or rotation.
+    fn entity_teleport_to(
+        &mut self,
+        _entity: crate::EntityRef,
+        _pos: [f64; 3],
+        _rotation: Option<[f32; 2]>,
+    ) -> bool {
+        unimplemented!("LevelWriteHost::entity_teleport_to")
+    }
+    /// Teleport an entity to `pos` in `dimension` with its motion kept, as
+    /// the host's `entity_teleport_to_level` does. A move to the entity's own level is
+    /// `entity_teleport_to`; a move to another follows the server's usual transfer timing. Like
+    /// `entity_teleport_to`, it is queued, dropped with an aborted transaction, and true means
+    /// accepted.
+    fn entity_teleport_to_level(
+        &mut self,
+        _entity: crate::EntityRef,
+        _dimension: &str,
+        _pos: [f64; 3],
+        _rotation: Option<[f32; 2]>,
+    ) -> bool {
+        unimplemented!("LevelWriteHost::entity_teleport_to_level")
+    }
 
     /// Replace the block at `pos` with `state` through `Level.setBlock(pos, state, flags)`, as
     /// `LevelRef::set_block` does: the old block's block entity goes and the new block's is
