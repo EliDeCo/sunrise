@@ -575,6 +575,8 @@ pub struct PlayerMotion {
     /// keeps its motion, an absolute one is a zero change. Read with
     /// `teleported` at the end of a guest's turn.
     pub teleported_delta: [bool; 3],
+    /// How many teleports have been queued for the turn's end: it only grows, so a replaced one shows.
+    pub teleport_seq: u64,
     pub events: Vec<MotionEvent>,
     pub attributes: LiveAttributes<Box<dyn sunrise_world::attributes::live::Identities>>,
     walking_speed_attribute: Key,
@@ -634,6 +636,13 @@ pub struct PlayerMotion {
     pub collision_exclusions: sunrise_world::collision_exclusions::CollisionExclusions,
 }
 impl PlayerMotion {
+    /// Queues a position packet for the turn's end, replacing one still waiting.
+    pub fn queue_teleport(&mut self, delta: [bool; 3]) {
+        self.teleported = true;
+        self.teleported_delta = delta;
+        self.teleport_seq += 1;
+    }
+
     pub fn reset_fall_distance(&mut self) {
         if std::mem::take(&mut self.record_fall_reset) {
             self.events

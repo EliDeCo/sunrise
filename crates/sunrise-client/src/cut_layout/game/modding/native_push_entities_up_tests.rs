@@ -714,8 +714,14 @@ fn a_refused_push_keeps_the_teleport_a_listener_queued_for_the_acting_guest() {
             positions(&first);
             positions(&second);
 
-            // The acting guest's teleport waits for its turn's end; the push is then refused.
+            // A teleport already waits for the acting guest's turn's end; the listener replaces it, then the push is refused.
             game.as_player(lp, 14, |game, lp| {
+                lp.common
+                    .pl
+                    .player
+                    .as_mut()
+                    .unwrap()
+                    .queue_teleport([false; 3]);
                 let done =
                     sunrise_gameplay::game::native_guest_turn_tests::push_entities_up_refused(
                         game, lp, POS, sand, stone,

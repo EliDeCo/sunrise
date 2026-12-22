@@ -2263,7 +2263,7 @@ impl crate::game::ServerGame<'_> {
             let to = [from.x, from.y + dy, from.z];
             // The client hears it before the section listeners hear the move, so a teleport they make lands after it.
             let told = self.tell_lift(lp, target, to, dy);
-            let queued = self.acting_teleport_queued(lp, target);
+            let queued = self.acting_teleport_seq(lp, target);
             *moved = Some(Lifted {
                 from,
                 to,
@@ -2292,7 +2292,7 @@ impl crate::game::ServerGame<'_> {
             };
             // A guest a listener has teleported since stands where it was sent, or will be at its turn's end.
             if told.is_some_and(|id| self.lift_counter(target) != Some(id))
-                || (!queued && self.acting_teleport_queued(lp, target))
+                || self.acting_teleport_seq(lp, target) != queued
             {
                 continue;
             }
@@ -2341,8 +2341,8 @@ struct Lifted {
     from: Vec3,
     to: [f64; 3],
     told: Option<i32>,
-    /// The acting player already had a teleport waiting for its turn's end when it was lifted.
-    queued: bool,
+    /// The acting player's queued-teleport count when it was lifted.
+    queued: u64,
 }
 
 impl crate::game::ServerGame<'_> {
@@ -2371,14 +2371,16 @@ impl crate::game::ServerGame<'_> {
         Some(host.hub.guests[i].teleport_counter)
     }
 
-    /// The acting player `target` names has a teleport waiting to be sent at its turn's end.
-    fn acting_teleport_queued(
+    /// How many teleports the acting player `target` names has had queued for its turn's end.
+    fn acting_teleport_seq(
         &self,
         lp: &crate::game::server_side::ServerTurn,
         target: MoveWho,
-    ) -> bool {
-        matches!(target, MoveWho::Player)
-            && lp.common.pl.player.as_ref().is_some_and(|p| p.teleported)
+    ) -> u64 {
+        match (target, lp.common.pl.player.as_ref()) {
+            (MoveWho::Player, Some(p)) => p.teleport_seq,
+            _ => 0,
+        }
     }
 
     /// The id of the last teleport sent to the guest `target` names.

@@ -92,8 +92,7 @@ pub(in crate::game) fn teleport_player(
         player.velocity = Vec3::ZERO;
         player.fall_distance = 0.0;
         player.impulse.reset();
-        player.teleported = true;
-        player.teleported_delta = [false; 3];
+        player.queue_teleport([false; 3]);
     }
     game.previous_position = to;
     if let (Some(from), Ok(id)) = (from, u32::try_from(game.own_entity_id(lp))) {

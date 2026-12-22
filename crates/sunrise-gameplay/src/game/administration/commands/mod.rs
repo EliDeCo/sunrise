@@ -533,8 +533,7 @@ impl crate::game::ServerGame<'_> {
             let from = [p.position.x, p.position.y, p.position.z];
             p.position = at;
             p.velocity = teleport_velocity(p.velocity, relative, p.fall_flying);
-            p.teleported = true;
-            p.teleported_delta = relative;
+            p.queue_teleport(relative);
             from
         });
         self.common.previous_position = at;

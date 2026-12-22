@@ -909,8 +909,7 @@ impl crate::game::ServerGame<'_> {
             p.velocity = Vec3::ZERO;
             let _ = p.set_sleeping(true);
             p.pitch = 0.0;
-            p.teleported = true;
-            p.teleported_delta = [false; 3];
+            p.queue_teleport([false; 3]);
         }
         lp.common.pl.pitch = 0.0;
         if self.server.players.actor_conn().is_none() {
@@ -2680,8 +2679,7 @@ impl crate::game::ServerGame<'_> {
                 p.velocity = Vec3::ZERO;
                 p.yaw = yaw;
                 p.pitch = 0.0;
-                p.teleported = true;
-                p.teleported_delta = [false; 3];
+                p.queue_teleport([false; 3]);
             }
             let _ = p.set_sleeping(false);
         }
