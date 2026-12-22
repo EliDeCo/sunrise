@@ -198,7 +198,8 @@ impl crate::game::ClientGame<'_> {
         let before = lp.common.lv.world.block(x, y, z);
         let here = self.player_position(lp);
         if let Some(r) = self.client.remote.as_mut() {
-            r.predictions
+            let p = r
+                .predictions
                 .entry(pos)
                 .and_modify(|e| e.sequence = e.sequence.max(seq))
                 .or_insert(Prediction {
@@ -207,7 +208,19 @@ impl crate::game::ClientGame<'_> {
                     player_pos: here,
                     removed_entity: None,
                     group: None,
+                    writes: Vec::new(),
                 });
+            match p.writes.iter_mut().find(|w| w.0 == seq) {
+                Some(write) => write.1 = state,
+                None => {
+                    p.writes.push((seq, state));
+                    p.writes.sort_by_key(|w| w.0);
+                }
+            }
+            // A delayed older use leaves the newer use's block showing.
+            if p.writes.last().is_some_and(|w| w.0 != seq) {
+                return None;
+            }
         }
         self.write_client_block(lp, pos, state, None)
     }
@@ -260,25 +273,68 @@ impl crate::game::ClientGame<'_> {
         lp: &mut crate::game::ClientTurn,
         sequence: i32,
     ) -> Result<()> {
-        self.settle_predictions(lp, sequence, |at| at <= sequence)
-    }
-
-    /// Settles the predictions whose sequence `settles` accepts, the way an ack of `sequence` does.
-    pub(in crate::game) fn settle_predictions(
-        &mut self,
-        lp: &mut crate::game::ClientTurn,
-        sequence: i32,
-        settles: impl Fn(i32) -> bool,
-    ) -> Result<()> {
-        self.settle_slot_predictions(lp, &settles);
         let Some(r) = self.client.remote.as_mut() else {
             return Ok(());
         };
-        let last_teleport = r.last_teleport_sequence;
         let settled: Vec<_> = r
             .predictions
-            .extract_if(|_, p| settles(p.sequence))
+            .extract_if(|_, p| p.sequence <= sequence)
             .collect();
+        for p in r.predictions.values_mut() {
+            p.writes.retain(|w| w.0 > sequence);
+        }
+        self.settle_cells(lp, sequence, settled)
+    }
+
+    /// Takes back the writes of the one use `sequence`, which gets no ack; other uses' writes stay.
+    pub(in crate::game) fn abandon_predictions(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        sequence: i32,
+    ) -> Result<()> {
+        let Some(r) = self.client.remote.as_mut() else {
+            return Ok(());
+        };
+        let (mut emptied, mut reshown) = (Vec::new(), Vec::new());
+        for (&pos, p) in &mut r.predictions {
+            let Some(at) = p.writes.iter().position(|w| w.0 == sequence) else {
+                continue;
+            };
+            let was_shown = at + 1 == p.writes.len();
+            p.writes.remove(at);
+            match p.writes.last() {
+                None => emptied.push(pos),
+                Some(&(top, state)) => {
+                    p.sequence = top;
+                    if was_shown {
+                        reshown.push((pos, state));
+                    }
+                }
+            }
+        }
+        let settled: Vec<_> = emptied
+            .into_iter()
+            .filter_map(|pos| r.predictions.remove_entry(&pos))
+            .collect();
+        for (pos, state) in reshown {
+            let previous = self.write_client_block(lp, pos, state, None);
+            self.finish_client_block_write(lp, pos, previous, state, true);
+        }
+        self.settle_cells(lp, sequence, settled)
+    }
+
+    /// Puts each settled cell back to what the server last said of it.
+    fn settle_cells(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        sequence: i32,
+        settled: Vec<([i32; 3], Prediction)>,
+    ) -> Result<()> {
+        let last_teleport = self
+            .client
+            .remote
+            .as_ref()
+            .map_or(-1, |r| r.last_teleport_sequence);
         let updates = settled.iter().filter_map(|&([x, y, z], ref prediction)| {
             prediction
                 .group

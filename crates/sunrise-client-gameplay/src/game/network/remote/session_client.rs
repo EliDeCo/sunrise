@@ -386,7 +386,6 @@ impl crate::game::ClientGame<'_> {
         self.client.ambience.moodiness = 0.0;
         r.position_sender = Default::default();
         r.predictions.clear();
-        r.slot_predictions.clear();
         r.abandoned_uses.clear();
         self.set_local_mode_with_previous(lp, mode, previous);
         debug_assert!(!same || lp.common.lv.dim() == Dim::named(&spawn.dimension));
@@ -1256,7 +1255,6 @@ impl crate::game::ClientGame<'_> {
             group_count: init.group_count,
             predictions: HashMap::new(),
             use_prediction: None,
-            slot_predictions: HashMap::new(),
             abandoned_uses: Vec::new(),
             menu: ClientMenu::default(),
             ticked_before_player: std::collections::HashSet::new(),

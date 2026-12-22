@@ -1,5 +1,4 @@
 use super::{break_prediction::Prediction, general, level_format};
-use crate::game::client_side::native_use_prediction::SlotPrediction;
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
@@ -309,8 +308,6 @@ pub struct Remote {
     pub(in crate::game) predictions: HashMap<[i32; 3], Prediction>,
     /// The use this client is predicting now, if one is open.
     pub(in crate::game) use_prediction: Option<UsePrediction>,
-    /// The player's slots a mod wrote in a use, each kept until the server says what it holds or acks.
-    pub(in crate::game) slot_predictions: HashMap<u32, SlotPrediction>,
     /// The uses whose held request a mod dropped; the next input turn settles them.
     pub(in crate::game) abandoned_uses: Vec<i32>,
     /// The entities the level held when its `LocalPlayer` was added

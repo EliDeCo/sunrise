@@ -929,7 +929,6 @@ impl crate::game::ClientGame<'_> {
         // Inventory.setItem: a slot past the player's own is ignored.
         if let Ok(slot) = u32::try_from(p.slot) {
             self.client_set_inventory_slot(lp, slot, stack);
-            self.server_slot_written(slot);
         }
         self.remote_synced_since(lp, &before);
     }

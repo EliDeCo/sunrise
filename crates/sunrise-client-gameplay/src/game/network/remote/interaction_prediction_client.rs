@@ -207,8 +207,13 @@ impl crate::game::ClientGame<'_> {
         hand: Hand,
         held: Option<&ItemStack>,
     ) -> Option<mod_api::InteractionResult> {
-        self.use_item_on_block(lp, hit, hand, held, mod_api::UsePhase::ItemAfterBlock)
-            .or_else(|| held.and_then(|stack| self.item_on_interaction(lp, hit, hand, stack)))
+        let answer = self.use_item_on_block(lp, hit, hand, held, mod_api::UsePhase::ItemAfterBlock);
+        if answer.is_some() {
+            return answer;
+        }
+        let mut held = held.cloned();
+        self.refresh_predicted_held(lp, hand, &mut held);
+        held.and_then(|stack| self.item_on_interaction(lp, hit, hand, &stack))
     }
     pub(in crate::game::client_side) fn remote_item_use_aim(
         &self,
@@ -497,9 +502,9 @@ impl crate::game::ClientGame<'_> {
             game.perform_use_item_on(lp, hand, attempt, hit, held, packet)
         })
     }
-    /// Sends the open use's request; one a mod cancels leaves the use without an ack.
+    /// Sends the open use's request; one a mod cancels or the writer refuses gets no ack.
     fn send_use_item_on(&mut self, lp: &mut crate::game::ClientTurn, packet: play::UseItemOn) {
-        if self.send_play(lp, S::UseItemOn(packet)) == PlaySend::Cancelled {
+        if self.send_play(lp, S::UseItemOn(packet)) != PlaySend::Admitted {
             self.mark_use_dropped();
         }
     }
@@ -757,13 +762,16 @@ impl crate::game::ClientGame<'_> {
                 play::UseItemOn::write(&packet, &mut body);
                 // The envelope carries a receipt for the *same* block-use
                 // action. Do not expose it instead of the logical UseItemOn.
-                self.send_or_hold_play(
+                let sent = self.send_or_hold_play(
                     S::CustomPayload(sunrise_protocol::packets::configuration::CustomPayload {
                         channel: super::super::cauldron_prediction::USE_CHANNEL.into(),
                         data: body.data,
                     }),
                     Some((receipt, pending)),
                 );
+                if sent != PlaySend::Admitted {
+                    self.mark_use_dropped();
+                }
             }
             return true;
         }

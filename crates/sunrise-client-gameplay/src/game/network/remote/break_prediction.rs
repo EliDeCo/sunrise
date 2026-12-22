@@ -12,6 +12,8 @@ pub(in crate::game) struct Prediction {
     pub(in crate::game) player_pos: [f64; 3],
     pub(in crate::game) removed_entity: Option<Box<RemovedEntity>>,
     pub(in crate::game) group: Option<ReceivedGroup>,
+    /// Each pending use's latest write here, by sequence; the highest shows.
+    pub(in crate::game) writes: Vec<(i32, BlockStateId)>,
 }
 
 /// A predicted write displaced this entity. The server need not resend its payload

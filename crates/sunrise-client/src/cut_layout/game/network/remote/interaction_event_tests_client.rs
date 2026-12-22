@@ -392,6 +392,8 @@ struct Predicting {
     log: Arc<std::sync::Mutex<Vec<&'static str>>>,
     cancel_send: Arc<std::sync::atomic::AtomicBool>,
     pass: Arc<std::sync::atomic::AtomicBool>,
+    /// Counts of the stack the item's own use saw.
+    seen: Arc<std::sync::Mutex<Vec<u32>>>,
 }
 
 #[mod_api::__subscriptions]
@@ -399,6 +401,8 @@ impl mod_api::Hooks for Predicting {
     fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
         let lever = r.block_key("minecraft:lever");
         r.block_part(lever, self.clone());
+        let stick = r.item_key("minecraft:stick");
+        r.item_part(stick, self.clone());
     }
     fn right_click_block(
         &self,
@@ -424,6 +428,11 @@ impl mod_api::Hooks for Predicting {
         if event.phase == UsePhase::ItemAfterBlock && matches!(host, mod_api::HostSide::Client(_)) {
             assert_eq!(event.click.stack.unwrap().count(), 5);
             self.log.lock().unwrap().push("item_after_block");
+            if let mod_api::HostSide::Client(host) = host {
+                let mut held = event.click.stack.unwrap().clone();
+                held.set_count(3).unwrap();
+                assert!(host.predict_set_inventory_slot(0, Some(held)));
+            }
         }
         mod_api::Flow::Continue
     }
@@ -485,6 +494,20 @@ impl mod_api::BlockPart for Predicting {
         } else {
             Answer::Success
         })
+    }
+}
+
+#[mod_api::sunrise_part]
+impl mod_api::ItemPart for Predicting {
+    fn use_on(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::UseOnEvent<'_>,
+    ) -> Option<Answer> {
+        if matches!(host, mod_api::HostSide::Client(_)) {
+            self.seen.lock().unwrap().push(event.stack.count());
+        }
+        None
     }
 }
 
@@ -589,13 +612,14 @@ fn client_block_use_writes_are_predicted_and_settled_by_the_ack() {
         assert!(!game.predict_set_inventory_slot(lp, 0, None));
         assert_eq!(at(lp, 3), air);
 
-        // The server agrees on one write, disagrees on another and says nothing of the third.
+        // The server agrees on one write, disagrees on another and says nothing of the third;
+        // the slots wait for the server's slot sync, as in vanilla.
         let sequence = sequence_of(game);
         block_update(game, lp, [0, 64, 0], stone);
         block_update(game, lp, [2, 64, 0], planks);
         for (ack_of, blocks, stacks) in [
             (sequence - 1, [stone, stone, stone], [Some(5); 2]),
-            (sequence, [stone, air, planks], [Some(1), None]),
+            (sequence, [stone, air, planks], [Some(5); 2]),
         ] {
             ack(game, lp, ack_of);
             assert_eq!([at(lp, 0), at(lp, 1), at(lp, 2)], blocks, "ack {ack_of}");
@@ -610,35 +634,36 @@ fn client_block_use_writes_are_predicted_and_settled_by_the_ack() {
 
 #[test]
 #[ignore = "daily"]
-fn a_server_slot_update_ends_the_slot_prediction_and_the_ack_restores_the_rest() {
+fn the_ack_settles_blocks_only_and_a_predicted_slot_waits_for_the_server_slot_sync() {
+    use sunrise_protocol::packets::play::{Clientbound, ContainerSetSlot};
     with_predicting_game(&Predicting::default(), |game, lp| {
         lever_scene(game, lp);
         lp.common.pl.inventory[7] = Some(ItemStack::new("minecraft:apple", 2));
         assert!(click(game, lp));
         assert_eq!([count(lp, 0), count(lp, 7)], [Some(5); 2]);
-
-        // The server ate an apple and says nothing of the stick it was never asked to change.
-        let item = game.to_network(&Some(ItemStack::new("minecraft:apple", 1)));
-        let packet = sunrise_protocol::packets::play::ContainerSetSlot {
-            container: 0,
-            state: 0,
-            slot: 43,
-            item,
-        };
         let sequence = sequence_of(game);
-        serve(
-            game,
-            lp,
-            sunrise_protocol::packets::play::Clientbound::ContainerSetSlot(packet),
-        );
-        assert_eq!(count(lp, 7), Some(1));
         ack(game, lp, sequence);
         assert_eq!(
-            count(lp, 0),
-            Some(1),
-            "a silent server keeps the real stack"
+            [count(lp, 0), count(lp, 7)],
+            [Some(5); 2],
+            "no slot rollback"
         );
-        assert_eq!(count(lp, 7), Some(1), "the server's word stands");
+
+        // The server's slot sync says what each slot holds.
+        for (slot, stack) in [
+            (36, ItemStack::new("minecraft:stick", 1)),
+            (43, ItemStack::new("minecraft:apple", 1)),
+        ] {
+            let item = game.to_network(&Some(stack));
+            let packet = ContainerSetSlot {
+                container: 0,
+                state: 0,
+                slot,
+                item,
+            };
+            serve(game, lp, Clientbound::ContainerSetSlot(packet));
+        }
+        assert_eq!([count(lp, 0), count(lp, 7)], [Some(1); 2]);
     });
 }
 
@@ -657,7 +682,7 @@ fn a_canceled_use_request_settles_its_predictions_at_once() {
             ["right_click_block", "use_item_on", "use_without_item"]
         );
         assert_eq!([at(lp, 0), at(lp, 1), at(lp, 2)], [lever, air, air]);
-        assert_eq!([count(lp, 0), count(lp, 7)], [Some(1), None]);
+        assert_eq!([count(lp, 0), count(lp, 7)], [Some(5); 2]);
 
         // Nothing waits for an ack, so a server update shows at once.
         block_update(game, lp, [1, 64, 0], stone);
@@ -678,9 +703,14 @@ fn a_delayed_use_never_lowers_the_pending_sequence_of_a_cell() {
             });
             assert!(wrote);
         }
+        assert_eq!(
+            at(lp, 4),
+            stone,
+            "the delayed older use leaves the newer one showing"
+        );
         block_update(game, lp, pos, air);
         ack(game, lp, 4);
-        assert_eq!(at(lp, 4), planks, "the newer use still waits");
+        assert_eq!(at(lp, 4), stone, "the newer use still waits");
         ack(game, lp, 5);
         assert_eq!(at(lp, 4), air);
     });
@@ -728,6 +758,11 @@ fn an_item_part_after_the_block_sees_the_stack_the_block_part_wrote() {
         click(game, lp);
         let log = plan.log.lock().unwrap();
         assert_eq!(log.last(), Some(&"item_after_block"), "{log:?}");
+        assert_eq!(
+            *plan.seen.lock().unwrap(),
+            [3],
+            "the item's own use sees the stack the listener wrote"
+        );
     });
 }
 
@@ -757,5 +792,105 @@ fn a_click_outside_the_world_border_predicts_nothing_and_takes_no_sequence() {
         assert!(click(game, lp));
         assert!(plan.log.lock().unwrap().is_empty());
         assert_eq!(sequence_of(game), sequence);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_use_request_the_writer_refuses_settles_its_predictions_at_once() {
+    let plan = Predicting::default();
+    with_predicting_game(&plan, |game, lp| {
+        let [stone, lever, _, air] = states(game);
+        lever_scene(game, lp);
+        // A session that cannot send: no ack will come.
+        let remote = game.client.remote.as_mut().unwrap();
+        remote.session = sunrise_client::net::Session::replay("no writer");
+        assert!(click(game, lp));
+        assert_eq!([at(lp, 0), at(lp, 1), at(lp, 2)], [lever, air, air]);
+        assert_eq!([count(lp, 0), count(lp, 7)], [Some(5); 2]);
+        block_update(game, lp, [1, 64, 0], stone);
+        assert_eq!(at(lp, 1), stone);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_server_block_entity_update_before_the_ack_reaches_the_kept_entity() {
+    use mod_api::BlockEntityDataSource::UpdatePacket;
+    use sunrise_core::nbt::Tag;
+    use sunrise_level::containers::BlockEntity;
+    with_predicting_game(&Predicting::default(), |game, lp| {
+        let [stone, ..] = states(game);
+        let chest = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:chest")
+            .unwrap();
+        let flags = mod_api::BlockUpdateFlags::NEIGHBORS;
+        let remote = game.client.remote.as_mut().unwrap();
+        std::sync::Arc::make_mut(&mut remote.builtin)
+            .registries
+            .insert(
+                "minecraft:block_entity_type".into(),
+                sunrise_protocol::registry::Ids::from_names(vec!["minecraft:chest".to_owned()]),
+            );
+        let stack = |n| Some(ItemStack::new("minecraft:apple", n));
+        let mut item = Tag::from(&ItemStack::new("minecraft:apple", 7));
+        let Tag::Compound(fields) = &mut item else {
+            panic!("a stack is a compound")
+        };
+        fields.insert("Slot".into(), Tag::Byte(0));
+        let update = Tag::compound([("Items", Tag::List(vec![item]))]);
+
+        // One cell went to stone and back to a chest, the other is stone until the ack.
+        for x in [4, 5] {
+            lp.common.lv.world.set(x, 64, 0, chest).unwrap();
+            let mut slots = vec![None; 27];
+            slots[0] = stack(3);
+            let entities = &mut lp.common.lv.world.block_entities;
+            entities.insert((x, 64, 0), BlockEntity::Chest(slots));
+        }
+        game.with_use_prediction(lp, 1, [0, 64, 0], |game, lp| {
+            assert!(game.predict_set_block(lp, [4, 64, 0], stone, flags));
+            assert!(game.predict_set_block(lp, [4, 64, 0], chest, flags));
+            assert!(game.predict_set_block(lp, [5, 64, 0], stone, flags));
+        });
+        for x in [4, 5] {
+            game.remote_block_entity_data(lp, [x, 64, 0], 0, UpdatePacket, &update);
+            block_update(game, lp, [x, 64, 0], chest);
+        }
+        ack(game, lp, 1);
+        for x in [4, 5] {
+            assert_eq!(at(lp, x), chest);
+            let kept = lp.common.lv.world.block_entities.get(&(x, 64, 0));
+            let found = matches!(kept, Some(BlockEntity::Chest(items)) if items[0] == stack(7));
+            assert!(found, "x {x}: {kept:?}");
+        }
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn abandoning_one_use_keeps_the_writes_of_another_use_on_the_same_cells() {
+    let plan = Predicting::default();
+    with_predicting_game(&plan, |game, lp| {
+        let [stone, lever, _, air] = states(game);
+        lever_scene(game, lp);
+        assert!(click(game, lp));
+        let first = sequence_of(game);
+
+        // A second use of the same cells, whose request a mod cancels.
+        for (x, state) in [(0, lever), (1, air), (2, air)] {
+            lp.common.lv.world.set(x, 64, 0, state).unwrap();
+        }
+        plan.cancel_send
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(click(game, lp));
+        assert_eq!(sequence_of(game), first + 1);
+        assert_eq!([at(lp, 0), at(lp, 1), at(lp, 2)], [stone; 3]);
+
+        ack(game, lp, first);
+        assert_eq!([at(lp, 0), at(lp, 1), at(lp, 2)], [lever, air, air]);
     });
 }

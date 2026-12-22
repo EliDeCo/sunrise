@@ -73,11 +73,6 @@ impl crate::game::ClientGame<'_> {
         else {
             return;
         };
-        if let Some(number) =
-            crate::game::client_side::native_use_prediction::player_slot_number(internal)
-        {
-            self.server_slot_written(number);
-        }
         if container == 0
             && let Some(r) = self
                 .client
