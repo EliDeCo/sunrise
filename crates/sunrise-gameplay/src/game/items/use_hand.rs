@@ -73,9 +73,7 @@ impl crate::game::ServerGame<'_> {
                 native_hooks::BlockClickAnswer::Canceled(answer)
                     if answer.consumes_action() || answer == Answer::Fail =>
                 {
-                    if matches!(answer, Answer::Success | Answer::SuccessServer) {
-                        self.swing_arm(lp);
-                    }
+                    self.swing_for_result(lp, answer);
                     self.server.use_failed = answer == Answer::Fail;
                     return Ok(true);
                 }
@@ -93,9 +91,7 @@ impl crate::game::ServerGame<'_> {
             && let Ok(Some(answer)) = self.item_use_first(lp, hit, self.common.hand, &held)
             && answer != Answer::Pass
         {
-            if matches!(answer, Answer::Success | Answer::SuccessServer) {
-                self.swing_arm(lp);
-            }
+            self.swing_for_result(lp, answer);
             self.server.use_failed = answer == Answer::Fail;
             return Ok(answer.consumes_action() || answer == Answer::Fail);
         }
@@ -133,9 +129,13 @@ impl crate::game::ServerGame<'_> {
                 {
                     return Ok(true);
                 }
+                let swings = lp.common.pl.swings_started;
                 match self.use_on_cauldron(lp, hit.pos)? {
                     sunrise_sim::cauldron::Outcome::Success => {
-                        self.swing_arm(lp);
+                        // A mod's handler has already swung, unpredicted.
+                        if lp.common.pl.swings_started == swings {
+                            self.swing_arm_predicted(lp);
+                        }
                         return Ok(true);
                     }
                     sunrise_sim::cauldron::Outcome::Consume => return Ok(true),
@@ -156,7 +156,7 @@ impl crate::game::ServerGame<'_> {
                     return Ok(true);
                 }
                 if self.use_golem_statue(lp, hit.pos, held.as_ref()) {
-                    self.swing_arm(lp);
+                    self.swing_arm_predicted(lp);
                     return Ok(true);
                 }
                 if let Some(swings) = self.use_shelf(lp, hit) {
@@ -168,7 +168,7 @@ impl crate::game::ServerGame<'_> {
                 }
                 match self.use_composter(lp, hit.pos, held.as_ref()) {
                     ComposterUse::Used => {
-                        self.swing_arm(lp);
+                        self.swing_arm_predicted_main(lp);
                         return Ok(true);
                     }
                     ComposterUse::Refused => return Ok(true),
@@ -179,21 +179,29 @@ impl crate::game::ServerGame<'_> {
                     return Ok(true);
                 }
                 if self.use_pumpkin(lp, hit.pos, hit.face, held.as_ref())? {
-                    self.swing_arm(lp);
+                    self.swing_arm_predicted(lp);
                     return Ok(true);
                 }
                 if self.use_beehive(lp, hit.pos, held.as_ref())? {
-                    self.swing_arm(lp);
+                    // The client predicts the bottle, not the shears.
+                    if held
+                        .as_ref()
+                        .is_some_and(|s| &*s.item == "minecraft:glass_bottle")
+                    {
+                        self.swing_arm_predicted_main(lp);
+                    } else {
+                        self.swing_arm(lp);
+                    }
                     return Ok(true);
                 }
                 if self.use_campfire_douse(lp, hit, held.as_ref())? {
-                    self.swing_arm(lp);
+                    self.swing_arm_predicted(lp);
                     return Ok(true);
                 }
                 block_answer = self.use_redstone_ore(lp, hit, held.as_ref())?;
                 match self.use_respawn_anchor(lp, hit.pos, held.as_ref())? {
                     respawn_anchor::AnchorUse::Charged => {
-                        self.swing_arm(lp);
+                        self.swing_arm_predicted(lp);
                         return Ok(true);
                     }
                     // The main hand passes; its item is used, then the off hand's glowstone.
@@ -239,6 +247,8 @@ impl crate::game::ServerGame<'_> {
                 });
                 let sign_consumes = self.sign_consumes_click(lp, hit.pos);
                 use sunrise_world::level::{InteractionResult, UseBranch};
+                // The mod result that settled the use, whose own swing source applies.
+                let mut answered = block_answer;
                 let item_result = match block_answer {
                     Some(answer) => {
                         native_hooks::block_use_result(answer, mod_api::LogicalSide::Server)
@@ -295,6 +305,7 @@ impl crate::game::ServerGame<'_> {
                                 )
                             })
                     });
+                    answered = answer;
                     let result = if let Some(answer) = answer {
                         native_hooks::block_use_result(answer, mod_api::LogicalSide::Server)
                             .unwrap_or(InteractionResult::Pass)
@@ -371,7 +382,13 @@ impl crate::game::ServerGame<'_> {
                     }
                     if result.should_swing() {
                         // SUCCESS swings on the client too; the beds, light, respawn anchor and sign's own uses are SUCCESS_SERVER.
-                        if server_only_block_use(self.common.res.facts().get(state), branch) {
+                        let server_only = match answered {
+                            Some(answer) => answer == Answer::SuccessServer,
+                            None => {
+                                server_only_block_use(self.common.res.facts().get(state), branch)
+                            }
+                        };
+                        if server_only {
                             self.swing_arm(lp);
                         } else {
                             self.swing_arm_predicted(lp);
@@ -448,9 +465,7 @@ impl crate::game::ServerGame<'_> {
         {
             if answer.consumes_action() {
                 self.trigger_block(lp, "minecraft:item_used_on_block", hit.pos, before);
-                if matches!(answer, Answer::Success | Answer::SuccessServer) {
-                    self.swing_arm(lp);
-                }
+                self.swing_for_result(lp, answer);
                 return Ok(true);
             }
             if answer == Answer::Fail {

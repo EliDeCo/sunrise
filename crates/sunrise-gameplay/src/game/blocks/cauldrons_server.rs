@@ -25,7 +25,12 @@ impl crate::game::ServerGame<'_> {
             items.item_in_tag(tag, &held.item)
         });
         if let Some(cauldron::interactions::Entry::Mod(callback)) = &entry {
-            return Ok(self.use_mod_cauldron(lp, pos, under_water, callback));
+            let outcome = self.use_mod_cauldron(lp, pos, under_water, callback);
+            // A mod's handler runs only here, so the client predicted no swing.
+            if outcome == Outcome::Success {
+                self.swing_arm(lp);
+            }
+            return Ok(outcome);
         }
 
         let slot = self.common.held_slot(&lp.common);

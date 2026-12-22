@@ -474,7 +474,7 @@ fn air_event_skips_the_item_and_consuming_results_end_the_click() {
     .into();
     sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
     let answers = [
-        (Answer::Success, true, 1, 0),
+        (Answer::Success, true, 1, 1),
         (Answer::SuccessServer, true, 0, 1),
         (Answer::Consume, true, 0, 0),
         (Answer::Pass, false, 0, 0),

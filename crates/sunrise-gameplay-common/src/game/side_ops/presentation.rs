@@ -23,6 +23,15 @@ pub trait PresentationSideGameExt<'__sg>: crate::game::SideGame<'__sg> {
         self.swing_hand(lp, self.hand, SwingAnimation::DEFAULT);
     }
 
+    /// `swing_arm` for `SwingSource.PREDICTED`: the clicker's client swings by itself.
+    fn swing_arm_predicted(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) {
+        let before = lp.common.pl.swings_started;
+        self.swing_arm(lp);
+        if lp.common.pl.swings_started != before {
+            <Self::State as SideOps>::side_predicted_swing(self);
+        }
+    }
+
     #[inline(always)]
     fn side_fake_action_unswung(&self) -> bool {
         <Self::State as SideOps>::side_fake_action_unswung(self)
@@ -164,6 +173,7 @@ pub trait SideOps: Sized + crate::game::HasTurn {
         animation: SwingAnimation,
     ) -> bool;
     fn side_fake_action_unswung(game: &Self::Game<'_>) -> bool;
+    fn side_predicted_swing(game: &mut Self::Game<'_>);
     fn side_sound_event_names(game: &Self::Game<'_>) -> Vec<String>;
     fn side_sync_pack_tag_ids(game: &mut Self::Game<'_>);
     fn side_sync_hub_clocks(lp: &mut crate::game::Turn<Self::TurnSide>, game: &mut Self::Game<'_>);

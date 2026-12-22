@@ -1,18 +1,28 @@
 use super::*;
 
 pub trait UseItemHandGameExt1<'__sg>: crate::game::SideGame<'__sg> {
+    /// `SwingSource`: `SUCCESS` is predicted by the clicker, `SUCCESS_SERVER` swung by the server.
+    fn swing_for_result(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        answer: mod_api::InteractionResult,
+    ) {
+        match answer {
+            mod_api::InteractionResult::Success => self.swing_arm_predicted(lp),
+            mod_api::InteractionResult::SuccessServer if self.is_logical_server() => {
+                self.swing_arm(lp);
+            }
+            _ => {}
+        }
+    }
+
     /// Apply a consuming result's swing on its owning logical side.
     fn interaction_consumed(
         &mut self,
         lp: &mut crate::game::Turn<Self::TurnSide>,
         answer: mod_api::InteractionResult,
     ) -> bool {
-        use mod_api::InteractionResult as Answer;
-        if (answer == Answer::Success && !self.is_logical_server())
-            || (answer == Answer::SuccessServer && self.is_logical_server())
-        {
-            self.swing_arm(lp);
-        }
+        self.swing_for_result(lp, answer);
         answer.consumes_action()
     }
 
@@ -76,19 +86,10 @@ pub trait UseItemHandGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         }
         match result? {
             Result::Pass | Result::TryWithEmptyHand => None,
-            Result::Success => {
-                if !self.is_logical_server() {
-                    self.swing_arm(lp);
-                }
+            answer @ (Result::Success | Result::SuccessServer | Result::Consume) => {
+                self.swing_for_result(lp, answer);
                 Some(true)
             }
-            Result::SuccessServer => {
-                if self.is_logical_server() {
-                    self.swing_arm(lp);
-                }
-                Some(true)
-            }
-            Result::Consume => Some(true),
             Result::Fail => Some(false),
             _ => None,
         }

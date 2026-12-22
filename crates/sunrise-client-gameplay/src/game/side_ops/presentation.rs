@@ -14,6 +14,7 @@ impl SideOps for crate::game::client_side::ClientState {
     fn side_fake_action_unswung(_game: &Self::Game<'_>) -> bool {
         false
     }
+    fn side_predicted_swing(_game: &mut Self::Game<'_>) {}
     fn side_sound_event_names(game: &Self::Game<'_>) -> Vec<String> {
         game.client_sound_event_names()
     }
