@@ -26,7 +26,14 @@ pub fn encode_with(
     items: &crate::items::Items,
     save_additional: impl FnOnce(&ModBlockEntity) -> Option<Compound>,
 ) -> Tag {
-    let mut map = fields(e, block, extra, items, save_additional);
+    let mut map = fields(
+        e,
+        block,
+        extra,
+        items,
+        save_additional,
+        mod_items_path(block),
+    );
     crate::block_entity_nbt::write_metadata(&mut map, block_entity_id(e, block), [p.0, p.1, p.2]);
     map.insert("keepPacked".into(), Tag::Byte(0));
     Tag::Compound(map)
@@ -62,7 +69,14 @@ pub fn data_with(
     items: &crate::items::Items,
     save_additional: impl FnOnce(&ModBlockEntity) -> Option<Compound>,
 ) -> Tag {
-    let mut map = fields(e, block, extra, items, save_additional);
+    let mut map = fields(
+        e,
+        block,
+        extra,
+        items,
+        save_additional,
+        mod_items_path(block),
+    );
     if matches!(e, BlockEntity::Mod(_)) {
         map.remove_str("keepPacked");
     }
@@ -125,6 +139,7 @@ fn fields(
     }: DataFields<'_>,
     items: &crate::items::Items,
     save_additional: impl FnOnce(&ModBlockEntity) -> Option<Compound>,
+    items_path: &[String],
 ) -> Compound {
     if let BlockEntity::Mod(m) = e {
         let edited = save_additional(m);
@@ -154,7 +169,7 @@ fn fields(
         }
         map.entry("components".into())
             .or_insert_with(|| Tag::Compound(Compound::new()));
-        crate::block_entity_nbt::nest_items(&mut map, mod_items_path(block));
+        crate::block_entity_nbt::nest_items(&mut map, items_path);
         return map;
     }
     let item_to_nbt =
@@ -395,5 +410,72 @@ mod tests {
             .get("keepPacked"),
             Some(&Tag::Byte(0))
         );
+    }
+
+    #[test]
+    fn a_nested_items_path_saves_and_loads_both_ways() {
+        use crate::{containers::ModBlockEntityFields, items::ItemStack};
+        let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+        let path = ["Inventory".to_string(), "Items".to_string()];
+        let save = |entity: ModBlockEntity| {
+            let entity = BlockEntity::Mod(Box::new(entity));
+            let mut map = fields(
+                &entity,
+                "test:vault",
+                DataFields::default(),
+                &Default::default(),
+                |_| None,
+                &path,
+            );
+            crate::block_entity_nbt::write_metadata(&mut map, "test:vault", [1, 2, 3]);
+            Tag::Compound(map)
+        };
+        let nbt = parse("{Inventory:{Extra:1b}}");
+        let Tag::Compound(nbt) = nbt else {
+            unreachable!()
+        };
+        let filled = save(ModBlockEntity::new(
+            "test:vault".into(),
+            ModBlockEntityFields {
+                nbt: nbt.clone(),
+                items: vec![None, Some(ItemStack::new("minecraft:stone", 4))],
+                ..Default::default()
+            },
+        ));
+        assert!(filled.get("Items").is_none());
+        assert_eq!(
+            filled.get("Inventory"),
+            Some(&parse(
+                r#"{Extra:1b,Items:[{Slot:1b,id:"minecraft:stone",count:4}]}"#
+            ))
+        );
+        let loaded = crate::save::block_entity_decode::decode_mod_block_entity(
+            "test:vault".into(),
+            &filled,
+            9,
+            &path,
+        )
+        .unwrap();
+        assert_eq!(loaded.items[1], Some(ItemStack::new("minecraft:stone", 4)));
+        assert_eq!(loaded.nbt, nbt);
+        // Empty: no list, and no compound the mod did not have.
+        let empty = save(ModBlockEntity::new(
+            "test:vault".into(),
+            ModBlockEntityFields::default(),
+        ));
+        assert!(empty.get("Items").is_none() && empty.get("Inventory").is_none());
+        // A Java world's nested list loads, then saves back where it was.
+        let java = parse(
+            r#"{id:"test:vault",x:1,y:2,z:3,Inventory:{Items:[{Slot:0b,id:"minecraft:dirt",count:2}]}}"#,
+        );
+        let loaded = crate::save::block_entity_decode::decode_mod_block_entity(
+            "test:vault".into(),
+            &java,
+            9,
+            &path,
+        )
+        .unwrap();
+        assert_eq!(loaded.items[0], Some(ItemStack::new("minecraft:dirt", 2)));
+        assert_eq!(save(loaded).get("Inventory"), java.get("Inventory"));
     }
 }
