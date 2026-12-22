@@ -71,6 +71,15 @@ pub fn section_bounds_for_aabb_inflated(bounds: Aabb, radius: f64) -> (SectionPo
 /// Box cells walked one by one even when fewer sections are occupied.
 const DENSE_WALK_CELLS: u64 = 64;
 
+/// The coordinate in `lo..=hi` that a key field of `bits` bits holds as `packed`: `packed` itself when it is in range, else its lowest alias there (keys wrap, so a section far out packs as a nearer one).
+fn coordinate_in(packed: i32, lo: i32, hi: i32, bits: u32) -> Option<i32> {
+    if (lo..=hi).contains(&packed) {
+        return Some(packed);
+    }
+    let alias = i64::from(lo) + (i64::from(packed) - i64::from(lo)).rem_euclid(1 << bits);
+    (alias <= i64::from(hi)).then_some(alias as i32)
+}
+
 /// `lo..=hi` in vanilla's packed-key order: non-negative coordinates first, then negative ones.
 fn unsigned_order(lo: i32, hi: i32) -> [RangeInclusive<i32>; 2] {
     if lo >= 0 || hi < 0 {
@@ -182,7 +191,7 @@ impl<O: Occupant> SectionIndex<O> {
         &self,
         min: SectionPos,
         max: SectionPos,
-        mut visit: impl FnMut(O) -> QueryControl,
+        visit: impl FnMut(O) -> QueryControl,
     ) -> QueryControl {
         if self.live == 0 {
             return QueryControl::Continue;
@@ -196,6 +205,16 @@ impl<O: Occupant> SectionIndex<O> {
         if cells > (self.sections.len() as u64).max(DENSE_WALK_CELLS) {
             return self.visit_occupied_in_box(min, max, visit);
         }
+        self.visit_dense_in_box(min, max, visit)
+    }
+
+    /// `visit_sections_in_box` one cell at a time.
+    fn visit_dense_in_box(
+        &self,
+        min: SectionPos,
+        max: SectionPos,
+        mut visit: impl FnMut(O) -> QueryControl,
+    ) -> QueryControl {
         for sx in min.x..=max.x {
             for sz in unsigned_order(min.z, max.z).into_iter().flatten() {
                 for sy in unsigned_order(min.y, max.y).into_iter().flatten() {
@@ -216,7 +235,7 @@ impl<O: Occupant> SectionIndex<O> {
         QueryControl::Continue
     }
 
-    /// `visit_sections_in_box` over the occupied sections only, in the same order.
+    /// `visit_sections_in_box` over the occupied sections only, in the same order, finding the keys that wrap as the dense walk does.
     fn visit_occupied_in_box(
         &self,
         min: SectionPos,
@@ -226,14 +245,15 @@ impl<O: Occupant> SectionIndex<O> {
         let mut found: Vec<_> = self
             .sections
             .iter()
-            .map(|(&section, bucket)| (unpack_section(section), bucket))
-            .filter(|(at, _)| {
-                (min.x..=max.x).contains(&at.x)
-                    && (min.y..=max.y).contains(&at.y)
-                    && (min.z..=max.z).contains(&at.z)
+            .filter_map(|(&section, bucket)| {
+                let at = unpack_section(section);
+                let x = coordinate_in(at.x, min.x, max.x, 22)?;
+                let z = coordinate_in(at.z, min.z, max.z, 22)?;
+                let y = coordinate_in(at.y, min.y, max.y, 20)?;
+                Some(((x, z as u32, y as u32), bucket))
             })
             .collect();
-        found.sort_unstable_by_key(|(at, _)| (at.x, at.z as u32, at.y as u32));
+        found.sort_unstable_by_key(|(order, _)| *order);
         for (_, bucket) in found {
             for o in bucket.entries.iter().copied().flatten() {
                 if visit(o) == QueryControl::Stop {
@@ -499,5 +519,61 @@ mod tests {
             QueryControl::Stop
         });
         assert_eq!((control, seen), (QueryControl::Stop, 1));
+    }
+
+    #[test]
+    fn the_occupied_walk_finds_sections_whose_keys_wrap() {
+        let mut index = SectionIndex::<EntityKey>::new();
+        // Section y 562500 and -562500 do not fit the key's 20 bits; the dense walk finds them by the key.
+        let at = [
+            (1, 562_500, 0),
+            (0, -562_500, 1),
+            (0, 562_501, 0),
+            (2, 3, 0),
+        ];
+        for (slot, (x, y, z)) in at.into_iter().enumerate() {
+            let key = EntityKey::from_parts(slot as u32, 0);
+            index.insert(key, pack_section(SectionPos::new(x, y, z)));
+        }
+        for (low, high) in [(562_498, 562_503), (-562_503, -562_498)] {
+            let (min, max) = (SectionPos::new(-1, low, -1), SectionPos::new(7, high, 2));
+            let dense = collect(|visit| {
+                index.visit_dense_in_box(min, max, visit);
+            });
+            assert!(!dense.is_empty());
+            let occupied = collect(|visit| {
+                index.visit_occupied_in_box(min, max, visit);
+            });
+            assert_eq!(occupied, dense);
+            let entered = collect(|visit| {
+                index.visit_sections_in_box(min, max, visit);
+            });
+            assert_eq!(entered, dense);
+        }
+        // An entity box at Y = 9,000,000 and one at Y = -9,000,000, each in a query of more than 64 cells.
+        for y in [9_000_000.0, -9_000_000.0] {
+            let bounds = Aabb::new(
+                Vec3::new(0.0, y - 10.0, 0.0),
+                Vec3::new(100.0, y + 40.0, 20.0),
+            );
+            let (min, max) = section_bounds_for_aabb_inflated(bounds, MAX_ENTITY_RADIUS);
+            let dense = collect(|visit| {
+                index.visit_dense_in_box(min, max, visit);
+            });
+            let walked = collect(|visit| {
+                index.visit_sections_in_aabb(bounds, visit);
+            });
+            assert_eq!(walked, dense);
+            assert!(!walked.is_empty());
+        }
+        let huge = Aabb::new(
+            Vec3::new(-1e300, -1e300, -1e300),
+            Vec3::new(1e300, 1e300, 1e300),
+        );
+        let mut all = collect(|visit| {
+            index.visit_sections_in_aabb(huge, visit);
+        });
+        all.sort_unstable();
+        assert_eq!(all, vec![0, 1, 2, 3], "each section once");
     }
 }

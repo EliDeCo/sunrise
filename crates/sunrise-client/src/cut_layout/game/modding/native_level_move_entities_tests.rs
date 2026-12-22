@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use sunrise_core::geometry::Vec3;
 use sunrise_gameplay_common::game::GameGameExt1;
 use sunrise_gameplay_common::game::LevelDimension;
+use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
 use sunrise_sim::mobs::Mob;
 use sunrise_sim::store::{
@@ -71,6 +72,41 @@ impl Hooks for MoverMod {
         let stone = r.block_key("minecraft:stone");
         r.block_part(stone, self.0.clone());
     }
+}
+
+type Game<'g> = sunrise_gameplay::game::ServerGame<'g>;
+type Turn = sunrise_gameplay::game::server_side::ServerTurn;
+
+/// One random tick of the stone inside a transaction nested in another that `outer_commits`; `still` says whether the pigs are where they began.
+fn tick_nested(
+    game: &mut Game<'_>,
+    lp: &mut Turn,
+    stone: sunrise_world::registry::BlockStateId,
+    outer_commits: bool,
+    still: &dyn Fn(&Turn) -> bool,
+) {
+    game.as_player(lp, 12, |game, lp| {
+        let outer: Result<(), ()> = game.storage_transaction(lp, |game, lp, _| {
+            let inner: Result<(), ()> = game.storage_transaction(lp, |game, lp, _| {
+                let mut handled = false;
+                game.with_level(lp, |_, level, ticks| {
+                    level.native_random_tick(
+                        ticks,
+                        LevelDimension::Overworld,
+                        sunrise_core::position::BlockPos::new(4, 64, 4),
+                        stone,
+                        &mut handled,
+                    );
+                });
+                Ok(())
+            });
+            assert_eq!(inner, Ok(()));
+            assert!(still(lp), "nothing moves at the inner commit");
+            if outer_commits { Ok(()) } else { Err(()) }
+        });
+        assert_eq!(outer.is_ok(), outer_commits);
+    })
+    .unwrap();
 }
 
 #[test]
@@ -156,6 +192,23 @@ fn a_random_tick_part_finds_and_moves_the_entities_beside_it() {
                 );
                 assert_eq!(position(lp, 42), [4.5, 64.0, 4.5]);
                 assert_eq!(position(lp, 43), [5.5, 64.0, 5.5]);
+                // A transaction nested in one that aborts moves nothing; in one that commits, the moves run at the outermost commit.
+                let still = |lp: &Turn| {
+                    position(lp, 42) == [4.5, 64.0, 4.5] && position(lp, 43) == [5.5, 64.0, 5.5]
+                };
+                tick_nested(game, lp, stone, false, &still);
+                assert!(still(lp));
+                tick_nested(game, lp, stone, true, &still);
+                assert_eq!(position(lp, 42), [12.5, 64.0, 12.5]);
+                assert_eq!(position(lp, 43), [8.5, 64.0, 8.5]);
+                assert_eq!(
+                    std::mem::take(&mut *mover.0.lock().unwrap()).moved,
+                    vec![true, true, true, true]
+                );
+                for (id, at) in [(42, [4.5, 64.0, 4.5]), (43, [5.5, 64.0, 5.5])] {
+                    let pig = game.entity(lp, id).unwrap();
+                    assert!(game.entity_teleport_to(lp, pig, at, None));
+                }
                 game.as_player(lp, 12, |game, lp| {
                     game.with_level(lp, |_, level, ticks| {
                         level.native_random_tick(

@@ -83,8 +83,8 @@ impl GameLevel<'_> {
         )
     }
     /// `Entity.teleportTo` (in `dimension` when given) for a hook's `LevelWriteHost`: queued with the level's other effects and run by the server
-    /// as `/tp` does once the hook has returned. False off an authoritative server, for another epoch's handle or for a non-finite place.
-    /// Inside a transaction it waits for the commit and an abort drops it.
+    /// as `/tp` does once the enclosing batch of block updates has finished. False off an authoritative server, for another epoch's handle or for a non-finite place.
+    /// Inside a transaction it waits for the outermost commit and an abort drops it.
     pub(in crate::game) fn native_queue_entity_teleport(
         &mut self,
         entity: mod_api::EntityRef,

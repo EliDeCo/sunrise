@@ -2371,7 +2371,8 @@ pub trait LevelWriteHost: LevelTicksHost + LevelRandomHost {
     /// a transaction, as through its journal, it runs at the outermost commit and an abort drops it,
     /// so reads before then see the entity where it was. From a block hook that writes the level
     /// directly (`random_tick`, `scheduled_tick`, `neighbor_changed` and the like) with no
-    /// transaction open, it runs as soon as the hook returns. True means accepted, and a refusal on
+    /// transaction open, it runs when the batch of block updates the hook ran in has finished, not at
+    /// the call. True means accepted, and a refusal on
     /// running (a stale handle, a position outside the world's bounds or an entity `/tp` cannot
     /// place) is only logged. False off an authoritative server, for a handle of another open, or a
     /// non-finite place or rotation.
