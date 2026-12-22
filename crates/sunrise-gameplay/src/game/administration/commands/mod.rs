@@ -1555,6 +1555,8 @@ impl crate::game::ServerGame<'_> {
                 .and_then(|c| c.saved.as_ref())
                 .and_then(|s| s.pending_loot.get(&key))
             {
+                let path = sunrise_sim::save::block_entity_encode::mod_items_path(block);
+                sunrise_game_data::block_entity_nbt::lift_items(map, path);
                 let items = map.get_str("Items").cloned();
                 pending.write_tags(map);
                 if world
@@ -1563,6 +1565,7 @@ impl crate::game::ServerGame<'_> {
                     .is_some_and(|e| e.slots().iter().any(Option::is_some))
                 {
                     map.extend(items.map(|items| ("Items".into(), items)));
+                    sunrise_game_data::block_entity_nbt::nest_items(map, path);
                 }
             }
         }

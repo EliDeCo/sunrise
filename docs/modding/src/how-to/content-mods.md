@@ -1480,9 +1480,9 @@ lists the slots insertion may use, and `outputs` the slots items may leave throu
 Per-slot `insert_rules` provide static admission, with missing entries treated as `Any`.
 `items_path` names where the saved `Items` list sits in the block entity's compound, one key per level
 (`vec!["Inventory".into(), "Items".into()]` saves `Inventory.Items`, as a Java mod using an `ItemStackHandler` does).
-Empty keeps the top-level `Items`. The nested compounds keep their other fields. An inventory that
-becomes empty writes no list, while a list saved as an explicit `Items: []` loads and saves back as
-an empty list at the path.
+Empty keeps the top-level `Items`. The nested compounds keep their other fields. An empty inventory
+is written as `Items: []` at the path, unless loot is pending or a non-compound field blocks the path.
+Ctrl + Pick Block leaves the empty list out of the item's data.
 
 Registration refuses an empty key, more than 8 keys, a first key the engine owns (`id`, `x`, `y`,
 `z`, `components`, `keepPacked`, `lock`, `CustomName`, `LootTable`, `LootTableSeed`,

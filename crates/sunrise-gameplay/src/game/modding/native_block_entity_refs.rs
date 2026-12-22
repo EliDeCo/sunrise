@@ -538,7 +538,9 @@ impl ServerGame<'_> {
         else {
             return Ok(false);
         };
-        let merged = loaded_payload(&old, &nbt, replace);
+        let slotted = (save::block_mod_item_slots(&block) > 0)
+            .then(|| save::block_entity_encode::mod_items_path(&block));
+        let merged = loaded_payload(&old, &nbt, replace, slotted);
         if merged == old {
             return Ok(false);
         }
@@ -1031,7 +1033,8 @@ impl ServerGame<'_> {
 /// The compound a merge (or, with `replace`, a replace) of `payload` loads over the block entity
 /// saved as `old`. A replace keeps the identity, position and published shapes, which are not
 /// the payload's to replace.
-fn loaded_payload(old: &Tag, payload: &Tag, replace: bool) -> Tag {
+/// `slotted` is the items path of a block with declared container slots.
+fn loaded_payload(old: &Tag, payload: &Tag, replace: bool, slotted: Option<&[String]>) -> Tag {
     let base = if replace {
         let mut metadata = Compound::new();
         if let Tag::Compound(fields) = old {
@@ -1043,6 +1046,10 @@ fn loaded_payload(old: &Tag, payload: &Tag, replace: bool) -> Tag {
         }
         // A saved block entity always has a component patch, empty when it has none.
         metadata.insert("components".into(), Tag::Compound(Compound::new()));
+        // Likewise an empty container always has its empty list.
+        if let (Some(path), Tag::Compound(fields)) = (slotted, old) {
+            block_entity_nbt::carry_empty_items(fields, &mut metadata, path);
+        }
         Tag::Compound(metadata)
     } else {
         old.clone()
@@ -1077,7 +1084,7 @@ mod payload_tests {
             ]))
         };
         for replace in [false, true] {
-            let loaded = loaded_payload(&old, &Tag::Compound(colliding()), replace);
+            let loaded = loaded_payload(&old, &Tag::Compound(colliding()), replace, None);
             assert_eq!(loaded.get(SHAPES_KEY), Some(&shapes), "replace: {replace}");
             // The ordinary field applies, and the identity stays.
             assert_eq!(loaded.get("progress"), Some(&Tag::Int(8)));
@@ -1098,15 +1105,34 @@ mod payload_tests {
             ("fuel".into(), Tag::Int(1)),
         ]));
         let same = Tag::Compound(Compound::from([("fuel".into(), Tag::Int(1))]));
-        assert_eq!(loaded_payload(&old, &same, true), old);
-        assert_eq!(loaded_payload(&old, &same, false), old);
+        assert_eq!(loaded_payload(&old, &same, true, None), old);
+        assert_eq!(loaded_payload(&old, &same, false, None), old);
         // A replace without a patch still clears one the entity holds.
         let Tag::Compound(mut patched) = old.clone() else {
             unreachable!()
         };
         let patch = Compound::from([("minecraft:custom_name".into(), Tag::String("Box".into()))]);
         patched.insert("components".into(), Tag::Compound(patch));
-        assert_eq!(loaded_payload(&Tag::Compound(patched), &same, true), old);
+        assert_eq!(
+            loaded_payload(&Tag::Compound(patched), &same, true, None),
+            old
+        );
+    }
+
+    #[test]
+    fn replacing_an_empty_container_with_its_other_data_loads_nothing() {
+        let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+        let path = ["Inventory".to_string(), "Items".to_string()];
+        for (path, old) in [
+            (&[][..], "{components:{},fuel:4,Items:[]}"),
+            (&path[..], "{components:{},fuel:4,Inventory:{Items:[]}}"),
+        ] {
+            let old = parse(old);
+            let same = parse("{fuel:4}");
+            assert_eq!(loaded_payload(&old, &same, true, Some(path)), old);
+            // A slotless block's `Items` is the mod's own, and a replace removes it.
+            assert_ne!(loaded_payload(&old, &same, true, None), old);
+        }
     }
 }
 

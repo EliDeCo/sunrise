@@ -60,6 +60,51 @@ fn take_path(map: &mut Compound, path: &[String]) -> Option<Tag> {
     taken
 }
 
+/// The keys leading to a container's list: the declared path, or the top-level `Items`.
+fn items_keys(path: &[String]) -> std::borrow::Cow<'_, [String]> {
+    match path {
+        [] => vec!["Items".to_string()].into(),
+        path => path.into(),
+    }
+}
+
+/// Remove an empty list at a container's `path`, and the compounds that removal leaves empty.
+pub fn drop_empty_items(map: &mut Compound, path: &[String]) {
+    let keys = items_keys(path);
+    let mut at = &*map;
+    let Some((leaf, parents)) = keys.split_last() else {
+        return;
+    };
+    for key in parents {
+        let Some(Tag::Compound(child)) = at.get_str(key) else {
+            return;
+        };
+        at = child;
+    }
+    if matches!(at.get_str(leaf), Some(Tag::List(list)) if list.is_empty()) {
+        take_path(map, &keys);
+    }
+}
+
+/// Put an empty list `from` holds at a container's `path` into `to` as well.
+pub fn carry_empty_items(from: &Compound, to: &mut Compound, path: &[String]) {
+    let keys = items_keys(path);
+    let Some((leaf, parents)) = keys.split_last() else {
+        return;
+    };
+    let mut at = from;
+    for key in parents {
+        let Some(Tag::Compound(child)) = at.get_str(key) else {
+            return;
+        };
+        at = child;
+    }
+    if matches!(at.get_str(leaf), Some(Tag::List(list)) if list.is_empty()) {
+        // A blocked path holds no list to carry.
+        let _ = put_path(to, &keys, Tag::List(Vec::new()));
+    }
+}
+
 /// Save form: move the engine's top-level `Items` list (any other tag is the mod's own) to the declared nested `path`, beside that
 /// compound's other fields. A path blocked by a non-compound or a non-list leaf keeps the top-level list (nothing is
 /// lost) and returns false.

@@ -5461,6 +5461,59 @@ fn an_empty_or_emptied_mod_container_saves_an_empty_item_list() {
 }
 
 #[test]
+fn picking_an_empty_mod_container_keeps_no_item_list() {
+    use crate::{block_entity_item::pick_block, containers::BlockEntity};
+    let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+    for path in [&[][..], &["Inventory", "Items"][..]] {
+        let _declared = DeclaredContainer::new(9, path);
+        let path: Vec<String> = path.iter().map(|key| key.to_string()).collect();
+        let source = parse(r#"{id:"test:vault",x:1,y:2,z:3}"#);
+        let vault = decode_mod_block_entity("test:vault".into(), &source, 9, &path).unwrap();
+        let [saved, _] = saved_and_shown(&BlockEntity::Mod(Box::new(vault)), None);
+        assert_eq!(
+            pick_block(&saved, "test:vault"),
+            Compound::new(),
+            "{saved:?}"
+        );
+    }
+    let _declared = DeclaredContainer::new(9, &["Inventory", "Items"]);
+    let kept = parse(r#"{id:"test:vault",x:1,y:2,z:3,Inventory:{Items:[],Extra:1b}}"#);
+    let patch = pick_block(&kept, "test:vault");
+    assert_eq!(
+        patch.get_str("minecraft:block_entity_data"),
+        Some(&parse(r#"{id:"test:vault",Inventory:{Extra:1b}}"#))
+    );
+}
+
+#[test]
+fn a_slotless_mod_block_entitys_own_empty_list_is_picked() {
+    let _declared = DeclaredContainer::new(0, &[]);
+    let saved = sunrise_core::nbt::parse_snbt(r#"{id:"test:vault",x:1,y:2,z:3,Items:[]}"#)
+        .unwrap()
+        .0;
+    let patch = crate::block_entity_item::pick_block(&saved, "test:vault");
+    assert!(patch.get_str("minecraft:block_entity_data").is_some());
+}
+
+#[test]
+fn a_blocked_items_path_gains_no_empty_list() {
+    use crate::containers::BlockEntity;
+    let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+    let _declared = DeclaredContainer::new(9, &["Inventory", "Items"]);
+    let path = ["Inventory".to_string(), "Items".to_string()];
+    for blocked in ["{Items:5}", "7"] {
+        let source = parse(&format!(
+            r#"{{id:"test:vault",x:1,y:2,z:3,Inventory:{blocked}}}"#
+        ));
+        let vault = decode_mod_block_entity("test:vault".into(), &source, 9, &path).unwrap();
+        for tag in saved_and_shown(&BlockEntity::Mod(Box::new(vault)), None) {
+            assert!(tag.get("Items").is_none(), "{tag:?}");
+            assert_eq!(tag.get("Inventory"), Some(&parse(blocked)));
+        }
+    }
+}
+
+#[test]
 fn a_mod_container_with_pending_loot_saves_no_item_list() {
     use crate::containers::{BlockEntity, ModBlockEntity};
     let _declared = DeclaredContainer::new(9, &["Inventory", "Items"]);

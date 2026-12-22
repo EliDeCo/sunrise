@@ -180,10 +180,15 @@ fn fields(
             map.insert("components".into(), Tag::Compound(Compound::new()));
         }
         if !crate::block_entity_nbt::nest_items(&mut map, items_path) {
-            log::error!(
-                "mod block entity {} at {block}: items path {items_path:?} is blocked by a non-compound field; its inventory stays in the top-level Items",
-                m.id()
-            );
+            // Nothing to keep from an empty list, so a blocked path gets none.
+            if matches!(map.get_str("Items"), Some(Tag::List(list)) if list.is_empty()) {
+                map.remove_str("Items");
+            } else {
+                log::error!(
+                    "mod block entity {} at {block}: items path {items_path:?} is blocked by a non-compound field; its inventory stays in the top-level Items",
+                    m.id()
+                );
+            }
         }
         return map;
     }
