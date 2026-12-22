@@ -28,9 +28,7 @@ pub fn encode_with(
 ) -> Tag {
     let mut map = fields(e, block, extra, items, save_additional);
     crate::block_entity_nbt::write_metadata(&mut map, block_entity_id(e, block), [p.0, p.1, p.2]);
-    if !matches!(e, BlockEntity::Mod(_)) {
-        map.insert("keepPacked".into(), Tag::Byte(0));
-    }
+    map.insert("keepPacked".into(), Tag::Byte(0));
     Tag::Compound(map)
 }
 
@@ -70,6 +68,13 @@ pub fn data_with(
     }
     crate::block_entity_nbt::write_metadata(&mut map, block_entity_id(e, block), [p.0, p.1, p.2]);
     Tag::Compound(map)
+}
+
+/// The saved location of a mod block's item list: its container's `items_path`, empty for the
+/// top-level `Items`.
+pub fn mod_items_path(block: &str) -> &'static [String] {
+    mod_api::__private::parts_installation::block_container(block)
+        .map_or(&[], |container| container.items_path.as_slice())
 }
 
 /// Merge modeled stacks with saved rows the engine did not take ownership of.
@@ -147,6 +152,9 @@ fn fields(
             map.entry("CustomName".into())
                 .or_insert_with(|| name.clone());
         }
+        map.entry("components".into())
+            .or_insert_with(|| Tag::Compound(Compound::new()));
+        crate::block_entity_nbt::nest_items(&mut map, mod_items_path(block));
         return map;
     }
     let item_to_nbt =

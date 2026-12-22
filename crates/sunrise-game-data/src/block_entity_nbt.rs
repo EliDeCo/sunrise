@@ -15,6 +15,67 @@
 //! survive and only what the game changed is replaced; it reads that NBT as vanilla loads it.
 use sunrise_core::nbt::{Compound, Tag};
 
+/// Whether a declared item-list path is the top-level `Items` (an empty path is).
+pub fn default_items_path(path: &[String]) -> bool {
+    matches!(path, [] | [_]) && path.first().is_none_or(|key| key == "Items")
+}
+
+fn put_path(map: &mut Compound, path: &[String], value: Tag) -> Result<(), Tag> {
+    let Some((first, rest)) = path.split_first() else {
+        return Err(value);
+    };
+    if rest.is_empty() {
+        map.insert(first.as_str().into(), value);
+        return Ok(());
+    }
+    if map.get_str(first).is_none() {
+        map.insert(first.as_str().into(), Tag::Compound(Compound::new()));
+    }
+    match map.get_str_mut(first) {
+        Some(Tag::Compound(child)) => put_path(child, rest, value),
+        _ => Err(value),
+    }
+}
+
+fn take_path(map: &mut Compound, path: &[String]) -> Option<Tag> {
+    let (first, rest) = path.split_first()?;
+    if rest.is_empty() {
+        return map.remove_str(first);
+    }
+    let Some(Tag::Compound(child)) = map.get_str_mut(first) else {
+        return None;
+    };
+    let taken = take_path(child, rest);
+    if taken.is_some() && child.is_empty() {
+        map.remove_str(first);
+    }
+    taken
+}
+
+/// Save form: move the engine's top-level `Items` to the declared nested `path`, beside that
+/// compound's other fields. A path blocked by a non-compound keeps the top-level list.
+pub fn nest_items(map: &mut Compound, path: &[String]) {
+    if default_items_path(path) {
+        return;
+    }
+    if let Some(items) = map.remove_str("Items")
+        && let Err(items) = put_path(map, path, items)
+    {
+        map.insert("Items".into(), items);
+    }
+}
+
+/// Load form: lift the list at the declared nested `path` to the top-level `Items`, dropping
+/// compounds it leaves empty. A top-level `Items` already there is the mod's own and wins.
+pub fn lift_items(map: &mut Compound, path: &[String]) {
+    if default_items_path(path) || map.get_str("Items").is_some() {
+        return;
+    }
+    if let Some(items) = take_path(map, path) {
+        map.insert("Items".into(), items);
+    }
+}
+
 /// The unsigned-byte slot addressed by a saved `Items` row, if it names one.
 pub fn saved_item_slot(entry: &Tag) -> Option<usize> {
     crate::nbt_value::number(entry.get("Slot"))
@@ -460,18 +521,20 @@ fn saved_fields(
         out: Compound::new(),
         stack,
     };
-    // A mod's type: its own fields as loaded (`saveAdditional`), the
-    // position, and its component patch only when it has one, as a mod block
-    // entity is saved in a chunk.
+    // A mod's type: its own fields as loaded (`saveAdditional`), its component patch (empty
+    // when it has none), the position and `keepPacked`, as a block entity is saved in a chunk.
     if crate::block_entity_types::declared(&id) {
         f.custom(tag);
         let mut out = f.out;
-        if let Some(c @ Tag::Compound(patch)) = tag.get("components")
-            && !patch.is_empty()
-        {
-            out.insert("components".into(), c.clone());
-        }
+        out.insert(
+            "components".into(),
+            match tag.get("components") {
+                Some(c @ Tag::Compound(_)) => c.clone(),
+                _ => Tag::Compound(Compound::new()),
+            },
+        );
         write_metadata(&mut out, &id, [x, y, z]);
+        out.insert("keepPacked".into(), Tag::Byte(0));
         return Some(out);
     }
     match id.as_str() {
@@ -1334,6 +1397,72 @@ mod tests {
         assert_eq!(item_slot_tag(256), None);
         assert_eq!(saved_item_slot(&snbt("{Slot:256}")), None);
         assert_eq!(saved_item_slot(&snbt("{raw:1}")), None);
+    }
+
+    #[test]
+    fn items_nest_and_lift_round_trip_default_and_nested_paths() {
+        let parse = |s: &str| parse_snbt(s).expect("valid input NBT").0;
+        let path = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let row = parse(r#"{Slot:0b,id:"minecraft:stone",count:2}"#);
+        let nested = path(&["Inventory", "Items"]);
+        for default in [path(&[]), path(&["Items"])] {
+            let mut map = Compound::new();
+            map.insert("Items".into(), Tag::List(vec![row.clone()]));
+            let before = map.clone();
+            nest_items(&mut map, &default);
+            assert_eq!(map, before);
+            lift_items(&mut map, &default);
+            assert_eq!(map, before);
+        }
+        // Filled: the list leaves the top level and keeps the nested compound's other fields.
+        let mut map = Compound::new();
+        map.insert("energy".into(), Tag::Int(5));
+        map.insert("Inventory".into(), parse("{Extra:1b}"));
+        map.insert("Items".into(), Tag::List(vec![row.clone()]));
+        let saved_form = {
+            let mut m = map.clone();
+            nest_items(&mut m, &nested);
+            m
+        };
+        assert!(saved_form.get_str("Items").is_none());
+        assert_eq!(
+            saved_form.get_str("Inventory"),
+            Some(&parse(
+                r#"{Extra:1b,Items:[{Slot:0b,id:"minecraft:stone",count:2}]}"#
+            ))
+        );
+        let mut lifted = saved_form.clone();
+        lift_items(&mut lifted, &nested);
+        assert_eq!(lifted.get_str("Items"), Some(&Tag::List(vec![row.clone()])));
+        assert_eq!(lifted.get_str("Inventory"), Some(&parse("{Extra:1b}")));
+        // Empty: nothing to place leaves no stray top-level or nested field.
+        let mut empty = Compound::new();
+        nest_items(&mut empty, &nested);
+        assert!(empty.is_empty());
+        lift_items(&mut empty, &nested);
+        assert!(empty.is_empty());
+        // The list was the only field of its compound: lifting drops the compound, nesting remakes it.
+        let mut only = Compound::new();
+        only.insert("Items".into(), Tag::List(vec![row.clone()]));
+        nest_items(&mut only, &nested);
+        let mut back = only.clone();
+        lift_items(&mut back, &nested);
+        assert!(back.get_str("Inventory").is_none());
+        nest_items(&mut back, &nested);
+        assert_eq!(back, only);
+        // A non-compound in the way keeps the list where it was.
+        let mut blocked = Compound::new();
+        blocked.insert("Inventory".into(), Tag::Int(1));
+        blocked.insert("Items".into(), Tag::List(vec![row.clone()]));
+        let before = blocked.clone();
+        nest_items(&mut blocked, &nested);
+        assert_eq!(blocked, before);
+        // A top-level `Items` is never overwritten by a lift.
+        let mut both = saved_form.clone();
+        both.insert("Items".into(), Tag::List(Vec::new()));
+        let before = both.clone();
+        lift_items(&mut both, &nested);
+        assert_eq!(both, before);
     }
 }
 

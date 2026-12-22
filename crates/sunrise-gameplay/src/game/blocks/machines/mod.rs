@@ -2388,6 +2388,7 @@ pub(in crate::game) mod mod_container_tests {
                 inputs: vec![0, 1],
                 outputs: vec![2],
                 menu: None,
+                items_path: Vec::new(),
                 insert_rules: Vec::new(),
             })),
         };

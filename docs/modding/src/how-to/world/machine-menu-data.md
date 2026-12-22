@@ -497,6 +497,7 @@ fn register_machine(r: &mut dyn Registrar) -> Result<(), String> {
         outputs: vec![1],
         insert_rules: vec![],
         menu: Some(MENU.into()),
+        items_path: vec![],
     });
     r.register_menu_screen(MENU, Arc::new(
         |_: &dyn ClientHost, open: MenuScreenOpen<'_>| {

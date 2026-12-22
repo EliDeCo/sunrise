@@ -90,6 +90,19 @@ impl DefaultCapabilitiesRegistrar for PartRegistrar {
             ));
             return;
         }
+        let reserved = ["id", "x", "y", "z", "components", "keepPacked"];
+        if container.items_path.iter().any(String::is_empty)
+            || container
+                .items_path
+                .first()
+                .is_some_and(|key| reserved.contains(&key.as_str()))
+        {
+            self.refused.push(format!(
+                "mod {} declared a block container for {id} with an items path {:?} that is empty or starts with a reserved key",
+                self.mod_id, container.items_path
+            ));
+            return;
+        }
         self.insert_default_block(id, container, |parts| &mut parts.default_block_containers);
     }
     fn block_fluids(&mut self, block: &crate::BlockKey, fluids: crate::ModFluidTanks) {

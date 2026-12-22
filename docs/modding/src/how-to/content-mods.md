@@ -1472,6 +1472,10 @@ each slot index (vanilla's `ItemStackWithSlot.CODEC`). Content files can declare
 saved block container storage. The container's `faces` say which slots each side reaches; `inputs`
 lists the slots insertion may use, and `outputs` the slots items may leave through a side.
 Per-slot `insert_rules` provide static admission, with missing entries treated as `Any`.
+`items_path` names where the saved `Items` list sits in the block entity's compound, one key per level
+(`vec!["Inventory".into(), "Items".into()]` saves `Inventory.Items`, as a Java mod using an `ItemStackHandler` does).
+Empty keeps the top-level `Items`. The nested compounds keep their other fields, and an empty inventory
+writes no list. Registration refuses an empty key or a first key of `id`, `x`, `y`, `z`, `components` or `keepPacked`.
 
 Registration validates the declared shape: `slots` must be at most 256, every index in
 `faces`, `inputs` and `outputs` must be strictly below `slots`, and `insert_rules.len()` must be at

@@ -136,6 +136,7 @@ fn register_crusher(r: &mut dyn Registrar) -> Result<RecipeBookTypeKey, String> 
         outputs: vec![1],
         insert_rules: vec![],
         menu: Some(MENU.into()),
+        items_path: vec![],
     });
     let book = r.recipe_book_type("mymod:crusher_book")?;
     r.menu_recipe_book(MENU, &book, "mymod:crusher", RecipeBookLayout::Crafting {

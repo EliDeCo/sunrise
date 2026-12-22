@@ -806,6 +806,7 @@ pub(in crate::game) mod tests {
                         outputs: vec![VAULT_SLOT],
                         insert_rules: Vec::new(),
                         menu: None,
+                        items_path: Vec::new(),
                     },
                 );
 
