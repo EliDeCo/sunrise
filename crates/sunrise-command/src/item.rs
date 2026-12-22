@@ -767,8 +767,10 @@ fn bound_enchantments(predicate: &EnchantmentPredicate, reg: &Registries) -> Res
     match &predicate.enchantments {
         None => Ok(()),
         Some(EnchantmentSet::Tag(tag))
-            if reg.enchantment_tags.contains(tag)
-                || reg.tags("minecraft:enchantment").contains(tag) =>
+            if reg.enchantment_tags.as_ref().map_or_else(
+                || reg.tags("minecraft:enchantment").contains(tag),
+                |live| live.contains(tag),
+            ) =>
         {
             Ok(())
         }

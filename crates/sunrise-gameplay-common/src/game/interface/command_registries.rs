@@ -138,7 +138,7 @@ pub trait CommandRegistriesGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         tags.sort();
         let registries = &mut self.common_mut().ui.registries;
         registries.set_enchantment_ids(ids);
-        registries.enchantment_tags = tags;
+        registries.enchantment_tags = Some(tags);
     }
 
     /// `ResourceOrIdArgument`'s loot tables from the active item tables.

@@ -151,4 +151,66 @@ fn if_items_reads_a_packs_enchantment_tag_and_an_empty_stored_component() {
     });
 }
 
+#[test]
+#[ignore = "daily"]
+fn a_live_tag_snapshot_replaces_the_exported_vanilla_tags() {
+    use crate::game::game_tests::tests::server_game;
+    let mut resources = None;
+    let mut fixture = server_game(&mut resources);
+    let game = fixture.game_mut();
+    game.with_turn(|game, lp| {
+        let predicate = r##"*[enchantments~[{enchantments:"#minecraft:tooltip_order"}]]"##;
+        let parses = |game: &crate::game::ServerGame<'_>| {
+            let mut reader = sunrise_command::Reader::new(predicate);
+            sunrise_command::item::parse_predicate(&mut reader, &game.ui.registries).is_ok()
+        };
+        let unless = format!("execute unless items block 4 200 4 container.0 {predicate}");
+        game.build_registries();
+        game.set_allow_commands(true);
+        assert!(
+            parses(game),
+            "the exported vanilla tag binds before any pack"
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-enchantment-live-tags-{}",
+            std::process::id()
+        ));
+        let pack = dir.join("datapacks/tag_pack");
+        let write = |path: &str, body: &str| {
+            let path = pack.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let (major, minor) = sunrise_core::version::DATA_PACK_FORMAT;
+        write(
+            "pack.mcmeta",
+            &serde_json::json!({"pack": {
+                "description": "Replaced tag", "pack_format": major,
+                "min_format": [major, minor], "max_format": [major, minor],
+            }})
+            .to_string(),
+        );
+        write(
+            "data/minecraft/tags/enchantment/tooltip_order.json",
+            r#"{"replace":true,"values":["p:missing"]}"#,
+        );
+        game.server.session.install_fixture_root(dir.clone());
+        assert!(game.run_command(lp, "reload"));
+        assert!(
+            game.ui
+                .registries
+                .tags("minecraft:enchantment")
+                .iter()
+                .any(|tag| tag == "minecraft:tooltip_order"),
+            "the static export still lists the tag"
+        );
+        assert!(!parses(game), "the live snapshot omits the unbound tag");
+        assert!(
+            !game.run_command(lp, &unless),
+            "an unparsed command runs no branch"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;

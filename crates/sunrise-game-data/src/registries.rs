@@ -47,8 +47,8 @@ pub struct Registries {
     pub entity_types: Vec<String>,
     pub effects: Vec<String>,
     pub enchantments: Vec<String>,
-    /// The world's enchantment tags; the export's `by_registry` tags are vanilla's alone.
-    pub enchantment_tags: Vec<String>,
+    /// The world's bound enchantment tags once installed; `None` falls back to the export's.
+    pub enchantment_tags: Option<Vec<String>>,
     pub structures: Vec<String>,
     pub biomes: Vec<String>,
     pub dimensions: Vec<String>,
