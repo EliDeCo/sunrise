@@ -17,6 +17,23 @@ impl ServerGame<'_> {
             None => 0,
         }
     }
+    /// `causing` when that entity is resident in the level the hit lands in, else 0: a causer in
+    /// another level is never lent (`HitHost::causing`); the source keeps naming it.
+    pub(in crate::game) fn causer_in_hit_level(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        causing: i32,
+    ) -> i32 {
+        use sunrise_gameplay_common::game::side_ops::world::WorldSideGameExt as _;
+        let here = causing != 0
+            && self
+                .side_server_resident_entity(
+                    lp,
+                    sunrise_gameplay_common::game::entity_ids::entity_id_bits(causing),
+                )
+                .is_some_and(|resident| resident.dim.key() == lp.common.lv.dim().key());
+        if here { causing } else { 0 }
+    }
     /// The guest whose entity id `id` is, when the `LivingRef` reads answer for it from its hub
     /// record now (`Target::Guest`, not the player in place): the causing entity a hit may lend
     /// read-only ([`HitLend::parked_guest`](sunrise_client::health::HitLend::parked_guest)).

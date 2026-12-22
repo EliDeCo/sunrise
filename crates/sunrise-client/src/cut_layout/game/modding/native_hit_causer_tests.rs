@@ -5,7 +5,9 @@
 //! from its hub record with its own attachments, also when it hurts the player in place and when
 //! a lethal hit's Post waits for the death. A victim that caused its own hit is read as the
 //! victim.
-use super::native_entity_refs::tests::{bind_local_player, run_fresh_cases, with_game};
+use super::native_entity_refs::tests::{
+    bind_local_player, prepare_entity_ticking_neighborhood, run_fresh_cases, with_game,
+};
 use mod_api::{
     AttachmentDescriptor, AttachmentKey, EntityId, Flow, HitHost, Holder, Hooks,
     LivingDamagePostEvent, LivingIncomingDamageEvent, LivingView,
@@ -39,8 +41,11 @@ struct Seen {
     hook: &'static str,
     entity: i32,
     source_causing: i32,
+    source_direct: i32,
     causing: Option<Causer>,
     victim: Option<u32>,
+    /// The incoming event's `weapon` and `causing_weapon` item ids.
+    weapons: (Option<String>, Option<String>),
 }
 
 struct Probe {
@@ -49,7 +54,14 @@ struct Probe {
 }
 
 impl Probe {
-    fn seen(&self, hook: &'static str, entity: i32, source_causing: i32, level: &mut dyn HitHost) {
+    fn seen(
+        &self,
+        hook: &'static str,
+        entity: i32,
+        source: &mod_api::HurtSource<'_>,
+        level: &mut dyn HitHost,
+        weapons: (Option<String>, Option<String>),
+    ) {
         let mark = self
             .mark
             .lock()
@@ -72,9 +84,11 @@ impl Probe {
         self.seen.lock().unwrap().push(Seen {
             hook,
             entity,
-            source_causing,
+            source_causing: source.causing,
+            source_direct: source.direct,
             causing,
             victim,
+            weapons,
         });
     }
 }
@@ -89,11 +103,21 @@ impl Hooks for Probe {
         level: &mut dyn HitHost,
         event: &mut LivingIncomingDamageEvent<'_>,
     ) -> Flow {
-        self.seen("incoming", event.entity, event.source.causing, level);
+        let item = |stack: Option<&mod_api::ItemStackView<'_>>| {
+            stack.and_then(|s| mod_api::__private::item_key_id(s.item()).map(str::to_owned))
+        };
+        let weapons = (item(event.weapon), item(event.causing_weapon));
+        self.seen("incoming", event.entity, event.source, level, weapons);
         Flow::Continue
     }
     fn living_damage_post(&self, level: &mut dyn HitHost, event: &mut LivingDamagePostEvent<'_>) {
-        self.seen("post", event.entity, event.source.causing, level);
+        self.seen(
+            "post",
+            event.entity,
+            event.source,
+            level,
+            Default::default(),
+        );
     }
 }
 
@@ -149,10 +173,8 @@ fn with_probe(
         with_game(|game| {
             game.with_turn(|game, lp| {
                 let mark = mark.lock().unwrap().clone().expect("probe:mark registered");
-                lp.common
-                    .pl
-                    .player
-                    .set_live(PlayerMotion::new(game.motion, Vec3::new(40.0, 70.0, 40.0)));
+                let body = PlayerMotion::new(game.motion, Vec3::new(40.0, 70.0, 40.0));
+                game.hold_console_body(lp, Box::new(body));
                 bind_local_player(game, lp, 7, 7);
                 game.set_game_mode(lp, GameMode::Survival);
                 test(game, lp, &seen, &mark);
@@ -615,6 +637,193 @@ fn self_caused(
     }
 }
 
+/// What a `/damage` hit's probe must have read.
+struct Expect<'a> {
+    victim: u32,
+    causer: u32,
+    direct: u32,
+    /// The direct entity's weapon (`getWeaponItem`); not asserted where the engine has none to lend.
+    weapon: Option<Option<&'a str>>,
+    causing_weapon: Option<&'a str>,
+}
+
+/// Runs `command` and checks every hook it fired on `expect.victim` read `expect`'s causer.
+fn damage_command(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    seen: &Mutex<Vec<Seen>>,
+    command: &str,
+    expect: Expect<'_>,
+) {
+    seen.lock().unwrap().clear();
+    assert!(game.run_command(lp, command), "{command}");
+    let mut hooks = std::mem::take(&mut *seen.lock().unwrap());
+    hooks.retain(|hit| hit.entity == expect.victim as i32);
+    for name in ["incoming", "post"] {
+        let hit = hooks
+            .iter()
+            .find(|hit| hit.hook == name)
+            .unwrap_or_else(|| panic!("no {name} for {command}"));
+        assert_eq!(
+            (hit.source_causing, hit.source_direct),
+            (expect.causer as i32, expect.direct as i32),
+            "{command}: {hit:?}"
+        );
+        let causer = Causer {
+            id: expect.causer,
+            health: Some(20.0),
+            mark: None,
+        };
+        assert_eq!(hit.causing, Some(causer), "{command}: {hit:?}");
+    }
+    let (weapon, causing_weapon) = &hooks[0].weapons;
+    if let Some(expected) = expect.weapon {
+        assert_eq!(weapon.as_deref(), expected, "{command}");
+    }
+    assert_eq!(
+        causing_weapon.as_deref(),
+        expect.causing_weapon,
+        "{command}"
+    );
+}
+
+/// `/damage ... by <entity> [from <cause>]`: `causing()` and `causing_weapon` are the cause's,
+/// the source keeps both entities, and a lethal hit's deferred Post reads the causer too.
+fn command(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    seen: &Mutex<Vec<Seen>>,
+) {
+    game.build_registries();
+    game.set_allow_commands(true);
+    prepare_entity_ticking_neighborhood(game, lp, sunrise_core::position::ChunkPos::new(0, 0));
+    let spawn = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                 lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                 kind: &str,
+                 tag: &str| {
+        summon_mob(game, lp, kind, &format!("{{NoAI:1b,Tags:[\"{tag}\"]}}"))
+    };
+    let zombie = spawn(game, lp, "minecraft:zombie", "zed");
+    let armed = spawn(game, lp, "minecraft:zombie", "armed");
+    let cow = spawn(game, lp, "minecraft:cow", "direct");
+    let plain = spawn(game, lp, "minecraft:pig", "plain");
+    let split = spawn(game, lp, "minecraft:pig", "split");
+    let armed_split = spawn(game, lp, "minecraft:pig", "armed_split");
+    let by_player = spawn(game, lp, "minecraft:pig", "by_player");
+    let from_player = spawn(game, lp, "minecraft:pig", "from_player");
+    let lethal = spawn(game, lp, "minecraft:pig", "lethal");
+    for command in [
+        "item replace entity @e[tag=zed] weapon.mainhand with iron_sword",
+        "item replace entity @e[tag=armed] weapon.mainhand with golden_sword",
+        "item replace entity @s weapon.mainhand with diamond_sword",
+    ] {
+        assert!(game.run_command(lp, command), "{command}");
+    }
+    let mut hit =
+        |command: &str, expect: Expect<'_>| damage_command(game, lp, seen, command, expect);
+    hit(
+        "damage @e[tag=plain,limit=1] 2 minecraft:mob_attack by @e[tag=zed,limit=1]",
+        Expect {
+            victim: plain,
+            causer: zombie,
+            direct: zombie,
+            weapon: Some(Some("minecraft:iron_sword")),
+            causing_weapon: Some("minecraft:iron_sword"),
+        },
+    );
+    hit(
+        "damage @e[tag=split,limit=1] 2 minecraft:generic by @e[tag=direct,limit=1] from @e[tag=zed,limit=1]",
+        Expect {
+            victim: split,
+            causer: zombie,
+            direct: cow,
+            weapon: Some(None),
+            causing_weapon: Some("minecraft:iron_sword"),
+        },
+    );
+    hit(
+        "damage @e[tag=armed_split,limit=1] 2 minecraft:generic by @e[tag=armed,limit=1] from @e[tag=zed,limit=1]",
+        Expect {
+            victim: armed_split,
+            causer: zombie,
+            direct: armed,
+            weapon: None,
+            causing_weapon: Some("minecraft:iron_sword"),
+        },
+    );
+    hit(
+        "damage @e[tag=by_player,limit=1] 2 minecraft:player_attack by @s",
+        Expect {
+            victim: by_player,
+            causer: 7,
+            direct: 7,
+            weapon: Some(Some("minecraft:diamond_sword")),
+            causing_weapon: Some("minecraft:diamond_sword"),
+        },
+    );
+    hit(
+        "damage @e[tag=from_player,limit=1] 2 minecraft:generic by @e[tag=direct,limit=1] from @s",
+        Expect {
+            victim: from_player,
+            causer: 7,
+            direct: cow,
+            weapon: Some(None),
+            causing_weapon: Some("minecraft:diamond_sword"),
+        },
+    );
+    hit(
+        "damage @s 2 minecraft:mob_attack by @e[tag=zed,limit=1]",
+        Expect {
+            victim: 7,
+            causer: zombie,
+            direct: zombie,
+            weapon: Some(Some("minecraft:iron_sword")),
+            causing_weapon: Some("minecraft:iron_sword"),
+        },
+    );
+    hit(
+        "damage @e[tag=lethal,limit=1] 100 minecraft:mob_attack by @e[tag=zed,limit=1]",
+        Expect {
+            victim: lethal,
+            causer: zombie,
+            direct: zombie,
+            weapon: Some(Some("minecraft:iron_sword")),
+            causing_weapon: Some("minecraft:iron_sword"),
+        },
+    );
+}
+
+/// The player in place hits through `/execute in the_nether`: the source still names the player,
+/// but a causer in another level than the hit is not lent (`HitHost::causing`).
+fn command_across_dimensions(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+    seen: &Mutex<Vec<Seen>>,
+) {
+    use sunrise_gameplay::game::server_side::native_living_refs::tests::force_load_the_nether;
+    force_load_the_nether(game, lp);
+    game.set_allow_commands(true);
+    let nether = "execute in minecraft:the_nether run";
+    let summon = format!("{nether} summon minecraft:pig 8.5 70 8.5 {{NoAI:1b,Tags:[\"fresh\"]}}");
+    assert!(game.run_command(lp, &summon), "{summon}");
+    seen.lock().unwrap().clear();
+    let command = format!("{nether} damage @e[tag=fresh,limit=1] 2 minecraft:generic by @s");
+    assert!(game.run_command(lp, &command), "{command}");
+    let hooks = std::mem::take(&mut *seen.lock().unwrap());
+    for name in ["incoming", "post"] {
+        let hit = hooks
+            .iter()
+            .find(|hit| hit.hook == name)
+            .unwrap_or_else(|| panic!("no {name} for {command}"));
+        assert_eq!(
+            (hit.source_causing, hit.source_direct),
+            (7, 7),
+            "{command}: {hit:?}"
+        );
+        assert_eq!(hit.causing, None, "{command}: {hit:?}");
+    }
+}
+
 #[test]
 #[ignore = "daily"]
 fn a_hit_listener_reads_the_causer_at_each_damage_site() {
@@ -664,3 +873,21 @@ fn a_hit_listener_reads_the_causer_at_each_damage_site() {
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
+
+#[test]
+#[ignore = "daily"]
+fn a_command_damage_lends_its_causing_entity() {
+    if run_fresh_cases(
+        "cut_layout::game::server_side::native_hit_causer_tests::a_command_damage_lends_its_causing_entity",
+        "SUNRISE_TEST_COMMAND_CAUSER",
+        &["command", "dimension"],
+    ) {
+        return;
+    }
+    let case = std::env::var("SUNRISE_TEST_COMMAND_CAUSER").unwrap();
+    with_probe(|game, lp, seen, _| match case.as_str() {
+        "command" => command(game, lp, seen),
+        "dimension" => command_across_dimensions(game, lp, seen),
+        other => panic!("unknown case {other}"),
+    });
+}
