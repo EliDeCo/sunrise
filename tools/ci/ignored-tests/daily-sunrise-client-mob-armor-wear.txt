@@ -1,0 +1,1 @@
+sunrise-client cut_layout::game::creatures::armor_destroy_tests::a_mobs_named_armor_slots_wear_from_a_hit lib daily resources

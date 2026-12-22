@@ -267,6 +267,8 @@ fn sun_protection_uses_mob_draw_and_broadcasts_break() {
     });
 }
 use mod_api::EquipmentSlot;
+use std::sync::{Arc, Mutex};
+use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 use {
     sunrise_gameplay::game::native_entity_refs::tests::with_game,
     sunrise_gameplay_common::game::answered_wear, sunrise_gameplay_common::game::durability_damage,
@@ -319,6 +321,168 @@ fn durability_damage_is_vanillas() {
     assert_eq!(durability_damage(0.5) as u32, 1);
     assert_eq!(durability_damage(8.0) as u32, 2);
     assert_eq!(durability_damage(11.9) as u32, 2);
+}
+
+/// `LivingRef::hurt_armor`: a mob's named pieces wear as `doHurtEquipment` wears them.
+#[test]
+#[ignore = "daily"]
+fn a_mobs_named_armor_slots_wear_from_a_hit() {
+    use sunrise_gameplay::game::native_entity_refs::tests::with_resident_game;
+    let heard = Arc::new(Mutex::new(Heard::default()));
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "armor_probe",
+        Box::new(ArmorProbe(heard.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                use sunrise_core::geometry::Vec3;
+                use sunrise_sim::mobs::Mob;
+                use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
+                let kind = game.res.mob_types().get("minecraft:zombie").unwrap();
+                let mob = Mob::new(kind.clone(), 0.0);
+                let base = EntityBase::new(
+                    mod_api::EntityId::new(21).unwrap(),
+                    mob.kind.type_key,
+                    [0, 0, 0, 21],
+                    Vec3::ZERO,
+                    DEFAULT_MAX_AIR,
+                );
+                let key =
+                    game.admit_new_mob(lp, base, sunrise_sim::store::cold::ColdBase::new(), mob);
+                let living = game.living(lp, game.entity(lp, 21).unwrap()).unwrap();
+                let max = |game: &sunrise_gameplay::game::ServerGame<'_>, item: &str| {
+                    game.items()
+                        .get(&ItemStack::new(item, 1).item)
+                        .unwrap()
+                        .max_damage
+                };
+                let mut boots = ItemStack::new("minecraft:diamond_boots", 1);
+                boots.damage = max(game, "minecraft:diamond_boots") - 1;
+                let worn = [
+                    (
+                        EquipmentSlot::Head,
+                        ItemStack::new("minecraft:iron_helmet", 1),
+                    ),
+                    (
+                        EquipmentSlot::Chest,
+                        ItemStack::new("minecraft:netherite_chestplate", 1),
+                    ),
+                    (
+                        EquipmentSlot::Legs,
+                        ItemStack::new("minecraft:iron_leggings", 1),
+                    ),
+                    (EquipmentSlot::Feet, boots),
+                    (
+                        EquipmentSlot::MainHand,
+                        ItemStack::new("minecraft:diamond_sword", 1),
+                    ),
+                ];
+                let mob = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
+                for (slot, stack) in &worn {
+                    mob.set_equipment_stack(*slot as usize, Some(stack.clone()));
+                }
+                game.start_audio_capture();
+                let slots = worn.each_ref().map(|(slot, _)| *slot);
+                let hit = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                           lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                           damage_type: &str,
+                           damage: f32| {
+                    living.hurt_armor(
+                        &mut sunrise_gameplay::game::server_side::ServerAt { g: game, lp },
+                        damage_type,
+                        damage,
+                        &slots,
+                    )
+                };
+                let wear = |lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+                    let mob = lp.common.lv.bodies.mobs.get(key).unwrap();
+                    slots.map(|slot| mob.item_by_slot(slot).map(|stack| stack.damage))
+                };
+                let fresh = wear(lp);
+                let boots_damage = fresh[3];
+
+                assert!(!hit(game, lp, "minecraft:no_such_type", 10.0));
+                assert!(hit(game, lp, "minecraft:generic", 10.0));
+                assert!(hit(game, lp, "minecraft:mob_attack", 0.0));
+                assert_eq!(wear(lp), fresh);
+                assert!(heard.lock().unwrap().calls.is_empty());
+
+                heard.lock().unwrap().cancel = true;
+                assert!(hit(game, lp, "minecraft:mob_attack", 10.0));
+                assert_eq!(wear(lp), fresh);
+                heard.lock().unwrap().cancel = false;
+                // A sword is not `equippable`, so it is never offered to the hook.
+                assert_eq!(
+                    heard.lock().unwrap().calls.pop().unwrap(),
+                    (
+                        None,
+                        "minecraft:zombie".to_owned(),
+                        "minecraft:mob_attack".to_owned(),
+                        vec![
+                            (EquipmentSlot::Head, 2.5),
+                            (EquipmentSlot::Chest, 2.5),
+                            (EquipmentSlot::Legs, 2.5),
+                            (EquipmentSlot::Feet, 2.5),
+                        ]
+                    )
+                );
+
+                // Netherite resists fire; the other pieces wear max(1, 1 / 4).
+                assert!(hit(game, lp, "minecraft:lava", 1.0));
+                assert_eq!(wear(lp), [Some(1), Some(0), Some(1), None, Some(0)]);
+                assert_eq!(
+                    lp.lv.lan_queues.entity_events.last().map(|event| event.1),
+                    Some(52),
+                    "the boots at their last point broke (was {boots_damage:?})"
+                );
+
+                assert!(hit(game, lp, "minecraft:mob_attack", 10.0));
+                assert_eq!(wear(lp), [Some(3), Some(2), Some(3), None, Some(0)]);
+
+                heard.lock().unwrap().new_damage = Some(5.0);
+                assert!(hit(game, lp, "minecraft:mob_attack", 10.0));
+                assert_eq!(wear(lp), [Some(8), Some(7), Some(8), None, Some(0)]);
+            });
+        });
+    });
+}
+
+/// What `armor_hurt` heard, and what it answers.
+#[derive(Default)]
+struct Heard {
+    cancel: bool,
+    new_damage: Option<f32>,
+    calls: Vec<(Option<u128>, String, String, Vec<(EquipmentSlot, f32)>)>,
+}
+
+struct ArmorProbe(Arc<Mutex<Heard>>);
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for ArmorProbe {
+    fn armor_hurt(
+        &self,
+        _: &mut dyn mod_api::ServerHost,
+        event: &mut mod_api::ArmorHurtEvent<'_>,
+    ) -> mod_api::Flow {
+        let mut heard = self.0.lock().unwrap();
+        heard.calls.push((
+            event.player,
+            event.kind.to_string(),
+            event.source.damage_type.to_string(),
+            event.entries.iter().map(|e| (e.slot, e.damage)).collect(),
+        ));
+        if let Some(new_damage) = heard.new_damage {
+            for entry in event.entries.iter_mut() {
+                entry.new_damage = new_damage;
+            }
+        }
+        if heard.cancel {
+            mod_api::Flow::Cancel
+        } else {
+            mod_api::Flow::Continue
+        }
+    }
 }
 
 /// Without a canceled break the effects play; with no break applied the

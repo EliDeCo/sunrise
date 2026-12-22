@@ -1137,6 +1137,51 @@ impl ServerGame<'_> {
         broken
     }
 
+    /// The wear half of `getDamageAfterArmorAbsorb`: `doHurtEquipment` of `slots`,
+    /// unless `damage_type` is in `#bypasses_armor`.
+    pub fn living_hurt_armor(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        living: LivingRef,
+        damage_type: &str,
+        damage: f32,
+        slots: &[EquipmentSlot],
+    ) -> bool {
+        if !self.common.is_logical_server() {
+            return false;
+        }
+        let damage_types = &self.common.health_resources.damage;
+        let Some(type_id) = damage_types.id(damage_type) else {
+            return false;
+        };
+        let bypasses = damage_types.in_tag(type_id, "minecraft:bypasses_armor");
+        let source = sunrise_sim::health::HurtSource {
+            damage_type,
+            causing: 0,
+            direct: 0,
+            direct_type: None,
+            position: None,
+        };
+        match self.native_living_target(lp, living) {
+            Some(target @ (Target::Player | Target::Guest(_))) => self
+                .for_player(lp, target, |game, lp| {
+                    if !bypasses {
+                        let worn: Vec<usize> =
+                            slots.iter().copied().filter_map(armor_index).collect();
+                        game.hurt_equipment(lp, &source, damage, &worn);
+                    }
+                })
+                .is_some(),
+            Some(Target::Mob(id)) => {
+                if !bypasses {
+                    self.hurt_mob_equipment(lp, id, damage, &source, slots);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn damage_player_equipment(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,

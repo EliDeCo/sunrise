@@ -7916,13 +7916,7 @@ impl crate::game::ServerGame<'_> {
     }
     /// `LivingEntity.hurtArmor` -> `LivingEntity.doHurtEquipment`, from the hit
     /// `MobEvent::ArmorHurt` reported. Only `Horse` overrides `hurtArmor` for a
-    /// mob, and its override asks for the BODY slot alone, so the body piece is
-    /// the only one this wears: it loses `max(1, damage / 4)` durability,
-    /// Unbreaking applied, and at its maximum the slot empties and the break
-    /// event goes out (`LivingEntity.entityEventForEquipmentBreak`: 65 for the
-    /// body — 49 to 52 are the four armour slots, which only a player's own
-    /// pieces reach). A fire hit leaves a fire-resistant piece alone
-    /// (`ItemStack.canBeHurtBy`).
+    /// mob, and its override asks for the BODY slot alone.
     pub fn hurt_mob_armor(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -7930,91 +7924,95 @@ impl crate::game::ServerGame<'_> {
         damage: f32,
         source: &HurtSource<'_>,
     ) {
-        use sunrise_core::equipment_slot::EquipmentSlot;
-        if damage <= 0.0 {
+        self.hurt_mob_equipment(lp, id, damage, source, &[EquipmentSlot::Body]);
+    }
+    /// `LivingEntity.doHurtEquipment` of a mob's `slots`: each piece that wears loses
+    /// `max(1, damage / 4)` durability, Unbreaking applied, after one `armor_hurt` for all.
+    pub(in crate::game::server_side) fn hurt_mob_equipment(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+        damage: f32,
+        source: &HurtSource<'_>,
+        slots: &[EquipmentSlot],
+    ) {
+        let Some(amount) = crate::game::server_side::item_durability::wear_points(damage) else {
             return;
-        }
+        };
+        let Some(mob) = self.mob_object(lp, id) else {
+            return;
+        };
         let Some(at) = self
             .mob_and_base(lp, id)
             .map(|(_, _, b)| b.position().components())
         else {
             return;
         };
-        let amount = ((damage / 4.0) as u32).max(1);
-        let name = source.damage_type;
-        // A piece's maximum, or none when it may not lose durability at all.
-        // `doHurtEquipment` starts from the item's `equippable` component
-        // (`Equippable equippable = item.get(DataComponents.EQUIPPABLE)`), so a
-        // damageable item with no such component — a sword put in a horse's body
-        // slot by `/item replace` — never wears; `equip_damage_on_hurt` alone
-        // cannot say that, since it defaults to true when the component is absent.
-        let wearable = |me: &Self, stack: &ItemStack, name: &str| -> Option<u32> {
-            let info = me.res.items().get(&stack.item)?;
-            if info.equip_slot.is_none()
-                || !sunrise_sim::item_sync::damage_on_hurt(stack, info.equip_damage_on_hurt)
-                || info.max_damage == 0
-                || !sunrise_sim::stations::is_damageable(me.res.items(), stack)
-                || !me.stack_can_be_hurt_by(stack, name).unwrap_or(true)
-            {
-                return None;
+        let mut eligible: Vec<(EquipmentSlot, ItemStack, u32)> = Vec::new();
+        for &slot in slots {
+            if eligible.iter().any(|(listed, ..)| *listed == slot) {
+                continue;
             }
-            Some(info.max_damage)
-        };
-        let Some(body) = self
-            .mob_object(lp, id)
-            .and_then(|m| m.item_by_slot(EquipmentSlot::Body))
-        else {
-            return;
-        };
-        if wearable(self, &body, name).is_none() {
+            if let Some(stack) = mob.item_by_slot(slot)
+                && self.wears_when_hurt(&stack, source.damage_type)
+            {
+                eligible.push((slot, stack, amount));
+            }
+        }
+        if eligible.is_empty() {
             return;
         }
-        // ArmorHurtEvent for a mob's body armor.
-        let mut amount = amount;
-        if mod_api::__private::listened(mod_api::HookId::ArmorHurt)
-            && let Ok(body_snapshot) = body.try_into_api()
-        {
+        if mod_api::__private::listened(mod_api::HookId::ArmorHurt) {
             let kind = self
                 .mob_object(lp, id)
                 .map(sunrise_gameplay_common::game::native_hooks::mob_kind)
                 .unwrap_or_default();
-            let mut entries = vec![mod_api::ArmorHurt {
-                slot: EquipmentSlot::Body,
-                stack: body_snapshot,
-                damage: sunrise_gameplay_common::game::durability_damage(damage),
-                new_damage: sunrise_gameplay_common::game::durability_damage(damage),
-            }];
+            let worked_out = sunrise_gameplay_common::game::durability_damage(damage);
+            let mut entries: Vec<mod_api::ArmorHurt> = eligible
+                .iter()
+                .filter_map(|(slot, stack, _)| {
+                    Some(mod_api::ArmorHurt {
+                        slot: *slot,
+                        stack: stack.try_into_api().ok()?,
+                        damage: worked_out,
+                        new_damage: worked_out,
+                    })
+                })
+                .collect();
             let mut cancel = false;
             self.native_armor_hurt(lp, None, id, &kind, source, &mut entries, &mut cancel);
             if cancel {
                 return;
             }
-            amount =
-                sunrise_gameplay_common::game::answered_wear(&entries, EquipmentSlot::Body, amount);
-            if amount == 0 {
-                return;
+            for (slot, _, amount) in &mut eligible {
+                *amount = sunrise_gameplay_common::game::answered_wear(&entries, *slot, *amount);
             }
+        }
+        // Each break is applied before the next slot's hook and RNG draw.
+        for (slot, before, amount) in eligible {
+            let worn = |me: &Self, lp: &crate::game::server_side::ServerTurn| {
+                me.mob_object(lp, id)
+                    .and_then(|m| m.item_by_slot(slot))
+                    .as_ref()
+                    == Some(&before)
+            };
             // A mod may have swapped the piece: it is not worn by this hit.
-            if self
-                .mob_object(lp, id)
-                .and_then(|m| m.item_by_slot(EquipmentSlot::Body))
-                != Some(body.clone())
-            {
-                return;
+            if amount == 0 || !worn(self, lp) {
+                continue;
             }
-        }
-        let (updated, broken) = self.damage_living_stack(lp, &body, amount, id);
-        let Some(m) = self.mob_object_mut(lp, id) else {
-            return;
-        };
-        if m.item_by_slot(EquipmentSlot::Body).as_ref() != Some(&body) {
-            return;
-        }
-        m.set_equipment_stack(EquipmentSlot::Body as usize, updated);
-        if broken.is_some() {
-            // LivingEntity.onEquippedItemBroken through the level's broadcast.
-            let event = sunrise_sim::mobs::item_break::equipment_break_event(EquipmentSlot::Body);
-            self.lan_entity_event(lp, id as i32, event, at);
+            let (updated, broken) = self.damage_living_stack(lp, &before, amount, id);
+            if !worn(self, lp) {
+                continue;
+            }
+            let Some(m) = self.mob_object_mut(lp, id) else {
+                return;
+            };
+            m.set_equipment_stack(slot as usize, updated);
+            if broken.is_some() {
+                // The write above is unjournaled, so its break event is too.
+                let event = sunrise_sim::mobs::item_break::equipment_break_event(slot);
+                self.broadcast_event_by_id_immediate(lp, id as i32, at, event as u8);
+            }
         }
     }
     /// `Mob.convertTo(type, ConversionParams.single(...))`: a new mob of
@@ -10420,8 +10418,6 @@ use sunrise_gameplay_common::game::game_mode_common::GameModeCommonGameExt1 as _
 use sunrise_gameplay_common::game::held_items::HeldItemsGameExt1 as _;
 
 use sunrise_gameplay_common::game::item_use_stacks::ItemUseStacksGameExt1 as _;
-
-use sunrise_gameplay_common::game::native_components::NativeComponentsGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 

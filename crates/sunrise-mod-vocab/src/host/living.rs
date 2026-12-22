@@ -567,6 +567,25 @@ pub trait LivingBackendMut {
         amount: i32,
     ) -> Option<ItemStack>;
     /// Side: server.
+    /// Wears the armor in `slots` from a hit of `damage`, the amount before
+    /// armor absorbed any, of `damage_type` (an exact registered id), as
+    /// vanilla's `doHurtEquipment` does when `getDamageAfterArmorAbsorb`
+    /// reaches it. A `#minecraft:bypasses_armor` type wears nothing. Each `equippable`
+    /// piece with `damage_on_hurt` that is damageable and not immune to the
+    /// type loses `max(1, damage / 4)` durability, rounded down, Unbreaking
+    /// applied, and may break. `armor_hurt` hears the pieces once, before the
+    /// wear, and may change or cancel it. Nothing is hurt: call it for a hit
+    /// the entity took. Mobs wear any listed slot; a player only head, chest,
+    /// legs and feet, and nothing in creative. False for a client, an armor
+    /// stand, the dragon, a stale handle or an unregistered type.
+    fn living_hurt_armor(
+        &mut self,
+        living: LivingRef,
+        damage_type: &str,
+        damage: f32,
+        slots: &[EquipmentSlot],
+    ) -> bool;
+    /// Side: server.
     /// Throws `stack`, which the mod holds, from the eyes (`LivingEntity.drop`,
     /// `ServerPlayer.drop`), never through a slot: along the view with a
     /// main-hand swing, or with `throw_randomly` scattered with none, as a

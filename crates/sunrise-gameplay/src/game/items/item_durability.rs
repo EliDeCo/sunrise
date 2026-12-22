@@ -157,6 +157,27 @@ impl crate::game::ServerGame<'_> {
         self.hurt_equipment(lp, source, damage, &[0]);
     }
 
+    /// `doHurtEquipment`'s checks on a piece: `equippable` with `damage_on_hurt`,
+    /// damageable, and not immune to `damage_type` (`ItemStack.canBeHurtBy`).
+    pub(in crate::game::server_side) fn wears_when_hurt(
+        &self,
+        stack: &ItemStack,
+        damage_type: &str,
+    ) -> bool {
+        let items = world_items!(self);
+        let Some(info) = items.get(&stack.item) else {
+            return false;
+        };
+        stack.count > 0
+            && sunrise_sim::item_sync::equippable_slot(stack, items).is_some()
+            && sunrise_sim::item_sync::damage_on_hurt(stack, info.equip_damage_on_hurt)
+            && sunrise_sim::stations::is_damageable(items, stack)
+            && sunrise_sim::stations::max_damage(items, stack) > 0
+            && self
+                .stack_can_be_hurt_by(stack, damage_type)
+                .unwrap_or(true)
+    }
+
     /// `LivingEntity.doHurtEquipment` of the `slots` of `armor`: each worn piece that
     /// wears when its wearer is hurt loses max(1, damage / 4) durability, except
     /// to a fire source when the piece resists fire (`ItemStack.canBeHurtBy`).
@@ -167,45 +188,15 @@ impl crate::game::ServerGame<'_> {
         damage: f32,
         slots: &[usize],
     ) {
-        if damage <= 0.0 {
+        let Some(amount) = wear_points(damage) else {
             return;
-        }
-        let amount = if damage.is_nan() {
-            0
-        } else {
-            (damage / 4.0).max(1.0) as i32
         };
-        if amount <= 0 {
-            return;
-        }
-        let amount = amount as u32;
         let name = source.damage_type;
         // The pieces that may wear (`doHurtEquipment`'s checks).
         let mut eligible: [Option<ItemStack>; 4] = std::array::from_fn(|i| {
-            let stack = lp.common.pl.armor[i]
+            lp.common.pl.armor[i]
                 .clone()
-                .filter(|_| slots.contains(&i))?;
-            let info = world_items!(self).get(&stack.item)?;
-            let component = |id| stack.data().and_then(|data| data.other(id));
-            // ItemStack.isDamageableItem: component removal and
-            // unbreakable are checked before enchantment RNG or hooks.
-            if stack.count == 0
-                || !sunrise_sim::item_sync::damage_on_hurt(&stack, info.equip_damage_on_hurt)
-                || component("minecraft:unbreakable").is_some()
-                || component("!minecraft:max_damage").is_some()
-                || component("!minecraft:damage").is_some()
-                || !self.stack_can_be_hurt_by(&stack, name).unwrap_or(true)
-            {
-                return None;
-            }
-            let max = match component("minecraft:max_damage") {
-                Some(sunrise_core::nbt::Tag::Int(value)) => u32::try_from(*value).ok()?,
-                _ => info.max_damage,
-            };
-            if max == 0 {
-                return None;
-            }
-            Some(stack)
+                .filter(|stack| slots.contains(&i) && self.wears_when_hurt(stack, name))
         });
         // No equipment can wear: there is no armor damage event to dispatch.
         if eligible.iter().all(Option::is_none) {
@@ -365,3 +356,11 @@ use sunrise_gameplay_common::game::held_items::HeldItemsGameExt1 as _;
 use sunrise_gameplay_common::game::item_use_stacks::ItemUseStacksGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_components::NativeComponentsGameExt1 as _;
+
+/// `doHurtEquipment`'s `(int) max(1, damage / 4)`, or None where it wears nothing.
+pub(in crate::game::server_side) fn wear_points(damage: f32) -> Option<u32> {
+    if damage <= 0.0 || damage.is_nan() {
+        return None;
+    }
+    Some(sunrise_gameplay_common::game::durability_damage(damage) as u32)
+}
