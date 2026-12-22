@@ -140,6 +140,7 @@ pub mod signal_access;
 mod signals;
 mod speleothem;
 mod survive;
+mod switches;
 mod tick;
 mod timeline;
 mod update;

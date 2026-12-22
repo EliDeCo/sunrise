@@ -265,6 +265,30 @@ pub trait LevelBlocksBackendMut {
         flags: BlockUpdateFlags,
     ) -> Result<bool, LevelWriteError>;
     /// Side: server.
+    /// Press the button at `pos` as a use does (`ButtonBlock.press`): it powers, updates its
+    /// neighbours, schedules its release, sounds and raises `block_activate` with `actor` as the
+    /// source. No player is needed and no reach, sight or game rule is checked. `Ok(false)`,
+    /// with nothing done, for another block, a button already pressed, an unloaded,
+    /// out-of-height or carrier-fenced position, or an `actor` not live in that level.
+    /// Stale/unavailable levels return typed errors. Irrevocable: runs at once; refused with
+    /// `Unsettled` while an open transaction holds state it could touch.
+    fn level_press_button(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        actor: Option<EntityRef>,
+    ) -> Result<bool, LevelWriteError>;
+    /// Side: server.
+    /// Pull the lever at `pos` as a use does (`LeverBlock.pull`): it toggles, updates its
+    /// neighbours, clicks and raises `block_activate` or `block_deactivate` with `actor` as the
+    /// source. Returns as [`LevelRef::press_button`].
+    fn level_pull_lever(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        actor: Option<EntityRef>,
+    ) -> Result<bool, LevelWriteError>;
+    /// Side: server.
     /// The state `state` takes at `pos` once it is fitted to the blocks around it
     /// (`Block.updateFromNeighbourShapes`): a fence gets its connections, a stair its corner, a
     /// water-logged block its fluid tick. Nothing is written, so a state placed by code is

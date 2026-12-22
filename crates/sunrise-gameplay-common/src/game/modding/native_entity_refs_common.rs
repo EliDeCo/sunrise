@@ -418,6 +418,58 @@ pub trait NativeEntityRefsCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         }
     }
 
+    /// `LevelRef::visit_state_collision`: the collision boxes a proposed state has at `pos` for `context`.
+    fn level_visit_state_collision(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        level: LevelRef,
+        state: sunrise_world::registry::BlockStateId,
+        pos: [i32; 3],
+        context: CollisionContext,
+        visit: &mut dyn FnMut([f64; 6]) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, LevelReadError> {
+        use sunrise_level::collisions::{PowderSnowSubject, SceneCollisions};
+        use sunrise_world::collision_context::CollisionContext as ShapeContext;
+        let world = if self.is_logical_server() {
+            self.native_level_world_result(lp, level)?
+        } else {
+            self.side_client_view_world_result(lp, level)?
+        };
+        let [x, y, z] = pos;
+        if !world.loaded(x, z) || !world.shape.contains_y(y) {
+            return Err(LevelReadError::Unavailable);
+        }
+        let shape_for = |context: ShapeContext<'_>, subject: Option<PowderSnowSubject<'_>>| {
+            let mut scene = SceneCollisions {
+                world,
+                binding: self.collision,
+                subject,
+            };
+            self.collision
+                .collision_shape_with_context(
+                    &mut scene,
+                    state,
+                    sunrise_core::position::BlockPos::new(x, y, z),
+                    &context,
+                )
+                .map_err(|_| LevelReadError::Unavailable)
+        };
+        let shape = match context {
+            CollisionContext::Empty => shape_for(ShapeContext::empty(false), None)?,
+            CollisionContext::Entity(entity) => self
+                .with_clip_entity(lp, entity, shape_for)
+                .ok_or(LevelReadError::Stale)??,
+            _ => return Err(LevelReadError::Unavailable),
+        };
+        for bounds in shape.boxes() {
+            let (min, max) = (bounds.min_position(), bounds.max_position());
+            if visit([min.x, min.y, min.z, max.x, max.y, max.z]).is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
     /// Hand `f` the collision context and powder-snow facts of the entity a handle names.
     fn with_clip_entity<R>(
         &self,

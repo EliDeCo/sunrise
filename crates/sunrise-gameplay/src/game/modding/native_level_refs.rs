@@ -1125,6 +1125,103 @@ impl<'g> ServerGame<'g> {
             b.scheduled_fluid_tick(level, ticks, at)
         })
     }
+    /// `LevelRef::press_button`; see `Behaviours::press_button`.
+    pub(in crate::game) fn level_press_button(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        level: LevelRef,
+        pos: [i32; 3],
+        actor: Option<mod_api::EntityRef>,
+    ) -> Result<bool, mod_api::LevelWriteError> {
+        self.native_use_switch(lp, level, pos, actor, |b, level, ticks, at, by| {
+            b.press_button(level, ticks, at, by)
+        })
+    }
+    /// `LevelRef::pull_lever`; see `Behaviours::pull_lever`.
+    pub(in crate::game) fn level_pull_lever(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        level: LevelRef,
+        pos: [i32; 3],
+        actor: Option<mod_api::EntityRef>,
+    ) -> Result<bool, mod_api::LevelWriteError> {
+        self.native_use_switch(lp, level, pos, actor, |b, level, ticks, at, by| {
+            b.pull_lever(level, ticks, at, by)
+        })
+    }
+    /// Runs a button or lever use in the handle's level with `actor` as its game event source.
+    fn native_use_switch(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        level: LevelRef,
+        pos: [i32; 3],
+        actor: Option<mod_api::EntityRef>,
+        use_switch: fn(
+            &sunrise_world::level::Behaviours,
+            &mut sunrise_gameplay_common::game::GameLevel<'_>,
+            &mut sunrise_world::level::Ticks,
+            sunrise_core::position::BlockPos,
+            mod_api::GameEventContext,
+        ) -> bool,
+    ) -> Result<bool, mod_api::LevelWriteError> {
+        self.in_handle_level(
+            lp,
+            level,
+            mod_api::LevelWriteError::Unavailable,
+            mod_api::LevelWriteError::Stale,
+            |game, lp| {
+                if !game.native_level_write_position(lp, level, pos)?
+                    || actor.is_some_and(|actor| !game.native_entity_here(lp, actor))
+                {
+                    return Ok(false);
+                }
+                if game.common.transactions.overlaps(lp.common.lv.dim()) {
+                    return Err(mod_api::LevelWriteError::Unsettled);
+                }
+                let by = mod_api::GameEventContext {
+                    source_entity: actor,
+                    affected_state: None,
+                };
+                let mut used = false;
+                game.while_suspended(lp, |game, lp| {
+                    used = game.with_level(lp, |b, level, ticks| {
+                        use_switch(b, level, ticks, block_pos(pos), by)
+                    });
+                    let _ = game.server_process_level_events(lp);
+                });
+                Ok(used)
+            },
+        )
+    }
+    /// `LevelRef::switch_would_power`; see `Behaviours::powered_after_use`.
+    pub(in crate::game) fn level_switch_would_power(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        level: LevelRef,
+        switch: [i32; 3],
+        target: [i32; 3],
+    ) -> Result<bool, LevelReadError> {
+        let parts = self.handle_parts(lp, level)?;
+        let world = &parts.common.world;
+        if [switch, target]
+            .iter()
+            .any(|&[x, y, z]| !world.loaded(x, z) || !world.shape.contains_y(y))
+        {
+            return Err(LevelReadError::Unavailable);
+        }
+        let view = ReadLevel::new(lp, self, level, world);
+        Ok(self
+            .common
+            .res
+            .behaviours()
+            .powered_after_use(
+                &view,
+                &parts.common.block_ticks,
+                block_pos(switch),
+                block_pos(target),
+            )
+            .unwrap_or(false))
+    }
     /// Runs `tick` in the handle's level, entered when it is parked, with every open frame suspended; false when a frame overlaps it.
     fn native_irrevocable_tick<R>(
         &mut self,
