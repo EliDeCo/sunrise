@@ -1,6 +1,6 @@
 //! The client's open use prediction (`BlockStatePredictionHandler.startPredicting`) and mods' writes in it.
 use crate::game::ClientGame;
-use mod_api::{BlockUpdateFlags, Hand};
+use mod_api::{BlockUpdateFlags, Compound, Hand};
 use sunrise_core::position::BlockPos;
 use sunrise_gameplay_common::game::cake_eligibility::CakeEligibilityGameExt1 as _;
 use sunrise_gameplay_common::game::commands_common::Slot;
@@ -120,6 +120,40 @@ impl ClientGame<'_> {
             open.wrote_click = true;
         }
         self.predict_blocks(lp, &changes, open.sequence);
+        true
+    }
+
+    /// A block acknowledgement only reconciles state. A resident entity keeps
+    /// these fields until another local write or a server data update changes them.
+    pub fn predict_set_block_entity_data(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: [i32; 3],
+        data: &Compound,
+    ) -> bool {
+        use sunrise_core::nbt::Tag;
+        use sunrise_gameplay_common::game::native_block_entity_read::mod_payload;
+        use sunrise_level::containers::BlockEntity;
+
+        let [x, y, z] = pos;
+        if self.use_prediction().is_none() || !lp.common.lv.world.is_loaded_at(x, y, z) {
+            return false;
+        }
+        let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get_mut(&(x, y, z))
+        else {
+            return false;
+        };
+        let tag = Tag::Compound(mod_payload(data.clone()));
+        if sunrise_game_data::nbt_path::too_deep(&tag, 0) {
+            return false;
+        }
+        let Tag::Compound(data) = tag else {
+            unreachable!()
+        };
+        if entity.nbt == data {
+            return false;
+        }
+        entity.nbt = data;
         true
     }
 

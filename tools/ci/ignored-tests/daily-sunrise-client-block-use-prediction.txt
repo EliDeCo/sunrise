@@ -13,3 +13,11 @@ sunrise-client cut_layout::game::remote::block_entity_data_tests::a_data_update_
 sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::the_items_predicted_in_a_creative_use_are_no_creative_edits lib daily resources
 sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::an_item_a_listener_put_in_the_hand_waits_out_its_cooldown lib daily resources
 sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::a_block_entity_the_server_made_authoritative_gets_its_data_at_the_ack lib daily resources
+sunrise-client cut_layout::game::remote::block_entity_data_tests::prediction::predicted_entity_data_shows_at_once_on_the_same_entity lib daily resources
+sunrise-client cut_layout::game::remote::block_entity_data_tests::prediction::server_data_in_a_prediction_merges_at_once_and_stays_after_the_accepted_ack lib daily resources
+sunrise-client cut_layout::game::remote::block_entity_data_tests::prediction::predicted_entity_data_survives_an_ack_without_a_server_update lib daily resources
+sunrise-client cut_layout::game::remote::block_entity_data_tests::prediction::overlapping_uses_keep_the_newest_write_through_both_acks lib daily resources
+sunrise-client cut_layout::game::remote::block_entity_data_tests::prediction::several_packets_in_one_prediction_merge_in_order_at_once_and_stay_after_the_ack lib daily resources
+sunrise-client cut_layout::game::remote::block_entity_data_tests::prediction::entity_data_is_refused_outside_a_use_and_at_unloaded_absent_or_vanilla_cells lib daily resources
+sunrise-client cut_layout::game::remote::block_entity_data_tests::prediction::predicted_entity_data_strips_engine_keys_preserves_shapes_and_refuses_too_deep lib daily resources
+sunrise-client cut_layout::game::remote::block_entity_data_tests::prediction::displacing_and_restoring_a_block_restores_the_retained_entity_at_ack lib daily resources

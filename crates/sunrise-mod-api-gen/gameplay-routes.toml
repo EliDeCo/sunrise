@@ -3659,6 +3659,7 @@ client = [
     "ScreensClientHost::set_screen_slot",
     "ScreensClientHost::sign_editor",
     "UsePredictionClientHost::predict_set_block",
+    "UsePredictionClientHost::predict_set_block_entity_data",
     "UsePredictionClientHost::predict_set_inventory_slot",
 ]
 server = [
