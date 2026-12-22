@@ -457,7 +457,7 @@ impl<'a> LootItems for ItemCaps<'a> {
             "item" => Some(self.items.item_in_tag(&tag, &id)),
             "enchantment" => Some(self.items.enchantments.in_tag(&tag, &id)),
             bare @ ("block" | "fluid" | "entity_type" | "worldgen/biome" | "worldgen/structure"
-            | "potion" | "damage_type" | "world_clock") => {
+            | "potion" | "damage_type" | "world_clock" | "instrument") => {
                 Some(LootTags::contains(self.items, bare, &tag, &id))
             }
             _ => None,

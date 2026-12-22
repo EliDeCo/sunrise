@@ -81,6 +81,7 @@ fn items_tag_registry(registry: &Identifier) -> Option<TagRegistry> {
         "minecraft:entity_type" => TagRegistry::EntityType,
         "minecraft:worldgen/biome" => TagRegistry::Biome,
         "minecraft:enchantment" => TagRegistry::Enchantment,
+        "minecraft:instrument" => TagRegistry::Instrument,
         "minecraft:worldgen/structure" => TagRegistry::Structure,
         "minecraft:potion" => TagRegistry::Potion,
         "minecraft:damage_type" => TagRegistry::DamageType,
@@ -91,8 +92,9 @@ fn items_tag_registry(registry: &Identifier) -> Option<TagRegistry> {
 
 /// Read a tag's member identifiers from the loaded `Items` tag tables for a known built-in
 /// registry (`minecraft:item`, `minecraft:block`, `minecraft:fluid`, `minecraft:entity_type`,
-/// `minecraft:worldgen/biome`, `minecraft:enchantment`, `minecraft:worldgen/structure`,
-/// `minecraft:potion`, `minecraft:damage_type`, `minecraft:world_clock`).
+/// `minecraft:worldgen/biome`, `minecraft:enchantment`, `minecraft:instrument`,
+/// `minecraft:worldgen/structure`, `minecraft:potion`, `minecraft:damage_type`,
+/// `minecraft:world_clock`).
 pub fn registry_tag_from_items(
     items: Option<&Items>,
     registry: &Identifier,
@@ -942,6 +944,30 @@ mod tests {
             TagView(Some(&table)).blocks(tag),
             TagMembers::Unavailable,
             "no partial member list on unresolved block mapping"
+        );
+    }
+
+    #[test]
+    fn mods_read_instrument_tags_from_the_engine_tables() {
+        let id = |name| Identifier::parse(name).unwrap();
+        let mut table = Items::empty();
+        table.set_tags(
+            TagRegistry::Instrument,
+            [(
+                "minecraft:goat_horns".into(),
+                vec!["minecraft:ponder_goat_horn".into()],
+            )]
+            .into(),
+        );
+        let view = TagView(Some(&table));
+        let registry = id("minecraft:instrument");
+        assert_eq!(
+            view.registry_tag(&registry, &id("minecraft:goat_horns")),
+            TagMembers::Members(vec![id("minecraft:ponder_goat_horn")])
+        );
+        assert_eq!(
+            view.registry_tag_names(&registry),
+            Some(vec![id("minecraft:goat_horns")])
         );
     }
 

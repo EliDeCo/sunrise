@@ -14,13 +14,14 @@ use sunrise_protocol::{
 use sunrise_world::rows::RowRegistry;
 
 /// The registries whose tags the tag helpers read.
-pub(in crate::game) const READ_REGISTRIES: [(&str, TagRegistry); 9] = [
+pub(in crate::game) const READ_REGISTRIES: [(&str, TagRegistry); 10] = [
     ("minecraft:block", TagRegistry::Block),
     ("minecraft:item", TagRegistry::Item),
     ("minecraft:fluid", TagRegistry::Fluid),
     ("minecraft:entity_type", TagRegistry::EntityType),
     ("minecraft:worldgen/biome", TagRegistry::Biome),
     ("minecraft:enchantment", TagRegistry::Enchantment),
+    ("minecraft:instrument", TagRegistry::Instrument),
     ("minecraft:worldgen/structure", TagRegistry::Structure),
     ("minecraft:potion", TagRegistry::Potion),
     ("minecraft:world_clock", TagRegistry::WorldClock),

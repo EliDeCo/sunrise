@@ -11,6 +11,7 @@ impl sunrise_world::loot::LootTags for Items {
             "entity_type" => TagRegistry::EntityType,
             "worldgen/biome" => TagRegistry::Biome,
             "enchantment" => TagRegistry::Enchantment,
+            "instrument" => TagRegistry::Instrument,
             "worldgen/structure" => TagRegistry::Structure,
             "potion" => TagRegistry::Potion,
             "damage_type" => TagRegistry::DamageType,
@@ -88,6 +89,29 @@ mod tests {
             (TagRegistry::Item, "item", "minecraft:stick"),
             (TagRegistry::Block, "block", "minecraft:stone"),
             (TagRegistry::Fluid, "fluid", "minecraft:water"),
+            (TagRegistry::Biome, "worldgen/biome", "minecraft:plains"),
+            (
+                TagRegistry::Enchantment,
+                "enchantment",
+                "minecraft:unbreaking",
+            ),
+            (
+                TagRegistry::Instrument,
+                "instrument",
+                "minecraft:ponder_goat_horn",
+            ),
+            (
+                TagRegistry::Structure,
+                "worldgen/structure",
+                "minecraft:pillager_outpost",
+            ),
+            (TagRegistry::Potion, "potion", "minecraft:water"),
+            (TagRegistry::DamageType, "damage_type", "minecraft:arrow"),
+            (
+                TagRegistry::WorldClock,
+                "world_clock",
+                "minecraft:overworld",
+            ),
         ] {
             items.set_tags(
                 kind,

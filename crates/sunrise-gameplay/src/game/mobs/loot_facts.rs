@@ -72,6 +72,7 @@ struct LoadedRegistries {
     snapshot: Arc<Registries>,
     enchantments: Arc<Enchantments>,
     instruments: FxHashSet<String>,      // LOOKUP
+    instrument_tags: FxHashSet<String>,  // LOOKUP
     structure_tags: FxHashSet<String>,   // LOOKUP
     potion_tags: FxHashSet<String>,      // LOOKUP
     world_clock_tags: FxHashSet<String>, // LOOKUP
@@ -83,6 +84,7 @@ impl LoadedRegistries {
             snapshot: Arc::clone(&items.component_registry),
             enchantments: Arc::clone(&items.enchantments),
             instruments: items.instruments.keys().cloned().collect(), // ORDER-FREE: membership set only
+            instrument_tags: items.instrument_tag_order.keys().cloned().collect(),
             structure_tags: items.structure_tag_order.keys().cloned().collect(),
             potion_tags: items.potion_tag_order.keys().cloned().collect(),
             world_clock_tags: items.world_clock_tag_order.keys().cloned().collect(),
@@ -114,6 +116,7 @@ impl LoadedRegistries {
         let tag = tag.as_str();
         match registry {
             RegistryKind::Enchantment => self.enchantments.tags.contains_key(tag),
+            RegistryKind::Instrument => self.instrument_tags.contains(tag),
             RegistryKind::Structure => self.structure_tags.contains(tag),
             RegistryKind::Potion => self.potion_tags.contains(tag),
             RegistryKind::WorldClock => self.world_clock_tags.contains(tag),
@@ -1948,6 +1951,19 @@ mod tests {
     }
 
     /// A roll reads the saved NBT of its subject: `nbt`, `copy_name` and `copy_custom_data` of a mob, and `nbt` of the player.
+    #[test]
+    fn instrument_tags_come_from_the_loaded_items() {
+        let mut items = Items::empty();
+        items.set_tags(
+            sunrise_items::items::TagRegistry::Instrument,
+            [("demo:horns".to_owned(), Vec::new())].into(),
+        );
+        let registries = LoadedRegistries::of(&items);
+        let id = |name| Identifier::parse(name).unwrap();
+        assert!(registries.has_tag(RegistryKind::Instrument, &id("demo:horns")));
+        assert!(!registries.has_tag(RegistryKind::Instrument, &id("demo:missing")));
+    }
+
     #[test]
     #[ignore = "daily"]
     fn a_roll_reads_the_saved_nbt_of_entity_and_player_subjects() {
