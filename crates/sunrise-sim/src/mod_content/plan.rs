@@ -1762,7 +1762,7 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    /// Append mod creative tabs and leave mod search `lines` empty for runtime language resolution.
+    /// Append the mod creative tabs; as in Java, Search holds only what the tabs hold.
     fn creative_tabs(&self, doc: &mut J) -> Result<()> {
         let Some(J::Arr(tabs)) = doc.at("tabs") else {
             return Err("no tabs".into());
@@ -1770,9 +1770,6 @@ impl<'a> Plan<'a> {
         let stack = |id: &str| J::Str(format!("{{count:1,id:\"{id}\"}}"));
         // Blocks' items are among `items` already.
         let new: Vec<&str> = self.items.iter().map(|i| i.rename.to.as_str()).collect();
-        let search = tabs
-            .iter()
-            .position(|t| matches!(t.get("type"), Some(J::Str(k)) if k == "SEARCH"));
         let known = |id: &str| new.contains(&id) || self.vanilla_items.contains(id);
         for (i, tab) in self.tabs.iter().enumerate() {
             let slot = i % 10;
@@ -1804,17 +1801,6 @@ impl<'a> Plan<'a> {
                 ),
             );
             tabs.push(row);
-        }
-        if let Some(search) = search
-            && let Some(J::Arr(metadata)) = tabs[search].get_mut("search_metadata")
-        {
-            metadata.extend(new.into_iter().map(|id| {
-                J::Obj(vec![
-                    ("stack".into(), stack(id)),
-                    ("lines".into(), J::Arr(Vec::new())),
-                    ("ungrouped".into(), J::Bool(true)),
-                ])
-            }));
         }
         Ok(())
     }

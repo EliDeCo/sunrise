@@ -100,8 +100,6 @@ pub struct Creative {
     headers: Vec<Tab>,
     /// Prepared search presentation only, keyed by item and exact components.
     metadata: FxHashMap<(Arc<str>, Option<sunrise_core::nbt::Tag>), SearchEntry>, // LOOKUP
-    /// Non-tabbed content items still live at the search UI's tail.
-    ungrouped: Vec<ItemStack>,
     /// World item tags, inverted for search and Polytone presentation.
     item_tags: Option<FxHashMap<String, Vec<(String, String)>>>, // LOOKUP
     contents: Option<Arc<[Arc<TabContents>]>>,
@@ -135,7 +133,6 @@ impl Creative {
             catalog: Arc::clone(&self.catalog),
             headers: self.headers.clone(),
             metadata: self.metadata.clone(),
-            ungrouped: self.ungrouped.clone(),
             item_tags: self.item_tags.clone(),
             contents: self.contents.clone(),
             shown: Mutex::new(None),
@@ -146,19 +143,6 @@ impl Creative {
 }
 pub use crate::menu::{DisplayClick, click_display, slot_locked};
 pub use sunrise_sim::item_names::{Names, live_holders};
-
-fn append_unique(items: &mut Vec<ItemStack>, added: &[ItemStack]) {
-    for stack in added {
-        if stack.count > 0
-            && stack.item.as_ref() != "minecraft:air"
-            && !items
-                .iter()
-                .any(|item| item.same_item_same_components(stack))
-        {
-            items.push(stack.clone());
-        }
-    }
-}
 
 /// A text component's text, its colour (a name, or `#rrggbb`) and whether the
 /// text is a `translate` key, to be resolved when drawn.
@@ -298,7 +282,6 @@ impl Creative {
         let catalog = Arc::new(Catalog::parse(raw)?);
         let mut headers = Vec::new();
         let mut metadata = FxHashMap::default(); // LOOKUP
-        let mut ungrouped = Vec::new();
         for (tab, recipe) in raw["tabs"]
             .as_array()
             .into_iter()
@@ -327,9 +310,6 @@ impl Creative {
                             tags: strings("tags").map(|tag| split_id(&tag)).collect(),
                         },
                     );
-                    if row["ungrouped"] == true {
-                        ungrouped.push(stack);
-                    }
                 }
             }
             let icon = tab["icon"]
@@ -373,7 +353,6 @@ impl Creative {
             catalog,
             headers,
             metadata,
-            ungrouped,
             item_tags: None,
             contents: None,
             shown: Mutex::new(None),
@@ -398,7 +377,7 @@ impl Creative {
                 tab.items.clone_from(&contents[i].display);
             }
             if tab.search {
-                search = self.with_ungrouped(&tab.items);
+                search.clone_from(&tab.items);
             }
             self.apply_pack(&mut tab);
             if self.contents.is_none() || recipe.kind != Kind::Category || !tab.items.is_empty() {
@@ -412,17 +391,11 @@ impl Creative {
         self.index_search();
     }
 
-    /// Vanilla's creative order of `contents`, ungrouped items last: a stack's own place in the
+    /// Vanilla's creative order of `contents`: a stack's own place in the
     /// search tab, else its item's first. The built-in sorter ranks by it, and the platform reads it.
     pub fn stock_order(&self, contents: &[Arc<TabContents>]) -> CreativeOrder {
-        let stacks = self.with_ungrouped(self.catalog.search_display(contents));
+        let stacks = self.catalog.search_display(contents);
         CreativeOrder::new(stacks.iter().map(|s| (s.item.as_ref(), s.merge_kind())))
-    }
-
-    fn with_ungrouped(&self, search: &[ItemStack]) -> Vec<ItemStack> {
-        let mut order = search.to_vec();
-        append_unique(&mut order, &self.ungrouped);
-        order
     }
 
     pub fn built_contents(&self) -> Option<&[Arc<TabContents>]> {
@@ -1857,6 +1830,19 @@ mod tests {
         c.tabs.iter().map(|t| t.id.as_str()).collect()
     }
 
+    fn append_unique(items: &mut Vec<ItemStack>, added: &[ItemStack]) {
+        for stack in added {
+            if stack.count > 0
+                && stack.item.as_ref() != "minecraft:air"
+                && !items
+                    .iter()
+                    .any(|item| item.same_item_same_components(stack))
+            {
+                items.push(stack.clone());
+            }
+        }
+    }
+
     fn publish_with(
         c: &mut Creative,
         permissions: bool,
@@ -2230,10 +2216,10 @@ mod tests {
         let names = Names::load(&overlay);
         assert_eq!(names.item("example:ruby"), "Overridden Ruby");
         let stack = r#"{count:1,id:"example:ruby"}"#;
-        let c = fixture(serde_json::json!([{
-            "id": "minecraft:search", "title": "Search Items", "type": "SEARCH", "build": [],
-            "search_metadata": [{"stack": stack, "lines": [], "ungrouped": true}],
-        }]));
+        let c = fixture(serde_json::json!([
+            {"id": "minecraft:ingredients", "title": "Ingredients", "type": "CATEGORY", "build": [row(stack)]},
+            {"id": "minecraft:search", "title": "Search Items", "type": "SEARCH", "build": []},
+        ]));
         let language = lang::Language::load(&[&overlay], lang::DEFAULT);
         lang::scoped(language, || {
             assert_eq!(c.search_results("overridden", &names), [0]);
@@ -2241,7 +2227,61 @@ mod tests {
         });
     }
 
-    /// Generated mod search rows use a higher-priority pack's English name through `packs::resources`.
+    /// Java's `CreativeModeTabs.SEARCH` holds only the other tabs' stacks, mod items included.
+    #[test]
+    fn mod_item_on_no_creative_tab_is_not_in_search() {
+        use crate::mod_content::test_fixtures::{block_base, build_fixture, folder_mod, manifest};
+        use std::fs;
+
+        let (base, _) = block_base("creative-search-tabless", &[]);
+        let scratch = base.parent().unwrap().to_path_buf();
+        fs::write(
+            base.join("creative-inventory.json"),
+            r#"{"schema":4,"item_features":{},"potion_features":{},"tabs":[{"id":"minecraft:ingredients","title":"Ingredients","type":"CATEGORY","build":[]},{"id":"minecraft:search","title":"Search Items","type":"SEARCH","build":[],"search_metadata":[]}]}"#,
+        )
+        .unwrap();
+        let item = r#"{"template":"minecraft:test"}"#;
+        let m = folder_mod(
+            &scratch.join("example"),
+            &[
+                ("sunrise-mod.toml", &manifest("example", "")),
+                ("data/example/sunrise/item/ruby.json", item),
+                ("data/example/sunrise/item/topaz.json", item),
+                ("data/example/sunrise/item/slag.json", item),
+                (
+                    "data/example/sunrise/creative_tab/gems.json",
+                    r#"{"title":"Gems","icon":"example:ruby","items":["example:ruby"]}"#,
+                ),
+            ],
+        );
+        let out = scratch.join("out");
+        build_fixture(&base, &scratch.join("jars"), &[m], &out).unwrap();
+        let doc: Value =
+            serde_json::from_slice(&fs::read(out.join("creative-inventory.json")).unwrap())
+                .unwrap();
+        let mut c = fixture(doc["tabs"].clone());
+        let names = Names::default();
+        assert_eq!(ids(c.search_items()), ["example:ruby"]);
+
+        // `topaz` joins a vanilla tab the way `build_creative_mode_tab_contents` adds it.
+        publish_with(&mut c, false, &names, |tab, _| {
+            if tab == "minecraft:ingredients" {
+                vec![ItemStack::new("example:topaz", 1)]
+            } else {
+                Vec::new()
+            }
+        });
+        assert_eq!(ids(c.search_items()), ["example:topaz", "example:ruby"]);
+        let lists = c.built_contents().unwrap();
+        let slag = ItemStack::new("example:slag", 1);
+        assert_eq!(
+            c.stock_order(lists).of("example:slag", slag.merge_kind()),
+            None
+        );
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    /// A generated catalog's mod item is found by a higher-priority pack's English name.
     #[test]
     fn pack_overriding_mod_english_name_wins_in_generated_creative_search() {
         use crate::mod_content::test_fixtures::{block_base, build_fixture, folder_mod, manifest};
@@ -2268,6 +2308,10 @@ mod tests {
                 (
                     "assets/example/lang/en_us.json",
                     r#"{"item.example.ruby":"Mod Ruby"}"#,
+                ),
+                (
+                    "data/example/sunrise/creative_tab/gems.json",
+                    r#"{"title":"Gems","icon":"example:ruby","items":["example:ruby"]}"#,
                 ),
             ],
         );

@@ -562,7 +562,7 @@ fills them from the data it loaded, and nothing in them is per feature.
 fn creative_order(stack: &containers::Stack) -> Option<usize>;  // its place in vanilla's creative order
 ```
 
-- This is the stock order, the one the built-in sorter ranks by (the search tab's stacks, then the ungrouped items),
+- This is the stock order, the one the built-in sorter ranks by (the search tab's stacks),
   not the search tab as mods and permissions change it. The place of the same stack (same item and components,
   by `Stack::kind`), else its item's first place; `None` for an item the creative tabs don't show, or before the
   game has built them.
