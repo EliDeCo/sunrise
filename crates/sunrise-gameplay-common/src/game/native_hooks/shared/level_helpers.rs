@@ -180,11 +180,51 @@ impl GameLevel<'_> {
             return block_entity_for_block(self.registry, self.facts, name, nbt?);
         }
         let mut entity = self.new_block_entity(name)?;
+        if let BlockEntity::Sign(sign) = &mut entity
+            && !name.starts_with("minecraft:")
+        {
+            let mut answer = None;
+            self.native_sign_default_text(state, &mut answer);
+            if let Some(text) = answer {
+                apply_sign_default_text(sign, &text);
+            }
+        }
         // `TestBlockEntity` and `StructureBlockEntity` take `mode` from the initial block state.
         if let Some(mode) = placed.properties.get("mode") {
             entity.take_state_mode(mode);
         }
         Some(entity)
+    }
+
+    /// Fills any missing or unreadable side of a loaded content sign from its
+    /// `sign_default_text` hook, keeping the block's declared defaults when the hook returns `None`.
+    pub fn apply_sign_defaults_for_missing_sides(
+        &self,
+        state: BlockStateId,
+        sign: &mut sunrise_level::signs_data::SignData,
+        tag: &Tag,
+    ) {
+        let Some(placed) = self.registry.state(state) else {
+            return;
+        };
+        if placed.name.starts_with("minecraft:") {
+            return;
+        }
+        let front_missing = !sunrise_level::signs_data::SignData::side_readable(tag, "front_text");
+        let back_missing = !sunrise_level::signs_data::SignData::side_readable(tag, "back_text");
+        if !front_missing && !back_missing {
+            return;
+        }
+        let mut answer = None;
+        self.native_sign_default_text(state, &mut answer);
+        if let Some(text) = answer {
+            if front_missing {
+                apply_sign_side_default(&mut sign.front, &text.front);
+            }
+            if back_missing {
+                apply_sign_side_default(&mut sign.back, &text.back);
+            }
+        }
     }
     /// Replaces the block at `pos` with `state` through `Level.setBlock`, as
     /// `Game::native_set_block` does for the Host, from a hook that gets the
@@ -452,6 +492,41 @@ pub fn block_entity_for_block(
     BlockEntity::for_block(name)
 }
 
+/// Applies one side of a mod's `sign_default_text` answer; an unknown colour keeps the existing side.
+fn apply_sign_side_default(
+    side: &mut sunrise_level::signs_data::SignText,
+    answer: &mod_api::SignSideDefault,
+) {
+    let Some(color) = sunrise_level::signs_data::DYE_TEXT
+        .iter()
+        .position(|(name, _)| *name == answer.color)
+    else {
+        return;
+    };
+    side.color = color as u8;
+    side.glowing = answer.glowing;
+    side.click = Default::default();
+    side.saved = Default::default();
+    for (line, message) in side.lines.iter_mut().zip(
+        answer
+            .lines
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::repeat("")),
+    ) {
+        *line = message.to_owned();
+    }
+}
+
+/// Puts a mod's `sign_default_text` answer on a new sign; an unknown colour keeps that side's declared text.
+fn apply_sign_default_text(
+    sign: &mut sunrise_level::signs_data::SignData,
+    text: &mod_api::SignDefaultText,
+) {
+    apply_sign_side_default(&mut sign.front, &text.front);
+    apply_sign_side_default(&mut sign.back, &text.back);
+}
+
 /// After a `Level.setBlock` of `state` over `previous`: the block whose block
 /// entity the write creates, when the write changed the block's name and the
 /// new block landed.
@@ -479,4 +554,54 @@ fn put_block_entity(world: &mut sunrise_level::world::World, pos: [i32; 3], enti
         world.forget_block_entity_source(key);
     }
     world.block_entities.insert(key, entity);
+}
+
+#[cfg(test)]
+mod sign_default_text_tests {
+    use super::apply_sign_default_text;
+    use sunrise_level::signs_data::{SignData, SignText};
+
+    fn declared() -> SignData {
+        let text = SignText {
+            color: 15,
+            glowing: true,
+            ..Default::default()
+        };
+        SignData {
+            front: text.clone(),
+            back: text,
+            ..Default::default()
+        }
+    }
+
+    fn side(color: &str, glowing: bool, lines: &[&str]) -> mod_api::SignSideDefault {
+        let mut side = mod_api::SignSideDefault::new(color);
+        side.glowing = glowing;
+        side.lines = lines.iter().map(|line| (*line).to_owned()).collect();
+        side
+    }
+
+    #[test]
+    fn an_answer_replaces_each_side_of_the_declared_text() {
+        let mut sign = declared();
+        sign.front.lines[3] = "stale".into();
+        let mut answer = mod_api::SignDefaultText::both(side("light_blue", false, &["a", "b"]));
+        answer.back = side("white", true, &["1", "2", "3", "4", "5"]);
+        apply_sign_default_text(&mut sign, &answer);
+        assert_eq!((sign.front.color, sign.front.glowing), (3, false));
+        assert_eq!(sign.front.lines, ["a", "b", "", ""].map(String::from));
+        assert_eq!((sign.back.color, sign.back.glowing), (0, true));
+        assert_eq!(sign.back.lines, ["1", "2", "3", "4"].map(String::from));
+    }
+
+    #[test]
+    fn an_unknown_colour_keeps_that_sides_declared_text() {
+        let mut sign = declared();
+        let mut answer = mod_api::SignDefaultText::both(side("white", false, &["x"]));
+        answer.front = side("not_a_dye", false, &["y"]);
+        apply_sign_default_text(&mut sign, &answer);
+        assert_eq!((sign.front.color, sign.front.glowing), (15, true));
+        assert_eq!(sign.front.lines[0], "");
+        assert_eq!(sign.back.lines[0], "x");
+    }
 }

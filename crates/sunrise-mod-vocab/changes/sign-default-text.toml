@@ -1,0 +1,3 @@
+ids = ["hook:sign_default_text", "method:BlockPart::sign_default_text", "type:SignDefaultTextEvent", "type:SignDefaultText", "type:SignSideDefault", "type:HookId.SignDefaultText"]
+why = "Adds the both-sided hook sign_default_text, asked where a content sign's block entity is created (SignBlockEntity.createDefaultSignText), so a mod chooses its front and back text (colour, glow, lines) at creation, for example from its settings; before, only the static sign_text_color and sign_text_glow declarations set it. New hook: no existing hook version changes, vanilla signs are never asked, and saved or loaded sign text is untouched."
+migrate = "Additive. A mod that matches HookId exhaustively adds the SignDefaultText arm."

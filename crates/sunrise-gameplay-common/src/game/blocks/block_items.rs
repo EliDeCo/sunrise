@@ -498,6 +498,10 @@ pub trait BlockItemsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         {
             new.state_triggered = old.state_triggered;
         }
+        if matches!(entity, BlockEntity::Sign(_)) {
+            use crate::game::native_hooks::SharedGameExt1 as _;
+            self.apply_sign_defaults_for_missing_sides(lp, block, &mut entity, &placed);
+        }
         self.load_block_name(&mut lp.common, key, &entity, &placed);
         lp.common.lv.world.block_entities.insert(key, entity);
         Some(custom_data_loaded)

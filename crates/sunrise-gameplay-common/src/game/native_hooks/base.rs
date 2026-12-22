@@ -24,6 +24,18 @@ impl GameLevel<'_> {
     ) {
         self.fire_block_entity(block, state, entity);
     }
+    /// The text a new content sign of `state` starts with
+    /// (`SignBlockEntity.createDefaultSignText`): a mod's answer replaces the
+    /// block's declared colour and glow. Asked as the sign's block entity is
+    /// created, never for a loaded or saved one. The level is read-only.
+    #[inline(always)]
+    pub(in crate::game) fn native_sign_default_text(
+        &self,
+        state: BlockStateId,
+        answer: &mut Option<mod_api::SignDefaultText>,
+    ) {
+        self.fire_sign_default_text(state, answer);
+    }
     /// A hopper at `pos` is about to pick up `count` of `item`. Set `cancel` to leave the dropped stack in the world. Server-side.
     #[inline(always)]
     pub(in crate::game) fn native_hopper_pickup_item(

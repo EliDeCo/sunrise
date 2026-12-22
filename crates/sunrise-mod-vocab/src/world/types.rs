@@ -2808,3 +2808,53 @@ mod level_host_dimension_tests {
         host.dimension()
     }
 }
+
+/// One side of a new sign's default text (`SignText` made by `SignBlockEntity.createDefaultSignText`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub struct SignSideDefault {
+    /// A `DyeColor` name, such as `black` or `light_blue`; an unknown name is refused.
+    pub color: String,
+    /// Whether the text glows (`SignText.hasGlowingText`).
+    pub glowing: bool,
+    /// The plain text of the four lines; missing lines are empty and lines past the fourth are ignored.
+    pub lines: Vec<String>,
+}
+
+impl SignSideDefault {
+    /// A side of `color` text with no lines, unlit.
+    pub fn new(color: impl Into<String>) -> Self {
+        Self {
+            color: color.into(),
+            glowing: false,
+            lines: Vec::new(),
+        }
+    }
+}
+
+/// The text a new content sign starts with on its front and back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub struct SignDefaultText {
+    /// The front text.
+    pub front: SignSideDefault,
+    /// The back text.
+    pub back: SignSideDefault,
+}
+
+impl SignDefaultText {
+    /// The `front` and `back` text of a new sign.
+    pub fn new(front: SignSideDefault, back: SignSideDefault) -> Self {
+        Self { front, back }
+    }
+
+    /// The same `side` on both faces, as vanilla's `createDefaultSignText` gives.
+    pub fn both(side: SignSideDefault) -> Self {
+        Self {
+            front: side.clone(),
+            back: side,
+        }
+    }
+}

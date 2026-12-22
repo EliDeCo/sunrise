@@ -1,0 +1,2 @@
+# sign_default_text: a mod chooses a new content sign's front and back text at creation.
+sunrise-client cut_layout::game::server_side::native_sign_default_text_tests::a_mod_chooses_a_new_content_signs_text lib daily resources

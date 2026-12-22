@@ -212,16 +212,36 @@ impl SignData {
         ]);
         out
     }
+    /// Whether `tag`'s `key` side (`front_text` or `back_text`) is present and readable by
+    /// `SignText.CODEC`: missing, non-compound, or non-list `messages` fall back to the block's
+    /// default text.
+    pub fn side_readable(tag: &Tag, key: &str) -> bool {
+        let Some(t @ Tag::Compound(_)) = tag.get(key) else {
+            return false;
+        };
+        !matches!(t.get("messages"), Some(messages) if !matches!(messages, Tag::List(_)))
+    }
     pub fn decode(&mut self, tag: &Tag) {
-        let side = |t: Option<&Tag>| -> SignText {
+        let default = SignText::default();
+        self.decode_with_defaults(tag, &default, &default);
+    }
+    /// `SignBlockEntity.loadAdditional`, starting any missing or unreadable side from the block's
+    /// own default (`front_default` / `back_default`) instead of vanilla black.
+    pub fn decode_with_defaults(
+        &mut self,
+        tag: &Tag,
+        front_default: &SignText,
+        back_default: &SignText,
+    ) {
+        let side = |key: &str, default: &SignText| -> SignText {
+            if !Self::side_readable(tag, key) {
+                return default.clone();
+            }
+            let Some(t) = tag.get(key) else {
+                return default.clone();
+            };
             let mut out = SignText::default();
-            let Some(t) = t else { return out };
-            if let Some(messages) = t.get("messages") {
-                // `SignText.CODEC` reads a side all or nothing: a messages
-                // field that is not a list leaves the side empty.
-                let Tag::List(messages) = messages else {
-                    return SignText::default();
-                };
+            if let Some(Tag::List(messages)) = t.get("messages") {
                 for (i, m) in messages.iter().take(4).enumerate() {
                     out.lines[i] = component_text(m);
                     out.click[i] = click_event(m);
@@ -240,8 +260,8 @@ impl SignData {
             out.glowing = nbt_flag(t, "has_glowing_text");
             out
         };
-        self.front = side(tag.get("front_text"));
-        self.back = side(tag.get("back_text"));
+        self.front = side("front_text", front_default);
+        self.back = side("back_text", back_default);
         self.waxed = nbt_flag(tag, "is_waxed");
         self.allow_op_features =
             matches!(tag.get("allow_op_features"), Some(Tag::Byte(b)) if *b != 0);
@@ -394,6 +414,57 @@ mod tests {
             SignText::default(),
             "a failed message list takes the side's colour and glow with it"
         );
+    }
+
+    #[test]
+    fn missing_or_unreadable_sides_use_block_defaults() {
+        let custom_front = SignText {
+            color: 3, // light_blue
+            glowing: true,
+            lines: ["Front".into(), "".into(), "".into(), "".into()],
+            ..SignText::default()
+        };
+        let custom_back = SignText {
+            color: 0, // white
+            glowing: false,
+            lines: ["Back".into(), "".into(), "".into(), "".into()],
+            ..SignText::default()
+        };
+        // Only front_text present: back_text keeps block default; valid front_text without
+        // explicit color uses SignText.CODEC's black default.
+        let one_side = Tag::compound([(
+            "front_text",
+            Tag::compound([(
+                "messages",
+                Tag::List(vec![
+                    Tag::String("Hello".into()),
+                    Tag::String("".into()),
+                    Tag::String("".into()),
+                    Tag::String("".into()),
+                ]),
+            )]),
+        )]);
+        let mut decoded = SignData::default();
+        decoded.decode_with_defaults(&one_side, &custom_front, &custom_back);
+        assert_eq!(decoded.front.lines[0], "Hello");
+        assert_eq!((decoded.front.color, decoded.front.glowing), (BLACK, false));
+        assert_eq!(decoded.back, custom_back);
+
+        // Unreadable sides (non-list messages and non-compound side) fall back to defaults.
+        let bad = Tag::compound([
+            (
+                "front_text",
+                Tag::compound([
+                    ("messages", Tag::String("bad".into())),
+                    ("color", Tag::String("red".into())),
+                ]),
+            ),
+            ("back_text", Tag::Int(7)),
+        ]);
+        let mut decoded = SignData::default();
+        decoded.decode_with_defaults(&bad, &custom_front, &custom_back);
+        assert_eq!(decoded.front, custom_front);
+        assert_eq!(decoded.back, custom_back);
     }
 
     #[test]

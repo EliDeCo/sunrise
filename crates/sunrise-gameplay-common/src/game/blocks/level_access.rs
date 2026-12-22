@@ -1610,8 +1610,8 @@ impl LevelAccess for GameLevel<'_> {
         for (k, v) in [("x", pos.x), ("y", pos.y), ("z", pos.z)] {
             nbt.insert(k.into(), Tag::Int(v));
         }
-        let block = self.world.block(pos.x, pos.y, pos.z);
-        let Some(block) = self.registry.state(block) else {
+        let state = self.world.block(pos.x, pos.y, pos.z);
+        let Some(block) = self.registry.state(state) else {
             return;
         };
         let name = &block.name;
@@ -1621,9 +1621,12 @@ impl LevelAccess for GameLevel<'_> {
         let previous = self.world.block_entities.get(&key);
         let previous_present = previous.is_some();
         let previous_fits = previous.is_some_and(|existing| existing.fits(name));
-        if let Some((key, entity)) =
+        if let Some((key, mut entity)) =
             sunrise_sim::save::decode_block_entity_replacing(&tag, name, previous)
         {
+            if let BlockEntity::Sign(sign) = &mut entity {
+                self.apply_sign_defaults_for_missing_sides(state, sign, &tag);
+            }
             let needs_loot = sunrise_sim::save::randomizable_container(&entity, name)
                 && tag.get("LootTable").is_some();
             if previous_present && !previous_fits {
