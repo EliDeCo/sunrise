@@ -731,7 +731,8 @@ fn filtered_item_filters_read_prototype_components_under_the_patch() {
     std::fs::write(
         root.join("items.json"),
         r#"{"minecraft:ender_pearl":{"minecraft:max_stack_size":16},
-            "minecraft:chest":{"minecraft:max_stack_size":64,"minecraft:container":[]}}"#,
+            "minecraft:chest":{"minecraft:max_stack_size":64,"minecraft:container":[]},
+            "minecraft:iron_sword":{"minecraft:damage":0,"minecraft:max_damage":250}}"#,
     )
     .unwrap();
     let size = |n: i32| json!({"components":{"minecraft:max_stack_size":n}});
@@ -739,7 +740,35 @@ fn filtered_item_filters_read_prototype_components_under_the_patch() {
     let patch = |id: &str, value: serde_json::Value| Some(json!({id: value}));
     let grown = patch("minecraft:max_stack_size", json!(17));
     let bare = patch("!minecraft:max_stack_size", json!({}));
+    // A stored stack is its own patch over its prototype.
+    let holds = |id: &str, value: i32| json!({"predicates":{"minecraft:container":{"items":{"contains":[{"components":{id:value}}]}}}});
+    let sword = patch(
+        "minecraft:container",
+        json!([{"slot":0,"item":{"id":"minecraft:iron_sword","count":1,
+            "components":{"minecraft:damage":7}}}]),
+    );
     let cases = [
+        (
+            "nested",
+            "minecraft:chest",
+            sword.clone(),
+            holds("minecraft:damage", 7),
+            true,
+        ),
+        (
+            "nested_reset",
+            "minecraft:chest",
+            sword.clone(),
+            holds("minecraft:damage", 0),
+            false,
+        ),
+        (
+            "nested_default",
+            "minecraft:chest",
+            sword,
+            holds("minecraft:max_damage", 250),
+            true,
+        ),
         ("default", "minecraft:ender_pearl", None, size(16), true),
         ("wrong", "minecraft:ender_pearl", None, size(17), false),
         (

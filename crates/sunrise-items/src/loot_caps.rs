@@ -539,6 +539,10 @@ impl<'a> LootItems for ItemCaps<'a> {
         Ok(crate::item_data::effective_components(&stack, self.items))
     }
 
+    fn item_prototype(&self, item: &str) -> Option<&Compound> {
+        self.items.component_defaults.get(item)
+    }
+
     /// The tool's components: its prototype, its enchantments and, for a resident stack, its own patch.
     fn tool_components(
         &self,

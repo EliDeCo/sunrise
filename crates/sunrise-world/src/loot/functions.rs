@@ -15,7 +15,10 @@ use super::item_predicates;
 use super::schema::FunctionBody;
 use super::visit::VisitStack;
 use crate::rows::RowRegistry;
-use sunrise_core::identifier::Identifier;
+use sunrise_core::{
+    identifier::Identifier,
+    nbt::{Compound, Tag},
+};
 
 /// Applies one function body to a candidate; its condition and visit-stack entry were handled by `apply_function_in`.
 pub(super) fn route<'i, I: LootItems + 'i, S: LootSession<'i, I>>(
@@ -40,7 +43,7 @@ pub(super) fn route<'i, I: LootItems + 'i, S: LootSession<'i, I>>(
             on_fail,
         } => {
             let mut stack = stack;
-            let held = filter_holds(item_filter, &mut stack, items);
+            let held = filter_holds(item_filter, &mut stack, items)?;
             let branch = if held { on_pass } else { on_fail };
             match branch {
                 Some(function) => apply_function_in(gen_, *function, stack, session, visit),
@@ -122,14 +125,24 @@ pub(super) fn filter_holds<I: LootItems>(
     filter: &serde_json::Value,
     stack: &mut I::Candidate,
     items: &I,
-) -> bool {
+) -> Result<bool, LootError> {
     let view = items.edit(stack).as_view();
     item_predicates::matches(
         filter,
         view,
-        &|s| items.stack_components(s).ok(),
+        &|s| items.stack_components(s),
+        &|id, patch| stored_components(items, id, patch),
         |registry, tag, id| contains_tag(items, registry, tag, id),
     )
+}
+
+/// A stored stack's components over `items`' prototype of its item.
+pub(super) fn stored_components<I: LootItems>(
+    items: &I,
+    id: &str,
+    patch: &[(String, Option<Tag>)],
+) -> Compound {
+    super::copy::stack_components(items.item_prototype(id), patch)
 }
 
 /// Whether `id` is in `tag` of `registry`: the row tables where the registry has rows, else `LootItems::in_tag`.

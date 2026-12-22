@@ -376,6 +376,10 @@ pub trait LootItems {
     fn stack_components(&self, _s: &dyn LootStackAccess) -> Result<Compound, LootError> {
         Err(LootError::Effect("stack_components is not supplied".into()))
     }
+    /// The default components of `item`, where this source knows them.
+    fn item_prototype(&self, _item: &str) -> Option<&Compound> {
+        None
+    }
     fn tool_components(
         &self,
         _tool: &dyn LootToolAccess,

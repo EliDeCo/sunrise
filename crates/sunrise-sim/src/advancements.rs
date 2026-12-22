@@ -996,8 +996,6 @@ pub struct ItemView {
     pub enchantments: Vec<(String, u32)>,
     pub potion: Option<String>,
     pub custom_name: bool,
-    /// Typed snapshot for mob equipment views; `None` reads `stack`'s.
-    pub custom_data: Option<sunrise_core::nbt::Tag>,
     /// The stack itself, whose components component tests read.
     pub stack: Option<crate::items::ItemStack>,
 }
@@ -1253,6 +1251,14 @@ pub fn potions(v: &Value, potion: Option<&str>, w: &dyn World) -> bool {
         })
         && range_i(&c["size"], effects.len() as i64)
 }
+fn tag_int(tag: &sunrise_core::nbt::Tag) -> Option<i64> {
+    match tag {
+        sunrise_core::nbt::Tag::Byte(n) => Some(i64::from(*n)),
+        sunrise_core::nbt::Tag::Short(n) => Some(i64::from(*n)),
+        sunrise_core::nbt::Tag::Int(n) => Some(i64::from(*n)),
+        _ => None,
+    }
+}
 /// `ItemPredicate`.
 pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
     if v.is_null() {
@@ -1300,28 +1306,32 @@ pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
             }
         }
     }
-    if let Some(d) = keyed(preds, "minecraft:damage").and_then(Value::as_object) {
-        let damage = Value::Object(d.clone());
-        let absent = have
-            .as_ref()
-            .is_some_and(|c| c.get_str("minecraft:damage").is_none());
-        if absent || !range_i(&damage["damage"], i64::from(it.damage)) {
+    if let Some(bounds) = keyed(preds, "minecraft:damage").filter(|d| d.is_object()) {
+        // `DamagePredicate`: DAMAGE is required; durability is MAX_DAMAGE less it.
+        let int = |id: &str| have.as_ref().and_then(|c| c.get_str(id)).and_then(tag_int);
+        let damage = match have {
+            Some(_) => int("minecraft:damage"),
+            None => Some(i64::from(it.damage)),
+        };
+        let Some(damage) = damage else { return false };
+        let durability = int("minecraft:max_damage").unwrap_or(0) - damage;
+        if !range_i(&bounds["durability"], durability) || !range_i(&bounds["damage"], damage) {
             return false;
         }
     }
     // `CustomDataPredicate.matches`: typed subset matching of the stack's data.
-    let own = have.as_ref().map(|c| {
-        let data = c.get_str("minecraft:custom_data").cloned();
-        data.unwrap_or_else(|| sunrise_core::nbt::Tag::Compound(Default::default()))
-    });
     if let Some(pattern) = keyed(preds, "minecraft:custom_data").and_then(Value::as_str)
-        && let Some(actual) = it.custom_data.as_ref().or(own.as_ref())
+        && let Some(components) = &have
     {
         let Ok(pattern @ sunrise_core::nbt::Tag::Compound(_)) =
             crate::command::snbt::parse_fully(pattern)
         else {
             return false;
         };
+        let empty = sunrise_core::nbt::Tag::Compound(Default::default());
+        let actual = components
+            .get_str("minecraft:custom_data")
+            .unwrap_or(&empty);
         if !crate::nbt_path::compare_nbt(&pattern, Some(actual)) {
             return false;
         }
@@ -1374,7 +1384,11 @@ pub fn block(v: &Value, pos: [i32; 3], w: &dyn World) -> bool {
                     .map(crate::block_entity_item::collected_components)
             };
             let tags = |registry: &str, tag: &str, id: &str| w.in_tag(registry, tag, id);
-            sunrise_world::loot::block_entity_matches(v, nbt.as_ref(), components, &tags)
+            let stored = |id: &str, patch: &[(String, Option<sunrise_core::nbt::Tag>)]| {
+                let prototype = w.item_components(&crate::items::ItemStack::new(id, 1));
+                sunrise_world::loot::copy::stack_components(Some(&prototype), patch)
+            };
+            sunrise_world::loot::block_entity_matches(v, nbt.as_ref(), components, &stored, &tags)
         })
 }
 
@@ -2962,6 +2976,29 @@ mod tests {
         // `unlocksWith(EMPTY)` too.
         let none = serde_json::json!({});
         assert!(can_unlock(&none, false, None, &Flat));
+    }
+    /// `DamagePredicate`: `durability` is `max_damage` less `damage`.
+    #[test]
+    fn damage_predicate_reads_both_bounds() {
+        let snbt = r#"{"minecraft:damage":3,"minecraft:max_damage":10}"#;
+        let patch = sunrise_core::nbt::parse_snbt(snbt).unwrap().0;
+        let mut held = crate::items::ItemStack::new("minecraft:iron_sword", 1);
+        (held.damage, held.extra) = crate::item_data::decode_components(Some(&patch));
+        let sword = ItemView {
+            id: "minecraft:iron_sword".into(),
+            count: 1,
+            damage: 3,
+            stack: Some(held),
+            ..Default::default()
+        };
+        for (bounds, expected) in [
+            (serde_json::json!({"durability": 7, "damage": 3}), true),
+            (serde_json::json!({"durability": 10}), false),
+            (serde_json::json!({"durability": {"max": 6}}), false),
+        ] {
+            let predicate = serde_json::json!({"predicates": {"damage": bounds}});
+            assert_eq!(item(&predicate, &sword, &Flat), expected, "{predicate}");
+        }
     }
     /// `ItemPredicate`'s `components` and `predicates` are keyed by registry
     /// ids, so a key without a namespace is a `minecraft:` one. An unread key

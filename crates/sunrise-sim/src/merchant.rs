@@ -1341,6 +1341,16 @@ mod tests {
         assert!(o.satisfied_by(&items, Some(&plain), None));
         assert!(!o.satisfied_by(&items, Some(&size(17)), None));
         assert!(!o.satisfied_by(&items, Some(&removed), None));
+        // A component without a codec is its tag: list order counts.
+        let steps = |snbt: &str| {
+            pearl(
+                "mymod:steps",
+                sunrise_core::nbt::parse_snbt(snbt).unwrap().0,
+            )
+        };
+        o.base_cost_a.stack = steps("{steps:[1,2],of:3}");
+        assert!(o.satisfied_by(&items, Some(&steps("{of:3,steps:[1,2]}")), None));
+        assert!(!o.satisfied_by(&items, Some(&steps("{steps:[2,1],of:3}")), None));
     }
 
     #[test]

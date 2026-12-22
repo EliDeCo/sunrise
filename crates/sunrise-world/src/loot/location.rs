@@ -87,6 +87,7 @@ pub fn block_entity_matches(
     predicate: &Value,
     nbt: Option<&Tag>,
     components: impl FnOnce() -> Option<Compound>,
+    template: super::item_predicates::Template<'_>,
     contains_tag: &dyn Fn(&str, &str, &str) -> bool,
 ) -> bool {
     if !predicate["nbt"].is_null() {
@@ -100,7 +101,8 @@ pub fn block_entity_matches(
     if !matchers_present(&predicate["components"]) && !matchers_present(&predicate["predicates"]) {
         return true;
     }
-    components().is_some_and(|components| components_match(predicate, &components, contains_tag))
+    components()
+        .is_some_and(|components| components_match(predicate, &components, template, contains_tag))
 }
 
 /// `DataComponentMatchers.test` against a collected component map.
@@ -114,6 +116,7 @@ pub fn block_entity_matches(
 pub fn components_match(
     matchers: &Value,
     components: &Compound,
+    template: super::item_predicates::Template<'_>,
     contains_tag: &dyn Fn(&str, &str, &str) -> bool,
 ) -> bool {
     if !exact_components_match(&matchers["components"], components) {
@@ -131,7 +134,7 @@ pub fn components_match(
         .collect();
     let predicate = serde_json::json!({ "predicates": predicates });
     let stack = super::item_predicates::ComponentStack::new("minecraft:air", 1, components);
-    super::item_predicates::matches_effective(&predicate, &stack, &|_| None, contains_tag)
+    super::item_predicates::matches_effective(&predicate, &stack, template, contains_tag)
 }
 
 /// `DataComponentExactPredicate.test` over a stack's effective components.
@@ -154,17 +157,10 @@ pub fn exact_components_match(expected: &Value, components: &Compound) -> bool {
         })
 }
 
-/// Equal as values of component `id`'s codec; a component with no known codec compares tags.
+/// Equal tags, or equal values of `id`'s codec; a component without one is its tag.
 pub fn component_value_equals(id: &str, want: &Tag, have: &Tag) -> bool {
-    let decode = |tag: &Tag| crate::component_value::source::from_component_tag(id, tag).ok();
-    match (decode(want), decode(have)) {
-        (Some(want), Some(have)) => want == have,
-        (None, None) => {
-            sunrise_core::nbt::compare_nbt(want, Some(have))
-                && sunrise_core::nbt::compare_nbt(have, Some(want))
-        }
-        _ => false,
-    }
+    let decode = |tag: &Tag| crate::component_value::source::from_component_tag(id, tag);
+    want == have || matches!((decode(want), decode(have)), (Ok(a), Ok(b)) if a == b)
 }
 
 fn full_id(id: &str) -> String {
@@ -179,6 +175,34 @@ fn full_id(id: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A level with no item prototypes.
+    fn patch_only(_: &str, patch: &[(String, Option<Tag>)]) -> Compound {
+        crate::loot::copy::stack_components(None, patch)
+    }
+
+    /// A stored stack is its patch over its item's prototype.
+    #[test]
+    fn stored_stacks_read_their_items_prototype() {
+        let stored = Tag::compound([
+            ("slot", Tag::Int(0)),
+            (
+                "item",
+                Tag::compound([("id", Tag::String("minecraft:stone".into()))]),
+            ),
+        ]);
+        let components: Compound = [("minecraft:container".into(), Tag::List(vec![stored]))].into();
+        let prototypes = |_: &str, _: &[(String, Option<Tag>)]| -> Compound {
+            [("minecraft:max_stack_size".into(), Tag::Int(64))].into()
+        };
+        let holds = |size: i32| {
+            let matchers = json!({"predicates": {"container": {"items": {"contains": [
+                {"components": {"minecraft:max_stack_size": size}}]}}}});
+            components_match(&matchers, &components, &prototypes, &|_, _, _| false)
+        };
+        assert!(holds(64));
+        assert!(!holds(16));
+    }
 
     /// `LocationCheck`'s offset codec is `Codec.INT`: a fraction truncates, a 33-bit value
     /// wraps, a negative one stays negative, and a string refuses to load.
@@ -221,7 +245,7 @@ mod tests {
             Tag::compound([("k", Tag::Byte(1))]),
         )]
         .into();
-        let matches = |v: Value| components_match(&v, &components, &|_, _, _| false);
+        let matches = |v: Value| components_match(&v, &components, &patch_only, &|_, _, _| false);
         assert!(matches(json!({"components": {"custom_data": "{k:1b}"}})));
         assert!(matches(
             json!({"components": {"minecraft:custom_data": {"k": 1}}})
@@ -240,6 +264,7 @@ mod tests {
             &json!({"blocks": "minecraft:chest"}),
             None,
             none,
+            &patch_only,
             tags
         ));
         assert!(!reads_block_entity(&json!({"components": {}})));
@@ -247,12 +272,14 @@ mod tests {
             &json!({"nbt": "{}"}),
             None,
             none,
+            &patch_only,
             tags
         ));
         assert!(!block_entity_matches(
             &json!({"predicates": {"custom_data": "{}"}}),
             None,
             none,
+            &patch_only,
             tags
         ));
         let chest = Tag::compound([("id", Tag::String("minecraft:chest".into()))]);
@@ -260,6 +287,7 @@ mod tests {
             &json!({"nbt": "{id:\"minecraft:chest\"}"}),
             Some(&chest),
             none,
+            &patch_only,
             tags
         ));
     }
@@ -274,7 +302,7 @@ mod tests {
             ("minecraft:base_color".into(), Tag::String("red".into())),
         ]
         .into();
-        let matches = |v: Value| components_match(&v, &components, &|_, _, _| false);
+        let matches = |v: Value| components_match(&v, &components, &patch_only, &|_, _, _| false);
         assert_eq!(super::super::json_tag(&json!(3)), Some(Tag::Byte(3)));
         assert!(matches(
             json!({"components": {"damage": 3, "minecraft:base_color": "red"}})
@@ -309,7 +337,7 @@ mod tests {
             ]),
         )]
         .into();
-        let matches = |v: Value| components_match(&v, &components, &|_, _, _| false);
+        let matches = |v: Value| components_match(&v, &components, &patch_only, &|_, _, _| false);
         assert!(matches(
             json!({"predicates": {"minecraft:container": {"items": {
             "contains": [{"items": "minecraft:diamond", "count": {"min": 2}}]}}}})
@@ -327,6 +355,7 @@ mod tests {
         assert!(!components_match(
             &json!({"predicates": {"container": {"items": {"size": 0}}}}),
             &Compound::new(),
+            &patch_only,
             &|_, _, _| false
         ));
     }

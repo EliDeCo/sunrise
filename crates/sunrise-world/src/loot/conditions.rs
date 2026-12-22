@@ -8,8 +8,8 @@ use super::access::{
 };
 use super::bind::LootGeneration;
 use super::eval::registered_failure;
-use super::functions::contains_tag;
 use super::functions::count::tool_level;
+use super::functions::{contains_tag, stored_components};
 use super::item_predicates::{self, ComponentStack};
 use super::kinds::EntityTarget;
 use super::pool::{empty_stack, slot_range_ids, slot_span};
@@ -187,7 +187,7 @@ fn evaluate<'i, I: LootItems + 'i, S: LootSession<'i, I>>(
                     Ok(item_predicates::matches_effective(
                         predicate,
                         &stack,
-                        &|s| items.stack_components(s).ok(),
+                        &|id, patch| stored_components(items, id, patch),
                         |r, t, i| contains_tag(items, r, t, i),
                     ))
                 }
@@ -335,9 +335,12 @@ fn block_predicate_holds<I: LootItems>(
         (Some(matchers), Some(entity)) => {
             let empty = Compound::new();
             let components = entity.components().unwrap_or(&empty);
-            Ok(components_match(matchers, components, &|r, t, i| {
-                contains_tag(items, r, t, i)
-            }))
+            Ok(components_match(
+                matchers,
+                components,
+                &|id, patch| stored_components(items, id, patch),
+                &|r, t, i| contains_tag(items, r, t, i),
+            ))
         }
     }
 }
@@ -605,8 +608,8 @@ impl<'c, I: LootItems> EntityMatch<'c, I> {
                 continue;
             };
             let held = match entity.lazy.equipment(slot) {
-                Some(stack) => self.item_holds(want, stack),
-                None => self.item_holds(want, &empty_stack()),
+                Some(stack) => self.item_holds(want, stack)?,
+                None => self.item_holds(want, &empty_stack())?,
             };
             if !held {
                 return Ok(false);
@@ -628,11 +631,15 @@ impl<'c, I: LootItems> EntityMatch<'c, I> {
                 return Ok(false);
             };
             let source = entity.lazy.slots(span);
-            let held = ids.iter().any(|&slot| {
-                source
-                    .stack(slot)
-                    .is_some_and(|stack| self.item_holds(want, stack))
-            });
+            let mut held = false;
+            for &slot in &ids {
+                if let Some(stack) = source.stack(slot)
+                    && self.item_holds(want, stack)?
+                {
+                    held = true;
+                    break;
+                }
+            }
             if !held {
                 return Ok(false);
             }
@@ -640,12 +647,17 @@ impl<'c, I: LootItems> EntityMatch<'c, I> {
         Ok(true)
     }
 
-    fn item_holds(&self, predicate: &Value, stack: &dyn LootStackAccess) -> bool {
+    fn item_holds(
+        &self,
+        predicate: &Value,
+        stack: &dyn LootStackAccess,
+    ) -> Result<bool, LootError> {
         let items = self.items;
         item_predicates::matches(
             predicate,
             stack,
-            &|s| items.stack_components(s).ok(),
+            &|s| items.stack_components(s),
+            &|id, patch| stored_components(items, id, patch),
             |r, t, i| contains_tag(items, r, t, i),
         )
     }

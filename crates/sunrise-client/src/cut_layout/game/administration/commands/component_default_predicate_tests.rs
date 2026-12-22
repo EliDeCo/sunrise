@@ -83,6 +83,25 @@ fn item_tests_read_prototype_components_under_the_patch() {
                 failed.push(format!("mob equipment max_stack_size={size}"));
             }
         }
+        // Both damage tests and the count read the held stack.
+        assert!(game.run_command(lp, "summon minecraft:zombie 12.5 200 12.5 {NoAI:1b,NoGravity:1b,equipment:{mainhand:{id:\"minecraft:iron_sword\",count:1,components:{\"minecraft:damage\":7}},offhand:{id:\"minecraft:stick\",count:3}}}"));
+        let id = lp.common.lv.store.iter_live_bases().map(|(_, base)| base.id.get()).max().expect("summoned zombie");
+        let view = game.entity_view_of(lp, Target::Mob(id));
+        for (hand, test, expected) in [
+            ("mainhand", json!({"components": {"minecraft:damage": 7}}), true),
+            ("mainhand", json!({"predicates": {"minecraft:damage": {"damage": 7}}}), true),
+            ("mainhand", json!({"predicates": {"minecraft:damage": {"damage": 0}}}), false),
+            ("mainhand", json!({"predicates": {"minecraft:damage": {"durability": 243}}}), true),
+            ("mainhand", json!({"predicates": {"minecraft:damage": {"durability": 250}}}), false),
+            ("offhand", json!({"count": 3}), true),
+            ("offhand", json!({"count": 1}), false),
+        ] {
+            let condition = json!({"type": "minecraft:entity_properties", "entity": "this",
+                "predicate": {"minecraft:equipment": {hand: test}}});
+            if game.conditions_hold(lp, &condition, Some(&view), [12.5, 200.0, 12.5]) != expected {
+                failed.push(format!("mob equipment {hand} {test}"));
+            }
+        }
         // Vanilla's Voluntary Exile head test still takes the raid captain's banner.
         let captain = json!({"items": "minecraft:white_banner", "components": {
             "minecraft:item_name": {"translate": "block.minecraft.ominous_banner"}}});

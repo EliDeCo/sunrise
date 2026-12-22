@@ -2010,6 +2010,18 @@ impl LootItems for EnchantItems<'_> {
         }
     }
 
+    fn stack_components(&self, s: &dyn LootStackAccess) -> Result<Compound, LootError> {
+        let prototype = self.item_prototype(s.item_id());
+        Ok(sunrise_world::loot::copy::stack_components(
+            prototype,
+            s.components(),
+        ))
+    }
+
+    fn item_prototype(&self, item: &str) -> Option<&Compound> {
+        self.0.items?.component_defaults.get(item)
+    }
+
     fn tool_components(
         &self,
         _tool: &dyn LootToolAccess,

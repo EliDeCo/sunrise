@@ -257,7 +257,6 @@ pub(in crate::game) fn item_view(s: &ItemStack) -> ItemView {
             .collect(),
         potion: s.potion().map(str::to_owned),
         custom_name: s.custom_name().is_some(),
-        custom_data: None,
         stack: Some(s.clone()),
     }
 }
@@ -919,19 +918,9 @@ impl crate::game::ServerGame<'_> {
         synced: sunrise_sim::mobs::MobSyncedRef<'_>,
     ) -> EntityView {
         let id = base.id.get();
-        // mainhand, offhand, head, chest, legs, feet.
-        let slot = |i: Option<&str>| i.map(|id| item_view(&ItemStack::new(id, 1)));
-        let mut equipment: [Option<ItemView>; 7] = Default::default();
-        equipment[0] = slot(m.extra.main_hand_id());
-        equipment[1] = slot(m.extra.off_hand_id());
-        equipment[2] = slot(m.extra.head_id());
-        equipment[3] = slot(m.extra.slot_id(sunrise_items::equipment::CHEST));
-        equipment[4] = slot(m.extra.slot_id(sunrise_items::equipment::LEGS));
-        equipment[5] = slot(m.extra.slot_id(sunrise_items::equipment::FEET));
-        equipment[6] = m.extra.body_stack().map(item_view);
-        // Only the new snapshot is adopted; the existing view fields stay as
-        // constructed above. Body and other view consumers stay unprojected.
+        // mainhand, offhand, head, chest, legs, feet, body.
         use sunrise_sim::mobs::finalize;
+        let mut equipment: [Option<ItemView>; 7] = Default::default();
         for (view, slot) in equipment[..6].iter_mut().zip([
             finalize::MAINHAND,
             finalize::OFFHAND,
@@ -940,18 +929,9 @@ impl crate::game::ServerGame<'_> {
             finalize::LEGS,
             finalize::FEET,
         ]) {
-            if let Some(view) = view {
-                let stack = finalize::item_stack(m, slot);
-                let data = stack
-                    .as_ref()
-                    .and_then(|stack| stack.custom_data().cloned())
-                    .unwrap_or_default();
-                view.custom_data = Some(sunrise_core::nbt::Tag::Compound(data));
-                if stack.is_some() {
-                    view.stack = stack;
-                }
-            }
+            *view = finalize::item_stack(m, slot).map(|stack| item_view(&stack));
         }
+        equipment[6] = m.extra.body_stack().map(item_view);
 
         let passengers: Vec<EntityView> = self
             .mob_passengers(lp, id)
@@ -1615,16 +1595,6 @@ impl crate::game::ServerGame<'_> {
             let player = self.native_acting_id(lp);
             self.native_player_inventory_changed(lp, player, &stacks);
         }
-        let stacks: Vec<ItemView> = lp
-            .common
-            .pl
-            .inventory
-            .iter()
-            .chain(lp.common.pl.armor.iter())
-            .chain(std::iter::once(&lp.common.pl.offhand))
-            .flatten()
-            .map(item_view)
-            .collect();
         // InventoryChangeTrigger slots: occupied, full and empty counts.
         let all: Vec<&Option<ItemStack>> = lp
             .common
@@ -1654,10 +1624,19 @@ impl crate::game::ServerGame<'_> {
         self.load_advancements(lp);
         let tree = self.common.adv.tree.clone();
         let index = self.inventory_index();
-        let list = index.candidates(stacks.iter().map(|s| s.id.as_str()));
+        let pl = &lp.common.pl;
+        let held = || {
+            pl.inventory
+                .iter()
+                .chain(pl.armor.iter())
+                .chain(std::iter::once(&pl.offhand))
+                .flatten()
+        };
+        let list = index.candidates(held().map(|s| &*s.item));
         if list.is_empty() {
             return;
         }
+        let stacks: Vec<ItemView> = held().map(item_view).collect();
         let me = self.player_entity_for(lp, "minecraft:inventory_changed");
         self.trigger_criteria(lp, &tree, &list, move |c, w| {
             let slots = &c["slots"];
