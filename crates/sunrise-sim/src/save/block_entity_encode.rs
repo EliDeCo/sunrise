@@ -164,6 +164,10 @@ fn fields(
             if m.items.iter().any(Option::is_some) {
                 map.extend(items.map(|items| ("Items".into(), items)));
             }
+        } else if super::block_entity_decode::block_mod_item_slots(block) > 0 {
+            // `ContainerHelper.saveAllItems` puts the list even when every slot is empty.
+            map.entry("Items".into())
+                .or_insert_with(|| Tag::List(Vec::new()));
         }
         if let Some(lock) = lock {
             map.insert("lock".into(), lock.clone());
@@ -176,10 +180,15 @@ fn fields(
             map.insert("components".into(), Tag::Compound(Compound::new()));
         }
         if !crate::block_entity_nbt::nest_items(&mut map, items_path) {
-            log::error!(
-                "mod block entity {} at {block}: items path {items_path:?} is blocked by a non-compound field; its inventory stays in the top-level Items",
-                m.id()
-            );
+            // Nothing to keep from an empty list, so a blocked path gets none.
+            if matches!(map.get_str("Items"), Some(Tag::List(list)) if list.is_empty()) {
+                map.remove_str("Items");
+            } else {
+                log::error!(
+                    "mod block entity {} at {block}: items path {items_path:?} is blocked by a non-compound field; its inventory stays in the top-level Items",
+                    m.id()
+                );
+            }
         }
         return map;
     }
@@ -469,7 +478,7 @@ mod tests {
         .unwrap();
         assert_eq!(loaded.items[1], Some(ItemStack::new("minecraft:stone", 4)));
         assert_eq!(loaded.nbt, nbt);
-        // Empty: no list, and no compound the mod did not have.
+        // Without declared slots: no list, and no compound the mod did not have.
         let empty = save(ModBlockEntity::new(
             "test:vault".into(),
             ModBlockEntityFields::default(),

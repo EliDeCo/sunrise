@@ -255,9 +255,9 @@ differ as each line below says:
   capture overlay a present live name over the raw field.
 - `Items`, for a type whose block declares container slots: the engine combines the container's
   modeled stacks with any opaque saved rows it could not decode as slots and writes `Items` after
-  `block_entity_save_additional` runs, replacing what the listener wrote. The field is omitted when
-  there is neither stored `Items` nor a modeled stack, and suppressed while pending loot is waiting
-  unless modeled stacks are already present.
+  `block_entity_save_additional` runs, replacing what the listener wrote. An empty inventory is
+  written as `Items: []`, at the declared items path, in chunk saves and data reads. `Items` is
+  suppressed while pending loot is waiting unless modeled stacks are already present.
 - `LootTable` and `LootTableSeed`, for the same containers: a valid `LootTable` and its seed leave
   the load payload, and saved `Items` are skipped. They wait beside the entity until gameplay
   container access, an explicit unpack call, or breaking the block rolls the loot; direct

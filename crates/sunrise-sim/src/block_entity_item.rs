@@ -425,6 +425,30 @@ fn collected_with(saved: &Tag, id: &str, mapped: &[(String, String)]) -> Compoun
     collected
 }
 
+/// [`pick`] for the block entity of `block`: a declared container's empty list is no data,
+/// as `BaseContainerBlockEntity.removeComponentsFromTag` strips `Items`.
+pub fn pick_block(saved: &Tag, block: &str) -> Compound {
+    pick_block_with_hooks(saved, block, None, None)
+}
+
+/// [`pick_with_hooks`] for the block entity of `block`, dropping a declared container's
+/// empty items list as `BaseContainerBlockEntity.removeComponentsFromTag` drops `Items`.
+pub fn pick_block_with_hooks(
+    saved: &Tag,
+    block: &str,
+    defaults: Option<&Compound>,
+    output: Option<&mod_api::ImplicitComponentOutput>,
+) -> Compound {
+    let mut saved = saved.clone();
+    if let Tag::Compound(map) = &mut saved
+        && crate::save::block_mod_item_slots(block) > 0
+    {
+        let path = crate::save::block_entity_encode::mod_items_path(block);
+        block_entity_nbt::drop_empty_items(map, path);
+    }
+    pick_with_hooks(&saved, defaults, output)
+}
+
 /// `addBlockDataToItem`: the component patch Ctrl + Pick Block gives the clone
 /// item of the block entity saved as `saved` (a full, canonical compound).
 pub fn pick(saved: &Tag) -> Compound {

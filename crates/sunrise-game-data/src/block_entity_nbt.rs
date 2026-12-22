@@ -60,6 +60,51 @@ fn take_path(map: &mut Compound, path: &[String]) -> Option<Tag> {
     taken
 }
 
+/// The keys leading to a container's list: the declared path, or the top-level `Items`.
+fn items_keys(path: &[String]) -> std::borrow::Cow<'_, [String]> {
+    match path {
+        [] => vec!["Items".to_string()].into(),
+        path => path.into(),
+    }
+}
+
+/// Remove an empty list at a container's `path`, and the compounds that removal leaves empty.
+pub fn drop_empty_items(map: &mut Compound, path: &[String]) {
+    let keys = items_keys(path);
+    let mut at = &*map;
+    let Some((leaf, parents)) = keys.split_last() else {
+        return;
+    };
+    for key in parents {
+        let Some(Tag::Compound(child)) = at.get_str(key) else {
+            return;
+        };
+        at = child;
+    }
+    if matches!(at.get_str(leaf), Some(Tag::List(list)) if list.is_empty()) {
+        take_path(map, &keys);
+    }
+}
+
+/// Put an empty list `from` holds at a container's `path` into `to` as well.
+pub fn carry_empty_items(from: &Compound, to: &mut Compound, path: &[String]) {
+    let keys = items_keys(path);
+    let Some((leaf, parents)) = keys.split_last() else {
+        return;
+    };
+    let mut at = from;
+    for key in parents {
+        let Some(Tag::Compound(child)) = at.get_str(key) else {
+            return;
+        };
+        at = child;
+    }
+    if matches!(at.get_str(leaf), Some(Tag::List(list)) if list.is_empty()) {
+        // A blocked path holds no list to carry.
+        let _ = put_path(to, &keys, Tag::List(Vec::new()));
+    }
+}
+
 /// Save form: move the engine's top-level `Items` list (any other tag is the mod's own) to the declared nested `path`, beside that
 /// compound's other fields. A path blocked by a non-compound or a non-list leaf keeps the top-level list (nothing is
 /// lost) and returns false.
@@ -83,14 +128,19 @@ pub fn nest_items(map: &mut Compound, path: &[String]) -> bool {
 }
 
 /// Load form: lift the list (never another tag) at the declared nested `path` to the top-level `Items`, replacing a
-/// stale top-level list and dropping compounds it leaves empty. Without a nested list, a legacy
-/// top-level `Items` stays and moves to `path` on the next save.
+/// stale top-level list and dropping compounds it leaves empty. Without a nested list — or when
+/// the nested list is empty beside a non-empty legacy top-level `Items` — the legacy list stays
+/// and moves to `path` on the next save.
 pub fn lift_items(map: &mut Compound, path: &[String]) {
     if default_items_path(path) {
         return;
     }
     if let Some(items) = take_path(map, path) {
-        map.insert("Items".into(), items);
+        let keep_legacy = matches!(&items, Tag::List(list) if list.is_empty())
+            && matches!(map.get_str("Items"), Some(Tag::List(legacy)) if !legacy.is_empty());
+        if !keep_legacy {
+            map.insert("Items".into(), items);
+        }
     }
 }
 
@@ -1485,6 +1535,16 @@ mod tests {
         both.insert("Items".into(), Tag::List(Vec::new()));
         lift_items(&mut both, &nested);
         assert_eq!(both.get_str("Items"), Some(&Tag::List(vec![row.clone()])));
+        // An empty nested list (from an empty container's save base) does not wipe a non-empty legacy list.
+        let mut empty_nested_with_legacy = Compound::new();
+        empty_nested_with_legacy.insert("Inventory".into(), parse("{Items:[]}"));
+        empty_nested_with_legacy.insert("Items".into(), Tag::List(vec![row.clone()]));
+        lift_items(&mut empty_nested_with_legacy, &nested);
+        assert_eq!(
+            empty_nested_with_legacy.get_str("Items"),
+            Some(&Tag::List(vec![row.clone()]))
+        );
+        assert!(empty_nested_with_legacy.get_str("Inventory").is_none());
         let mut legacy = Compound::new();
         legacy.insert("Items".into(), Tag::List(vec![row.clone()]));
         let before = legacy.clone();

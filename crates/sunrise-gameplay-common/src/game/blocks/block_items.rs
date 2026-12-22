@@ -273,11 +273,18 @@ pub trait BlockItemsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         stack: &mut ItemStack,
     ) {
         if let Some(saved) = self.saved_block_entity(lp, (pos[0], pos[1], pos[2]), true) {
+            let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
+            let block = &self.res.facts().get(state).name;
             let defaults = self.res.items().component_defaults.get(stack.item.as_ref());
-            let collected = mod_collected(&saved, lp.common.lv.world.block(pos[0], pos[1], pos[2]));
+            let collected = mod_collected(&saved, state);
             apply_patch(
                 stack,
-                block_entity_item::pick_with_hooks(&saved, defaults, collected.as_ref()),
+                block_entity_item::pick_block_with_hooks(
+                    &saved,
+                    block,
+                    defaults,
+                    collected.as_ref(),
+                ),
             );
         }
     }

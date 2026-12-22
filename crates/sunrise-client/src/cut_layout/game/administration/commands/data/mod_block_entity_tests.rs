@@ -249,7 +249,7 @@ fn actual_data_commands_preserve_same_mod_entity_runtime_state() {
         assert!(!entity(game, lp).nbt.contains_key(&"Items".into()));
         assert_eq!(
             game.data_of(lp, &DataRef::Block(POS)).unwrap().get("Items"),
-            None
+            Some(&Tag::List(Vec::new()))
         );
         assert_eq!(
             game.slots_named(lp, &Owner::Block(POS), "container.*"),
