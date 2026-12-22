@@ -31,6 +31,21 @@ pub fn overlay_block_entity_source(
     current: &Tag,
     items: &crate::items::Items,
 ) -> Tag {
+    // A legacy top-level list moves to the declared path first, so the overlay cannot restore it.
+    let path = block_entity_encode::mod_items_path(block);
+    let migrated = match original {
+        Tag::Compound(map)
+            if matches!(e, crate::containers::BlockEntity::Mod(_))
+                && !crate::block_entity_nbt::default_items_path(path) =>
+        {
+            let mut map = map.clone();
+            crate::block_entity_nbt::lift_items(&mut map, path);
+            crate::block_entity_nbt::nest_items(&mut map, path);
+            Some(Tag::Compound(map))
+        }
+        _ => None,
+    };
+    let original = migrated.as_ref().unwrap_or(original);
     let hopper_cooldown = (block == "minecraft:hopper")
         .then(|| number(original.get("TransferCooldown")).unwrap_or(-1) as i32);
     let items_are_payload =
@@ -201,8 +216,27 @@ pub(super) fn decode_mod_block_entity(
 /// declared container shape is unknown (`decode_block_entity`).
 const COMPACT_MOD_ITEM_SLOTS: usize = 256;
 
+// A test's stand-in for a block's declared container: its slot count and items path.
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_CONTAINER: std::cell::Cell<Option<(usize, &'static [String])>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a test declared a container, which makes every unregistered id a mod's.
+fn test_declared() -> bool {
+    #[cfg(test)]
+    return TEST_CONTAINER.get().is_some();
+    #[cfg(not(test))]
+    false
+}
+
 /// The declared item slot count owned by a mod block's stock container.
 pub fn block_mod_item_slots(block: &str) -> usize {
+    #[cfg(test)]
+    if let Some((slots, _)) = TEST_CONTAINER.get() {
+        return slots;
+    }
     mod_api::__private::parts_installation::block_container(block)
         .map_or(0, |container| container.slots)
 }
@@ -300,6 +334,7 @@ pub(super) fn decode_block_entity_with_history(
     // A detached decode can still hold an opaque payload without a known block.
     // At a known block, only an admitted native type gets that representation.
     if crate::block_entity_types::declared(&id)
+        || test_declared()
         || (block.is_none() && id.contains(':') && !id.starts_with("minecraft:"))
     {
         return Some((

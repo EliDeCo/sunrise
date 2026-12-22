@@ -90,15 +90,9 @@ impl DefaultCapabilitiesRegistrar for PartRegistrar {
             ));
             return;
         }
-        let reserved = ["id", "x", "y", "z", "components", "keepPacked"];
-        if container.items_path.iter().any(String::is_empty)
-            || container
-                .items_path
-                .first()
-                .is_some_and(|key| reserved.contains(&key.as_str()))
-        {
+        if let Some(why) = items_path_refusal(&container.items_path) {
             self.refused.push(format!(
-                "mod {} declared a block container for {id} with an items path {:?} that is empty or starts with a reserved key",
+                "mod {} declared a block container for {id} with items path {:?}: {why}",
                 self.mod_id, container.items_path
             ));
             return;
@@ -196,4 +190,40 @@ impl DefaultCapabilitiesRegistrar for PartRegistrar {
                 panicked: Default::default(),
             });
     }
+}
+
+/// Keys the engine owns at the top of a mod block entity's saved compound.
+const ENGINE_OWNED_KEYS: [&str; 13] = [
+    "id",
+    "x",
+    "y",
+    "z",
+    "components",
+    "keepPacked",
+    "lock",
+    "CustomName",
+    "LootTable",
+    "LootTableSeed",
+    "sunrise:published_shapes",
+    "sunrise:attachments",
+    "sunrise:stack_limit",
+];
+const MAX_ITEMS_PATH_DEPTH: usize = 8;
+
+/// Why an `items_path` cannot round-trip, or `None` for an empty (top-level) or valid path.
+fn items_path_refusal(path: &[String]) -> Option<&'static str> {
+    if path.len() > MAX_ITEMS_PATH_DEPTH {
+        return Some("deeper than 8 keys");
+    }
+    if path.iter().any(String::is_empty) {
+        return Some("has an empty key");
+    }
+    let first = path.first()?;
+    if ENGINE_OWNED_KEYS.contains(&first.as_str()) {
+        return Some("starts with a key the engine owns");
+    }
+    if first == "Items" && path.len() > 1 {
+        return Some("nests under the top-level Items, which the engine keeps for the list");
+    }
+    None
 }

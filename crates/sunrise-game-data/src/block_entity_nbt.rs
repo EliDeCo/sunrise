@@ -53,27 +53,39 @@ fn take_path(map: &mut Compound, path: &[String]) -> Option<Tag> {
 }
 
 /// Save form: move the engine's top-level `Items` to the declared nested `path`, beside that
-/// compound's other fields. A path blocked by a non-compound keeps the top-level list.
-pub fn nest_items(map: &mut Compound, path: &[String]) {
+/// compound's other fields. A path blocked by a non-compound keeps the top-level list (nothing is
+/// lost) and returns false.
+pub fn nest_items(map: &mut Compound, path: &[String]) -> bool {
     if default_items_path(path) {
-        return;
+        return true;
     }
-    if let Some(items) = map.remove_str("Items")
-        && let Err(items) = put_path(map, path, items)
-    {
-        map.insert("Items".into(), items);
+    let Some(items) = map.remove_str("Items") else {
+        return true;
+    };
+    match put_path(map, path, items) {
+        Ok(()) => true,
+        Err(items) => {
+            map.insert("Items".into(), items);
+            false
+        }
     }
 }
 
-/// Load form: lift the list at the declared nested `path` to the top-level `Items`, dropping
-/// compounds it leaves empty. A top-level `Items` already there is the mod's own and wins.
+/// Load form: lift the list at the declared nested `path` to the top-level `Items`, replacing a
+/// stale top-level list and dropping compounds it leaves empty. Without a nested list, a legacy
+/// top-level `Items` stays and moves to `path` on the next save.
 pub fn lift_items(map: &mut Compound, path: &[String]) {
-    if default_items_path(path) || map.get_str("Items").is_some() {
+    if default_items_path(path) {
         return;
     }
     if let Some(items) = take_path(map, path) {
         map.insert("Items".into(), items);
     }
+}
+
+/// `keepPacked` as the source saved it: a packed record stays packed.
+fn keep_packed(tag: &Tag) -> Tag {
+    Tag::Byte(i8::from(flag(tag.get("keepPacked")).unwrap_or(false)))
 }
 
 /// The unsigned-byte slot addressed by a saved `Items` row, if it names one.
@@ -534,7 +546,7 @@ fn saved_fields(
             },
         );
         write_metadata(&mut out, &id, [x, y, z]);
-        out.insert("keepPacked".into(), Tag::Byte(0));
+        out.insert("keepPacked".into(), keep_packed(tag));
         return Some(out);
     }
     match id.as_str() {
@@ -916,7 +928,7 @@ fn saved_fields(
         },
     );
     write_metadata(&mut out, &id, [x, y, z]);
-    out.insert("keepPacked".into(), Tag::Byte(0));
+    out.insert("keepPacked".into(), keep_packed(tag));
     Some(out)
 }
 
@@ -1457,12 +1469,25 @@ mod tests {
         let before = blocked.clone();
         nest_items(&mut blocked, &nested);
         assert_eq!(blocked, before);
-        // A top-level `Items` is never overwritten by a lift.
+        // The nested list replaces a stale top-level one; a legacy top-level list stays until saved.
         let mut both = saved_form.clone();
         both.insert("Items".into(), Tag::List(Vec::new()));
-        let before = both.clone();
         lift_items(&mut both, &nested);
-        assert_eq!(both, before);
+        assert_eq!(both.get_str("Items"), Some(&Tag::List(vec![row.clone()])));
+        let mut legacy = Compound::new();
+        legacy.insert("Items".into(), Tag::List(vec![row.clone()]));
+        let before = legacy.clone();
+        lift_items(&mut legacy, &nested);
+        assert_eq!(legacy, before);
+        assert!(nest_items(&mut legacy, &nested));
+        assert!(legacy.get_str("Items").is_none());
+        assert!(!nest_items(&mut blocked, &nested));
+        // A packed record stays packed through canonicalization.
+        let packed = canonical(&snbt(
+            r#"{id:"minecraft:furnace",x:1,y:2,z:3,keepPacked:1b}"#,
+        ))
+        .expect("furnace");
+        assert_eq!(packed.get("keepPacked"), Some(&Tag::Byte(1)));
     }
 }
 

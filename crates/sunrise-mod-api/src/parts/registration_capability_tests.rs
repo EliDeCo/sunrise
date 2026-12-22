@@ -373,6 +373,12 @@ mod tests {
         for (name, keys) in [
             ("empty_key", &["Inventory", ""][..]),
             ("reserved", &["components", "Items"][..]),
+            ("shapes", &["sunrise:published_shapes", "Items"][..]),
+            ("under_items", &["Items", "Stacks"][..]),
+            (
+                "too_deep",
+                &["a", "b", "c", "d", "e", "f", "g", "h", "Items"][..],
+            ),
         ] {
             let block = (&mut registrar as &mut dyn Registrar).block_key(&format!("paths:{name}"));
             (&mut registrar as &mut dyn Registrar).block_container(
@@ -384,7 +390,7 @@ mod tests {
                 },
             );
         }
-        assert_eq!(registrar.refused.len(), 2);
+        assert_eq!(registrar.refused.len(), 5);
         let nested = (&mut registrar as &mut dyn Registrar).block_key("paths:nested");
         (&mut registrar as &mut dyn Registrar).block_container(
             &nested,
@@ -394,7 +400,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(registrar.refused.len(), 2);
+        assert_eq!(registrar.refused.len(), 5);
         assert!(
             (&mut registrar as &mut dyn Registrar).is_block_capability_registered(&ITEMS, &nested)
         );

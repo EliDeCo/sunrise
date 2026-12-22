@@ -1475,7 +1475,7 @@ Per-slot `insert_rules` provide static admission, with missing entries treated a
 `items_path` names where the saved `Items` list sits in the block entity's compound, one key per level
 (`vec!["Inventory".into(), "Items".into()]` saves `Inventory.Items`, as a Java mod using an `ItemStackHandler` does).
 Empty keeps the top-level `Items`. The nested compounds keep their other fields, and an empty inventory
-writes no list. Registration refuses an empty key or a first key of `id`, `x`, `y`, `z`, `components` or `keepPacked`.
+writes no list. Registration refuses an empty key, more than 8 keys, a first key the engine owns (`id`, `x`, `y`, `z`, `components`, `keepPacked`, `lock`, `CustomName`, `LootTable`, `LootTableSeed`, `sunrise:*`) and a path nested under `Items`. A list saved at the path replaces a stale top-level `Items` on load; a legacy top-level list loads and moves to the path on the next save. A path blocked by a non-compound field at run time keeps the list at the top level and logs an error.
 
 Registration validates the declared shape: `slots` must be at most 256, every index in
 `faces`, `inputs` and `outputs` must be strictly below `slots`, and `insert_rules.len()` must be at

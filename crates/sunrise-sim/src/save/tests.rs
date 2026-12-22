@@ -5396,3 +5396,117 @@ fn a_nested_items_path_loads_into_the_slots_and_a_default_path_is_unchanged() {
     assert!(vault.items.iter().all(Option::is_none));
     assert!(vault.nbt.get_str("Inventory").is_some());
 }
+
+/// Declares `slots` and `path` as every block's container for this test thread.
+struct DeclaredContainer;
+impl DeclaredContainer {
+    fn new(slots: usize, path: &[&str]) -> Self {
+        let path: &'static [String] = Box::leak(
+            path.iter()
+                .map(|key| key.to_string())
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        block_entity_decode::TEST_CONTAINER.set(Some((slots, path)));
+        Self
+    }
+}
+impl Drop for DeclaredContainer {
+    fn drop(&mut self) {
+        block_entity_decode::TEST_CONTAINER.set(None);
+    }
+}
+
+#[test]
+fn a_legacy_top_level_inventory_migrates_to_the_declared_path_through_a_chunk_save() {
+    use crate::{containers::BlockEntity, items::ItemStack};
+    let _declared = DeclaredContainer::new(9, &["Inventory", "Items"]);
+    let path = ["Inventory".to_string(), "Items".to_string()];
+    let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+    let (reg, biomes) = loot_tests::fixture();
+    let chest = reg.default_state("minecraft:chest").unwrap();
+    let legacy = parse(
+        r#"{id:"test:vault",x:1,y:64,z:2,Items:[{Slot:0b,id:"minecraft:stone",count:2},{Slot:1b,id:"minecraft:dirt",count:3}]}"#,
+    );
+    let mut vault = decode_mod_block_entity("test:vault".into(), &legacy, 9, &path).unwrap();
+    // The legacy list is still the top-level `Items` until saved.
+    assert_eq!(vault.items[0], Some(ItemStack::new("minecraft:stone", 2)));
+    *vault.item_slot_mut(0) = None;
+    *vault.item_slot_mut(1) = Some(ItemStack::new("minecraft:gold_ingot", 5));
+    let mut chunk = Chunk::empty(0, 0);
+    chunk.set(1, 64, 2, chest.0);
+    chunk
+        .block_entities
+        .push(((1, 64, 2), BlockEntity::Mod(Box::new(vault))));
+    chunk.saved = Some(Arc::new(ChunkExtras {
+        block_entity_sources: vec![((1, 64, 2), legacy)],
+        ..ChunkExtras::default()
+    }));
+    let saved = encode_with(
+        &chunk,
+        &reg,
+        &biomes,
+        None,
+        LevelShape::OVERWORLD,
+        &Default::default(),
+    );
+    let Some(Tag::List(list)) = saved.tag.get("block_entities") else {
+        panic!("no block entities");
+    };
+    let record = &list[0];
+    assert!(
+        record.get("Items").is_none(),
+        "stale legacy list restored: {record:?}"
+    );
+    assert_eq!(
+        record.get("Inventory"),
+        Some(&parse(
+            r#"{Items:[{Slot:1b,id:"minecraft:gold_ingot",count:5}]}"#
+        ))
+    );
+    let reloaded = decode_mod_block_entity("test:vault".into(), record, 9, &path).unwrap();
+    assert_eq!(reloaded.items[0], None);
+    assert_eq!(
+        reloaded.items[1],
+        Some(ItemStack::new("minecraft:gold_ingot", 5))
+    );
+}
+
+#[test]
+fn a_nested_list_wins_over_a_stale_top_level_list_on_load() {
+    use crate::items::ItemStack;
+    let path = ["Inventory".to_string(), "Items".to_string()];
+    let tag = sunrise_core::nbt::parse_snbt(
+        r#"{id:"test:vault",x:1,y:2,z:3,Items:[{Slot:0b,id:"minecraft:stone",count:2}],Inventory:{Items:[{Slot:1b,id:"minecraft:dirt",count:3}]}}"#,
+    )
+    .unwrap()
+    .0;
+    let vault = decode_mod_block_entity("test:vault".into(), &tag, 9, &path).unwrap();
+    assert_eq!(vault.items[0], None);
+    assert_eq!(vault.items[1], Some(ItemStack::new("minecraft:dirt", 3)));
+}
+
+#[test]
+fn malformed_components_and_an_explicitly_empty_nested_list_round_trip() {
+    use crate::containers::BlockEntity;
+    let path = ["Inventory".to_string(), "Items".to_string()];
+    let _declared = DeclaredContainer::new(9, &["Inventory", "Items"]);
+    let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+    let java = parse(r#"{id:"test:vault",x:1,y:2,z:3,components:5,Inventory:{Items:[],Extra:1b}}"#);
+    let vault = decode_mod_block_entity("test:vault".into(), &java, 9, &path).unwrap();
+    let entity = BlockEntity::Mod(Box::new(vault));
+    for tag in [
+        block_entity_encode::encode((1, 2, 3), &entity, "test:vault", &Default::default()),
+        block_entity_encode::data(
+            (1, 2, 3),
+            &entity,
+            "test:vault",
+            Default::default(),
+            &Default::default(),
+        ),
+    ] {
+        assert_eq!(tag.get("components"), Some(&parse("{}")));
+        assert_eq!(tag.get("Inventory"), Some(&parse("{Items:[],Extra:1b}")));
+        assert!(tag.get("Items").is_none());
+    }
+}

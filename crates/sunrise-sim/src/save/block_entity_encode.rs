@@ -87,6 +87,10 @@ pub fn data_with(
 /// The saved location of a mod block's item list: its container's `items_path`, empty for the
 /// top-level `Items`.
 pub fn mod_items_path(block: &str) -> &'static [String] {
+    #[cfg(test)]
+    if let Some((_, path)) = super::block_entity_decode::TEST_CONTAINER.get() {
+        return path;
+    }
     mod_api::__private::parts_installation::block_container(block)
         .map_or(&[], |container| container.items_path.as_slice())
 }
@@ -167,9 +171,15 @@ fn fields(
             map.entry("CustomName".into())
                 .or_insert_with(|| name.clone());
         }
-        map.entry("components".into())
-            .or_insert_with(|| Tag::Compound(Compound::new()));
-        crate::block_entity_nbt::nest_items(&mut map, items_path);
+        if !matches!(map.get_str("components"), Some(Tag::Compound(_))) {
+            map.insert("components".into(), Tag::Compound(Compound::new()));
+        }
+        if !crate::block_entity_nbt::nest_items(&mut map, items_path) {
+            log::error!(
+                "mod block entity {} at {block}: items path {items_path:?} is blocked by a non-compound field; its inventory stays in the top-level Items",
+                m.id()
+            );
+        }
         return map;
     }
     let item_to_nbt =
