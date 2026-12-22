@@ -54,20 +54,18 @@ pub(in crate::game) fn java_double_text(v: f64) -> Text {
 impl crate::game::ServerGame<'_> {
     // ---- /recipe -----------------------------------------------------------
 
-    /// Learnable recipes and registered hidden crafting kinds for `/recipe` resolution.
+    /// Non-special recipes, as resolved by `ResourceKeyArgument.getRecipe` and `/recipe *`.
     pub(in crate::game::server_side) fn learnable_recipes(&self) -> Vec<String> {
         let index = &self.stations().recipe_index;
         index
             .ids()
-            .filter(|id| {
-                !index.special(id)
-                    || matches!(
-                        self.recipes().recipe(id),
-                        Some(sunrise_sim::crafting::Recipe::Mod(_))
-                    )
-            })
+            .filter(|id| !index.special(id))
             .cloned()
             .collect()
+    }
+    fn recipe_learnable(&self, id: &str) -> bool {
+        let index = &self.stations().recipe_index;
+        index.contains(id) && !index.special(id)
     }
     pub(in crate::game::server_side) fn cmd_recipe(
         &mut self,
@@ -79,7 +77,7 @@ impl crate::game::ServerGame<'_> {
         let give = id == "recipe.give";
         let recipes: Vec<String> = match ctx.get("recipe") {
             Some(Arg::Resource(r)) => {
-                if !self.learnable_recipes().contains(r) {
+                if !self.recipe_learnable(r) {
                     return Err(err("recipe.notFound", &[r]));
                 }
                 vec![r.clone()]

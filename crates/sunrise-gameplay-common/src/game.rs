@@ -397,8 +397,6 @@ pub mod minecarts;
 pub mod mod_api_host;
 #[path = "game/modding/mod_api_host_common.rs"]
 pub mod mod_api_host_common;
-#[path = "game/modding/mod_crafting_commands.rs"]
-pub mod mod_crafting_commands;
 #[path = "game/modding/mods/mod.rs"]
 pub mod mods;
 #[path = "game/mobs/mounts_common.rs"]

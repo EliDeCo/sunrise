@@ -230,7 +230,11 @@ pub enum Recipe {
 impl Recipe {
     /// `Recipe.isSpecial`: special recipes (e.g. firework rocket, dye) are not in the recipe book.
     pub fn is_special(&self) -> bool {
-        matches!(self, Recipe::Special(_) | Recipe::Mod(_))
+        match self {
+            Recipe::Special(_) => true,
+            Recipe::Mod(recipe) => recipe.is_special(),
+            _ => false,
+        }
     }
 }
 /// The custom and transmuting crafting recipes.
@@ -1616,12 +1620,17 @@ impl ResolvedRecipe {
                 notify: self.file["show_notification"].as_bool().unwrap_or(true),
                 result: None,
             }),
-            DecodedRecipe::Mod(_) => {
+            DecodedRecipe::Mod(slot) => {
                 let kind = self.file["type"].as_str().unwrap_or_default();
-                let special = self.recipe_type.as_deref() == Some("minecraft:crafting");
+                let crafting = self.recipe_type.as_deref() == Some("minecraft:crafting");
+                let special = crafting
+                    && slot
+                        .get()
+                        .and_then(Option::as_ref)
+                        .is_some_and(mod_kinds::ModRecipe::is_special);
                 Some(KnownEntry {
                     special,
-                    displays: usize::from(!special),
+                    displays: usize::from(!crafting),
                     station: crafting_station(kind),
                     notify: self.file["show_notification"].as_bool().unwrap_or(true),
                     result: sunrise_world::loot::recipe_result_id(&self.file["result"])

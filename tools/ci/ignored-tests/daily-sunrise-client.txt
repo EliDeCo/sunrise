@@ -15,6 +15,7 @@ sunrise-client cut_layout::game::server_side::container_loot::tests::random_sele
 sunrise-client cut_layout::game::server_side::container_loot::tests::seeds_and_fill_listeners lib daily child-process
 sunrise-client cut_layout::game::server_side::container_loot::tests::transfers_between_containers lib daily child-process
 sunrise-client cut_layout::game::crafting_recipe_kind_tests::registered_crafting_remainder_drops_through_server_item_toss lib daily resources
+sunrise-client cut_layout::game::server_side::crafting_recipe_kind_tests_server::special_mod_crafting_recipe_is_unknown_to_recipe_command lib daily resources
 sunrise-client cut_layout::game::server_side::crafting_recipe_kind_tests_server::unregistered_serializer_failed_reload_preserves_previous_recipes lib daily resources
 sunrise-gameplay game::server_side::dedicated::tests::console_logging_survives_closed_stdout lib daily child-process
 sunrise-client cut_layout::game::server_side::dispenser::decision_tests::crown_is_prepared_once_for_three_and_eight_dispenser_candidates lib daily resources
