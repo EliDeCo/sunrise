@@ -691,6 +691,55 @@ fn a_teleport_from_a_listener_during_a_later_lift_is_not_undone() {
 
 #[test]
 #[ignore = "daily"]
+fn a_refused_push_keeps_the_teleport_a_listener_queued_for_the_acting_guest() {
+    let others = vec![mod_api::ModEntry::new(
+        "send-away",
+        Box::new(SendAway::default()),
+    )];
+    with_mods_and_grow(others, |game| {
+        game.with_turn(|game, lp| {
+            let registry = game.pack.assets.registry;
+            let sand = registry.default_state("minecraft:soul_sand").unwrap();
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            lp.common
+                .lv
+                .world
+                .set(POS[0], POS[1], POS[2], sand)
+                .unwrap();
+            let first = guest_on_block(game, lp, 14);
+            let second = guest_on_block(game, lp, 15);
+            for id in [14, 15] {
+                game.entity_section_moved_id(lp, id);
+            }
+            positions(&first);
+            positions(&second);
+
+            // The acting guest's teleport waits for its turn's end; the push is then refused.
+            game.as_player(lp, 14, |game, lp| {
+                let done =
+                    sunrise_gameplay::game::native_guest_turn_tests::push_entities_up_refused(
+                        game, lp, POS, sand, stone,
+                    );
+                assert!(!done, "the write refuses");
+            })
+            .unwrap();
+
+            assert_at(guest_y(game, 14), AWAY[1], "the teleported player");
+            assert_at(guest_y(game, 15), SAND_TOP, "the other player, put back");
+            let sent = positions(&first);
+            assert_eq!(sent.len(), 2, "the lift, then the teleport: {sent:?}");
+            assert_lift(&sent[0], FULL_TOP - SAND_TOP);
+            assert_eq!(client_at(&sent, [0.5, SAND_TOP, 0.5]), AWAY, "{sent:?}");
+            let back = positions(&second);
+            assert_eq!(back.len(), 2, "the lift, then the way back: {back:?}");
+            assert_eq!(client_at(&back, [0.5, SAND_TOP, 0.5]), [0.5, SAND_TOP, 0.5]);
+            accept(game, lp, 14, sent[1].teleport, AWAY, &first);
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn a_player_riding_a_boat_keeps_its_seat_when_the_block_under_it_grows() {
     with_grow_mod(|game| {
         game.with_turn(|game, lp| {
@@ -723,8 +772,8 @@ fn a_player_riding_a_boat_keeps_its_seat_when_the_block_under_it_grows() {
             assert_eq!(sent.len(), 1, "{sent:?}");
             assert_eq!(sent[0].relatives, ALL);
 
-            // The vehicle positions its passenger, as at the end of the passenger's ride tick.
-            game.seat_mob(lp, 14);
+            // The ordered tick seats the rider at the end of its ride tick.
+            game.tick_entities_walk(lp, true).unwrap();
             assert_at(
                 guest_y(game, 14),
                 seat + (FULL_TOP - SAND_TOP),

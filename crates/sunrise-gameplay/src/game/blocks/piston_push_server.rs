@@ -2263,7 +2263,13 @@ impl crate::game::ServerGame<'_> {
             let to = [from.x, from.y + dy, from.z];
             // The client hears it before the section listeners hear the move, so a teleport they make lands after it.
             let told = self.tell_lift(lp, target, to, dy);
-            *moved = Some(Lifted { from, to, told });
+            let queued = self.acting_teleport_queued(lp, target);
+            *moved = Some(Lifted {
+                from,
+                to,
+                told,
+                queued,
+            });
             if !matches!(target, MoveWho::Entity(_)) {
                 self.entity_section_moved_id(lp, selected.id);
             }
@@ -2272,15 +2278,21 @@ impl crate::game::ServerGame<'_> {
             return true;
         }
         for (selected, moved) in lift.into_iter().rev() {
-            let Some(Lifted { from, to, told }) = moved else {
+            let Some(Lifted {
+                from,
+                to,
+                told,
+                queued,
+            }) = moved
+            else {
                 continue;
             };
             let Some(target) = self.resolve_push_target(lp, selected) else {
                 continue;
             };
-            // A guest a listener has teleported since stands where it was sent.
-            if let Some(id) = told
-                && self.lift_counter(target) != Some(id)
+            // A guest a listener has teleported since stands where it was sent, or will be at its turn's end.
+            if told.is_some_and(|id| self.lift_counter(target) != Some(id))
+                || (!queued && self.acting_teleport_queued(lp, target))
             {
                 continue;
             }
@@ -2329,6 +2341,8 @@ struct Lifted {
     from: Vec3,
     to: [f64; 3],
     told: Option<i32>,
+    /// The acting player already had a teleport waiting for its turn's end when it was lifted.
+    queued: bool,
 }
 
 impl crate::game::ServerGame<'_> {
@@ -2355,6 +2369,16 @@ impl crate::game::ServerGame<'_> {
         );
         host.hub.teleport_up(i, to, dy, &mut players);
         Some(host.hub.guests[i].teleport_counter)
+    }
+
+    /// The acting player `target` names has a teleport waiting to be sent at its turn's end.
+    fn acting_teleport_queued(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        target: MoveWho,
+    ) -> bool {
+        matches!(target, MoveWho::Player)
+            && lp.common.pl.player.as_ref().is_some_and(|p| p.teleported)
     }
 
     /// The id of the last teleport sent to the guest `target` names.
