@@ -23,6 +23,8 @@ impl crate::game::ServerGame<'_> {
         entries: &mut Vec<mod_api::ArmorHurt>,
         cancel: &mut bool,
     ) {
+        let nested = std::mem::replace(&mut self.server.armor_hurt_dispatching, true);
         self.fire_armor_hurt(lp, player, entity, kind, source, entries, cancel);
+        self.server.armor_hurt_dispatching = nested;
     }
 }

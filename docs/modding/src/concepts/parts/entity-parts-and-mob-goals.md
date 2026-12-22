@@ -222,8 +222,10 @@ Vanilla mobs do not wear out their head, chest, leg or foot armor. For a mob tha
 `living.hurt_armor(host, damage_type, damage, slots)` wears the listed pieces as
 `LivingEntity.doHurtEquipment` does for a player: `damage` is the hit before armor absorbed
 any, a `#minecraft:bypasses_armor` type wears nothing, and `armor_hurt` hears the pieces and
-may change or cancel the wear. Call it once for a hit the mob took, for example from
-`living_damage_pre`, with `&[Head, Chest, Legs, Feet]`.
+may change or cancel the wear. Call it once for a hit the mob took, from code that holds a
+`ServerHost` such as a command executor, with `&[Head, Chest, Legs, Feet]`. It returns `false`
+inside a transaction, because a worn-out piece cannot be taken back, and from an `armor_hurt`
+listener, which changes the wear through `new_damage` instead.
 
 `mob.set_wanted_position(host, [x, y, z], speed)` writes `MoveControl` directly,
 without pathfinding or requiring loaded terrain. `wanted_position(host)` and

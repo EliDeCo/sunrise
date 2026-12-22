@@ -87,6 +87,14 @@ enum PendingNormal<'a> {
     Log(&'a mut MobOutputLog),
 }
 
+/// A mob being worn down: its wire id, store key (which tells it from a later holder of the id) and where it stood.
+#[derive(Clone, Copy)]
+struct Wearer {
+    id: u32,
+    key: EntityKey,
+    at: [f64; 3],
+}
+
 impl PendingNormal<'_> {
     fn pop_step(&mut self) -> Option<(MobEvent, Option<u32>)> {
         match self {
@@ -7939,21 +7947,39 @@ impl crate::game::ServerGame<'_> {
         let Some(amount) = crate::game::server_side::item_durability::wear_points(damage) else {
             return;
         };
-        let Some(mob) = self.mob_object(lp, id) else {
-            return;
-        };
-        let Some(at) = self
+        let Some((key, at)) = self
             .mob_and_base(lp, id)
-            .map(|(_, _, b)| b.position().components())
+            .map(|(key, _, base)| (key, base.position().components()))
         else {
             return;
         };
+        let wearer = Wearer { id, key, at };
+        if !mod_api::__private::listened(mod_api::HookId::ArmorHurt) {
+            let mut seen = 0u8;
+            for &slot in slots {
+                let bit = 1u8 << slot as u8;
+                if seen & bit != 0 {
+                    continue;
+                }
+                seen |= bit;
+                let worn = self
+                    .live_mob_of(lp, wearer)
+                    .and_then(|mob| mob.item_by_slot(slot))
+                    .filter(|stack| self.wears_when_hurt(stack, source.damage_type));
+                if let Some(before) = worn {
+                    self.wear_mob_slot(lp, wearer, slot, before, amount);
+                }
+            }
+            return;
+        }
         let mut eligible: Vec<(EquipmentSlot, ItemStack, u32)> = Vec::new();
         for &slot in slots {
             if eligible.iter().any(|(listed, ..)| *listed == slot) {
                 continue;
             }
-            if let Some(stack) = mob.item_by_slot(slot)
+            if let Some(stack) = self
+                .live_mob_of(lp, wearer)
+                .and_then(|m| m.item_by_slot(slot))
                 && self.wears_when_hurt(&stack, source.damage_type)
             {
                 eligible.push((slot, stack, amount));
@@ -7962,57 +7988,72 @@ impl crate::game::ServerGame<'_> {
         if eligible.is_empty() {
             return;
         }
-        if mod_api::__private::listened(mod_api::HookId::ArmorHurt) {
-            let kind = self
-                .mob_object(lp, id)
-                .map(sunrise_gameplay_common::game::native_hooks::mob_kind)
-                .unwrap_or_default();
-            let worked_out = sunrise_gameplay_common::game::durability_damage(damage);
-            let mut entries: Vec<mod_api::ArmorHurt> = eligible
-                .iter()
-                .filter_map(|(slot, stack, _)| {
-                    Some(mod_api::ArmorHurt {
-                        slot: *slot,
-                        stack: stack.try_into_api().ok()?,
-                        damage: worked_out,
-                        new_damage: worked_out,
-                    })
-                })
-                .collect();
-            let mut cancel = false;
-            self.native_armor_hurt(lp, None, id, &kind, source, &mut entries, &mut cancel);
-            if cancel {
-                return;
+        let kind = self
+            .live_mob_of(lp, wearer)
+            .map(sunrise_gameplay_common::game::native_hooks::mob_kind)
+            .unwrap_or_default();
+        let worked_out = sunrise_gameplay_common::game::durability_damage(damage);
+        // A piece a mod cannot be shown is not worn: it could not veto or change it.
+        let mut entries: Vec<mod_api::ArmorHurt> = Vec::with_capacity(eligible.len());
+        eligible.retain(|(slot, stack, _)| match stack.try_into_api() {
+            Ok(stack) => {
+                entries.push(mod_api::ArmorHurt {
+                    slot: *slot,
+                    stack,
+                    damage: worked_out,
+                    new_damage: worked_out,
+                });
+                true
             }
-            for (slot, _, amount) in &mut eligible {
-                *amount = sunrise_gameplay_common::game::answered_wear(&entries, *slot, *amount);
-            }
+            Err(_) => false,
+        });
+        let mut cancel = false;
+        self.native_armor_hurt(lp, None, id, &kind, source, &mut entries, &mut cancel);
+        if cancel {
+            return;
         }
-        // Each break is applied before the next slot's hook and RNG draw.
         for (slot, before, amount) in eligible {
-            let worn = |me: &Self, lp: &crate::game::server_side::ServerTurn| {
-                me.mob_object(lp, id)
-                    .and_then(|m| m.item_by_slot(slot))
-                    .as_ref()
-                    == Some(&before)
-            };
-            // A mod may have swapped the piece: it is not worn by this hit.
-            if amount == 0 || !worn(self, lp) {
-                continue;
-            }
-            let (updated, broken) = self.damage_living_stack(lp, &before, amount, id);
-            if !worn(self, lp) {
-                continue;
-            }
-            let Some(m) = self.mob_object_mut(lp, id) else {
-                return;
-            };
-            m.set_equipment_stack(slot as usize, updated);
-            if broken.is_some() {
-                // The write above is unjournaled, so its break event is too.
-                let event = sunrise_sim::mobs::item_break::equipment_break_event(slot);
-                self.broadcast_event_by_id_immediate(lp, id as i32, at, event as u8);
-            }
+            let amount = sunrise_gameplay_common::game::answered_wear(&entries, slot, amount);
+            self.wear_mob_slot(lp, wearer, slot, before, amount);
+        }
+    }
+    /// The mob `wearer` names while it is still that live mob: a mod may remove it or free its id.
+    fn live_mob_of<'l>(
+        &self,
+        lp: &'l crate::game::server_side::ServerTurn,
+        wearer: Wearer,
+    ) -> Option<&'l Mob> {
+        let (key, mob, base) = self.mob_and_base(lp, wearer.id)?;
+        (key == wearer.key && !base.is_removed()).then_some(mob)
+    }
+    /// Wears `amount` off `before` in `slot` unless a mod swapped, removed or replaced it since.
+    fn wear_mob_slot(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        wearer: Wearer,
+        slot: EquipmentSlot,
+        before: ItemStack,
+        amount: u32,
+    ) {
+        let worn = |me: &Self, lp: &crate::game::server_side::ServerTurn| {
+            me.live_mob_of(lp, wearer)
+                .is_some_and(|m| m.item_by_slot(slot).as_ref() == Some(&before))
+        };
+        if amount == 0 || !worn(self, lp) {
+            return;
+        }
+        let (updated, broken) = self.damage_living_stack(lp, &before, amount, wearer.id);
+        if !worn(self, lp) {
+            return;
+        }
+        let Some(m) = self.mob_object_mut(lp, wearer.id) else {
+            return;
+        };
+        m.set_equipment_stack(slot as usize, updated);
+        if broken.is_some() {
+            // The write above is unjournaled, so its break event is too.
+            let event = sunrise_sim::mobs::item_break::equipment_break_event(slot);
+            self.broadcast_event_by_id_immediate(lp, wearer.id as i32, wearer.at, event as u8);
         }
     }
     /// `Mob.convertTo(type, ConversionParams.single(...))`: a new mob of

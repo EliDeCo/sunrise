@@ -22,6 +22,7 @@ use sunrise_gameplay_common::game::native_equipment_read::hand_slot;
 pub(in crate::game::server_side) use sunrise_gameplay_common::game::native_living_body::{
     mob_attribute_modifiers, visit_attribute_modifiers,
 };
+use sunrise_gameplay_common::game::{irrevocable_gate::SharedResources, transactions::LevelKey};
 use sunrise_items::items::{EntityTypeTags, ItemStack};
 use sunrise_sim::health::{Attack, DamageLevel, HitEffects, Hurting, Knock, NO_ATTACK};
 use sunrise_sim::mobs::Who;
@@ -56,6 +57,19 @@ pub(in crate::game::server_side) fn armor_index(slot: EquipmentSlot) -> Option<u
         EquipmentSlot::Feet => Some(3),
         _ => None,
     }
+}
+
+/// The distinct armor indexes of `slots` in call order, and how many there are.
+fn armor_indexes(slots: &[EquipmentSlot]) -> ([usize; 4], usize) {
+    let mut worn = [0; 4];
+    let mut count = 0;
+    for index in slots.iter().copied().filter_map(armor_index) {
+        if !worn[..count].contains(&index) {
+            worn[count] = index;
+            count += 1;
+        }
+    }
+    (worn, count)
 }
 
 /// A player's stack in `slot`, from its inventory, armour and off hand.
@@ -1147,7 +1161,18 @@ impl ServerGame<'_> {
         damage: f32,
         slots: &[EquipmentSlot],
     ) -> bool {
-        if !self.common.is_logical_server() {
+        // Wear is irrevocable and an `armor_hurt` listener must not nest another wear.
+        if !self.common.is_logical_server()
+            || !damage.is_finite()
+            || self.server.armor_hurt_dispatching
+            || self
+                .admit_irrevocable_strict(
+                    lp,
+                    Some(LevelKey::of(&lp.common.lv)),
+                    SharedResources::NONE,
+                )
+                .is_err()
+        {
             return false;
         }
         let damage_types = &self.common.health_resources.damage;
@@ -1164,11 +1189,10 @@ impl ServerGame<'_> {
         };
         match self.native_living_target(lp, living) {
             Some(target @ (Target::Player | Target::Guest(_))) => self
-                .for_player(lp, target, |game, lp| {
+                .for_player_in_own_level(lp, target, |game, lp| {
                     if !bypasses {
-                        let worn: Vec<usize> =
-                            slots.iter().copied().filter_map(armor_index).collect();
-                        game.hurt_equipment(lp, &source, damage, &worn);
+                        let (worn, count) = armor_indexes(slots);
+                        game.hurt_equipment(lp, &source, damage, &worn[..count]);
                     }
                 })
                 .is_some(),

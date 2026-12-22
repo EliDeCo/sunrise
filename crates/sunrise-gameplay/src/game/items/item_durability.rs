@@ -357,10 +357,10 @@ use sunrise_gameplay_common::game::item_use_stacks::ItemUseStacksGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_components::NativeComponentsGameExt1 as _;
 
-/// `doHurtEquipment`'s `(int) max(1, damage / 4)`, or None where it wears nothing.
+/// `doHurtEquipment`'s `(int) max(1, damage / 4)` up to `i32::MAX`, or None where it wears nothing.
 pub(in crate::game::server_side) fn wear_points(damage: f32) -> Option<u32> {
     if damage <= 0.0 || damage.is_nan() {
         return None;
     }
-    Some(sunrise_gameplay_common::game::durability_damage(damage) as u32)
+    Some((sunrise_gameplay_common::game::durability_damage(damage) as u32).min(i32::MAX as u32))
 }

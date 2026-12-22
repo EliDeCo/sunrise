@@ -577,7 +577,9 @@ pub trait LivingBackendMut {
     /// wear, and may change or cancel it. Nothing is hurt: call it for a hit
     /// the entity took. Mobs wear any listed slot; a player only head, chest,
     /// legs and feet, and nothing in creative. False for a client, an armor
-    /// stand, the dragon, a stale handle or an unregistered type.
+    /// stand, the dragon, a stale handle, an unregistered type or a non-finite
+    /// `damage`, inside a transaction (the wear cannot be undone) and from an
+    /// `armor_hurt` listener.
     fn living_hurt_armor(
         &mut self,
         living: LivingRef,

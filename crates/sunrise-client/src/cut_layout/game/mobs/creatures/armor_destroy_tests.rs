@@ -449,11 +449,131 @@ fn a_mobs_named_armor_slots_wear_from_a_hit() {
     });
 }
 
+/// A zombie in iron boots at their last point and an iron helmet, in a resident game.
+fn with_armored_zombie(
+    heard: &Arc<Mutex<Heard>>,
+    test: impl FnOnce(
+        &mut sunrise_gameplay::game::ServerGame<'_>,
+        &mut sunrise_gameplay::game::server_side::ServerTurn,
+        sunrise_sim::store::key::EntityKey,
+        mod_api::LivingRef,
+    ),
+) {
+    use sunrise_gameplay::game::native_entity_refs::tests::with_resident_game;
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "armor_probe",
+        Box::new(ArmorProbe(heard.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_resident_game(|game| {
+            game.with_turn(|game, lp| {
+                use sunrise_core::geometry::Vec3;
+                use sunrise_sim::mobs::Mob;
+                use sunrise_sim::store::base::{DEFAULT_MAX_AIR, EntityBase};
+                let kind = game.res.mob_types().get("minecraft:zombie").unwrap();
+                let mob = Mob::new(kind.clone(), 0.0);
+                let base = EntityBase::new(
+                    mod_api::EntityId::new(21).unwrap(),
+                    mob.kind.type_key,
+                    [0, 0, 0, 21],
+                    Vec3::ZERO,
+                    DEFAULT_MAX_AIR,
+                );
+                let key =
+                    game.admit_new_mob(lp, base, sunrise_sim::store::cold::ColdBase::new(), mob);
+                let living = game.living(lp, game.entity(lp, 21).unwrap()).unwrap();
+                let mut boots = ItemStack::new("minecraft:iron_boots", 1);
+                boots.damage = game.items().get(&boots.item).unwrap().max_damage - 1;
+                let mob = lp.common.lv.bodies.mobs.get_mut(key).unwrap();
+                mob.set_equipment_stack(
+                    EquipmentSlot::Head as usize,
+                    Some(ItemStack::new("minecraft:iron_helmet", 1)),
+                );
+                mob.set_equipment_stack(EquipmentSlot::Feet as usize, Some(boots));
+                game.start_audio_capture();
+                test(game, lp, key, living);
+            });
+        });
+    });
+}
+
+/// The wear of a zombie's helmet and boots, and how many entity events were queued.
+fn helmet_boots_wear(
+    lp: &sunrise_gameplay::game::server_side::ServerTurn,
+    key: sunrise_sim::store::key::EntityKey,
+) -> ([Option<u32>; 2], usize) {
+    let mob = lp.common.lv.bodies.mobs.get(key).unwrap();
+    let damage = |slot| mob.item_by_slot(slot).map(|stack| stack.damage);
+    (
+        [damage(EquipmentSlot::Head), damage(EquipmentSlot::Feet)],
+        lp.lv.lan_queues.entity_events.len(),
+    )
+}
+
+/// Wear is irrevocable, so `hurt_armor` refuses inside a transaction instead of letting an abort
+/// restore a piece that already broke in front of the clients.
+#[test]
+#[ignore = "daily"]
+fn hurt_armor_refuses_inside_a_transaction() {
+    use mod_api::HostTransaction as _;
+    let heard = Arc::new(Mutex::new(Heard::default()));
+    with_armored_zombie(&heard, |game, lp, key, living| {
+        let slots = [EquipmentSlot::Head, EquipmentSlot::Feet];
+        let before = helmet_boots_wear(lp, key);
+        let mut at = sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+        let inside = at.transaction(|at, _| {
+            let edited = living.set_equipment(at, EquipmentSlot::MainHand, None);
+            assert_eq!(edited, Ok(true));
+            let wore = living.hurt_armor(at, "minecraft:mob_attack", 10.0, &slots);
+            Err::<bool, _>(wore)
+        });
+        assert!(matches!(
+            inside,
+            Err(mod_api::TransactionError::Aborted(false))
+        ));
+        assert_eq!(helmet_boots_wear(lp, key), before);
+        let mut at = sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+        assert!(living.hurt_armor(&mut at, "minecraft:mob_attack", 10.0, &slots));
+        let (wear, events) = helmet_boots_wear(lp, key);
+        assert_eq!(
+            wear,
+            [Some(2), None],
+            "outside it the helmet wears and the boots break"
+        );
+        assert!(events > before.1);
+    });
+}
+
+/// A listener's own `hurt_armor` call on the hit being heard is refused, so it cannot recurse.
+#[test]
+#[ignore = "daily"]
+fn hurt_armor_refuses_inside_an_armor_hurt_listener() {
+    let heard = Arc::new(Mutex::new(Heard::default()));
+    with_armored_zombie(&heard, |game, lp, key, living| {
+        heard.lock().unwrap().reenter = Some(living);
+        let slots = [EquipmentSlot::Head, EquipmentSlot::Feet];
+        let mut at = sunrise_gameplay::game::server_side::ServerAt { g: game, lp };
+        assert!(living.hurt_armor(&mut at, "minecraft:mob_attack", 10.0, &slots));
+        let heard = heard.lock().unwrap();
+        assert_eq!(
+            heard.reentered,
+            [false],
+            "the nested call is refused, not run again"
+        );
+        assert_eq!(heard.calls.len(), 1, "the hit is heard once");
+        assert_eq!(helmet_boots_wear(lp, key).0, [Some(2), None]);
+    });
+}
+
 /// What `armor_hurt` heard, and what it answers.
 #[derive(Default)]
 struct Heard {
     cancel: bool,
     new_damage: Option<f32>,
+    /// A mob to wear again from inside the hook, and what each such call answered.
+    reenter: Option<mod_api::LivingRef>,
+    reentered: Vec<bool>,
     calls: Vec<(Option<u128>, String, String, Vec<(EquipmentSlot, f32)>)>,
 }
 
@@ -462,7 +582,7 @@ struct ArmorProbe(Arc<Mutex<Heard>>);
 impl mod_api::Hooks for ArmorProbe {
     fn armor_hurt(
         &self,
-        _: &mut dyn mod_api::ServerHost,
+        host: &mut dyn mod_api::ServerHost,
         event: &mut mod_api::ArmorHurtEvent<'_>,
     ) -> mod_api::Flow {
         let mut heard = self.0.lock().unwrap();
@@ -472,6 +592,15 @@ impl mod_api::Hooks for ArmorProbe {
             event.source.damage_type.to_string(),
             event.entries.iter().map(|e| (e.slot, e.damage)).collect(),
         ));
+        // Bounded so a missing guard shows as a failed assert, not a stack overflow.
+        let reenter = heard.reenter.filter(|_| heard.calls.len() < 4);
+        drop(heard);
+        if let Some(living) = reenter {
+            let slots = [EquipmentSlot::Head, EquipmentSlot::Feet];
+            let answer = living.hurt_armor(host, "minecraft:mob_attack", 10.0, &slots);
+            self.0.lock().unwrap().reentered.push(answer);
+        }
+        let heard = self.0.lock().unwrap();
         if let Some(new_damage) = heard.new_damage {
             for entry in event.entries.iter_mut() {
                 entry.new_damage = new_damage;
