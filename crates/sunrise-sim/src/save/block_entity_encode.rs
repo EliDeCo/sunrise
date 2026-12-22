@@ -164,6 +164,10 @@ fn fields(
             if m.items.iter().any(Option::is_some) {
                 map.extend(items.map(|items| ("Items".into(), items)));
             }
+        } else if super::block_entity_decode::block_mod_item_slots(block) > 0 {
+            // `ContainerHelper.saveAllItems` puts the list even when every slot is empty.
+            map.entry("Items".into())
+                .or_insert_with(|| Tag::List(Vec::new()));
         }
         if let Some(lock) = lock {
             map.insert("lock".into(), lock.clone());
@@ -469,7 +473,7 @@ mod tests {
         .unwrap();
         assert_eq!(loaded.items[1], Some(ItemStack::new("minecraft:stone", 4)));
         assert_eq!(loaded.nbt, nbt);
-        // Empty: no list, and no compound the mod did not have.
+        // Without declared slots: no list, and no compound the mod did not have.
         let empty = save(ModBlockEntity::new(
             "test:vault".into(),
             ModBlockEntityFields::default(),
