@@ -60,11 +60,14 @@ fn take_path(map: &mut Compound, path: &[String]) -> Option<Tag> {
     taken
 }
 
-/// Save form: move the engine's top-level `Items` to the declared nested `path`, beside that
+/// Save form: move the engine's top-level `Items` list (any other tag is the mod's own) to the declared nested `path`, beside that
 /// compound's other fields. A path blocked by a non-compound or a non-list leaf keeps the top-level list (nothing is
 /// lost) and returns false.
 pub fn nest_items(map: &mut Compound, path: &[String]) -> bool {
     if default_items_path(path) {
+        return true;
+    }
+    if !matches!(map.get_str("Items"), Some(Tag::List(_))) {
         return true;
     }
     let Some(items) = map.remove_str("Items") else {
@@ -1499,6 +1502,14 @@ mod tests {
         assert_eq!(scalar, before);
         assert!(!nest_items(&mut scalar, &nested));
         assert_eq!(scalar, before);
+        // A slotless mod's scalar `Items` is its own field: it neither moves nor comes back changed.
+        let mut own = Compound::new();
+        own.insert("Items".into(), Tag::Int(5));
+        let before = own.clone();
+        assert!(nest_items(&mut own, &nested));
+        assert_eq!(own, before);
+        lift_items(&mut own, &nested);
+        assert_eq!(own, before);
         // A packed record stays packed through canonicalization.
         let packed = canonical(&snbt(
             r#"{id:"minecraft:furnace",x:1,y:2,z:3,keepPacked:1b}"#,

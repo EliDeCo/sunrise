@@ -5545,15 +5545,53 @@ fn the_data_view_of_a_live_entity_normalizes_components_and_keep_packed() {
     let source = parse(r#"{id:"test:vault",x:1,y:2,z:3,components:5,keepPacked:1b}"#);
     let vault = decode_mod_block_entity("test:vault".into(), &source, 9, &path).unwrap();
     let entity = BlockEntity::Mod(Box::new(vault));
-    let current =
-        block_entity_encode::encode((1, 2, 3), &entity, "test:vault", &Default::default());
-    let overlaid = overlay_block_entity_source(
-        &source,
+    let overlay = |current: &Tag| {
+        overlay_block_entity_source(
+            &source,
+            &entity,
+            "minecraft:chest",
+            current,
+            &Default::default(),
+        )
+    };
+    // The command view: `components: {}` and no chunk-only `keepPacked`.
+    let command = overlay(&block_entity_encode::data(
+        (1, 2, 3),
         &entity,
-        "minecraft:chest",
-        &current,
+        "test:vault",
+        Default::default(),
+        &Default::default(),
+    ));
+    assert_eq!(command.get("components"), Some(&parse("{}")));
+    assert!(command.get("keepPacked").is_none());
+    // The chunk save: the writer's `keepPacked: 0b`, not the source's `1b`.
+    let chunk = overlay(&block_entity_encode::encode(
+        (1, 2, 3),
+        &entity,
+        "test:vault",
+        &Default::default(),
+    ));
+    assert_eq!(chunk.get("components"), Some(&parse("{}")));
+    assert_eq!(chunk.get("keepPacked"), Some(&Tag::Byte(0)));
+}
+
+#[test]
+fn a_slotless_mods_scalar_items_field_stays_top_level_across_a_save_and_reload() {
+    use crate::containers::BlockEntity;
+    let _declared = DeclaredContainer::new(0, &["Inventory", "Items"]);
+    let path = ["Inventory".to_string(), "Items".to_string()];
+    let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+    let tag = parse(r#"{id:"test:cable",x:1,y:2,z:3,Items:5}"#);
+    let cable = decode_mod_block_entity("test:cable".into(), &tag, 0, &path).unwrap();
+    assert_eq!(cable.nbt.get_str("Items"), Some(&Tag::Int(5)));
+    let saved = block_entity_encode::encode(
+        (1, 2, 3),
+        &BlockEntity::Mod(Box::new(cable)),
+        "test:cable",
         &Default::default(),
     );
-    assert_eq!(overlaid.get("components"), Some(&parse("{}")));
-    assert_eq!(overlaid.get("keepPacked"), Some(&Tag::Byte(0)));
+    assert_eq!(saved.get("Items"), Some(&Tag::Int(5)));
+    assert!(saved.get("Inventory").is_none());
+    let reloaded = decode_mod_block_entity("test:cable".into(), &saved, 0, &path).unwrap();
+    assert_eq!(reloaded.nbt.get_str("Items"), Some(&Tag::Int(5)));
 }
