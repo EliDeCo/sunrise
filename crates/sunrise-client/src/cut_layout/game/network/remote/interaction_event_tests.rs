@@ -350,7 +350,12 @@ pub(crate) fn with_interaction_client_game_at(
             game.with_here(|game, lp| {
                 let (client, _server) = Pipe::pair();
                 game.connect_local(lp, client, "InteractionTest").unwrap();
-                game.client.remote.as_mut().unwrap().logged_in = true;
+                // A session whose play packets go out: a request that is not sent gets no ack.
+                let (session, _peer, _keepalive) =
+                    sunrise_client::net::Session::packet_hold_probe();
+                let remote = game.client.remote.as_mut().unwrap();
+                remote.logged_in = true;
+                remote.session = session;
                 lp.common
                     .pl
                     .player

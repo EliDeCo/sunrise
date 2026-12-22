@@ -14,15 +14,16 @@ impl crate::game::ClientGame<'_> {
         source: BlockEntityDataSource,
         tag: &Tag,
     ) {
-        let key = (pos[0], pos[1], pos[2]);
         let Some(name) = self
             .client
             .remote
             .as_ref()
             .and_then(|r| r.builtin.get("minecraft:block_entity_type")?.name(kind))
+            .map(str::to_owned)
         else {
             return;
         };
+        let name = name.as_str();
         // A decorated pot is no block entity here: its tag is kept with the chunk.
         if name == "minecraft:decorated_pot" {
             if let Tag::Compound(fields) = tag
@@ -47,11 +48,28 @@ impl crate::game::ClientGame<'_> {
         let Tag::Compound(fields) = tag else {
             return;
         };
+        let live = self.load_live_entity_data(lp, pos, name, source, fields);
+        let kept = self.load_retained_entity_data(pos, name, source, fields);
+        if !live && !kept {
+            self.keep_entity_data_for_ack(pos, kind, source, tag);
+        }
+    }
+    /// Loads `fields` into the block entity at `pos` and says whether one of the packet's type is there.
+    fn load_live_entity_data(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        pos: [i32; 3],
+        name: &str,
+        source: BlockEntityDataSource,
+        fields: &sunrise_core::nbt::Compound,
+    ) -> bool {
+        let key = (pos[0], pos[1], pos[2]);
         // Only the declared type on one of its valid blocks accepts an update tag.
         // Nothing is drawn from it yet, so its section stays as it is.
         let block = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         if let Some(BlockEntity::Mod(m)) = lp.common.lv.world.block_entities.get_mut(&key) {
-            if m.id() == name
+            let matches = m.id() == name;
+            if matches
                 && sunrise_game_data::block_entity_types::valid(
                     &self.common.res.facts().get(block).name,
                     name,
@@ -62,13 +80,13 @@ impl crate::game::ClientGame<'_> {
                     self.notify_block_entity_data_received(lp, pos, source, fields);
                 }
             }
-            return;
+            return matches;
         }
         let Some(entity) = lp.common.lv.world.block_entities.get(&key) else {
-            return;
+            return false;
         };
         if entity.id() != name {
-            return;
+            return false;
         }
         if fields.is_empty() && !matches!(entity, BlockEntity::Conduit(_)) {
             if source == BlockEntityDataSource::UpdatePacket
@@ -80,7 +98,7 @@ impl crate::game::ClientGame<'_> {
                 let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
                 let _ = lp.common.lv.world.set(pos[0], pos[1], pos[2], state);
             }
-            return;
+            return true;
         }
         let mut full = fields.clone();
         full.insert("id".into(), Tag::String(name.into()));
@@ -102,6 +120,75 @@ impl crate::game::ClientGame<'_> {
             if command_block {
                 self.command_block_data_arrived(lp, key);
             }
+        }
+        true
+    }
+    /// Loads `fields` into the entity a prediction kept for the ack, which the live one's data
+    /// outdates; the world's entity and its identity stay as they are.
+    fn load_retained_entity_data(
+        &mut self,
+        pos: [i32; 3],
+        name: &str,
+        source: BlockEntityDataSource,
+        fields: &sunrise_core::nbt::Compound,
+    ) -> bool {
+        let Some(kept) = self
+            .client
+            .remote
+            .as_mut()
+            .and_then(|r| r.predictions.get_mut(&pos))
+            .and_then(|p| p.removed_entity.as_mut())
+            .filter(|kept| kept.entity.id() == name)
+        else {
+            return false;
+        };
+        if let BlockEntity::Mod(m) = &mut kept.entity {
+            let block = &self.common.res.facts().get(kept.state).name;
+            if sunrise_game_data::block_entity_types::valid(block, name) == Some(true) {
+                m.merge_update_tag(fields);
+            }
+            return true;
+        }
+        if fields.is_empty() && !matches!(kept.entity, BlockEntity::Conduit(_)) {
+            if source == BlockEntityDataSource::UpdatePacket
+                && let BlockEntity::TrialSpawner(s) = &mut kept.entity
+            {
+                s.next_spawn_data = None;
+            }
+            return true;
+        }
+        let mut full = fields.clone();
+        full.insert("id".into(), Tag::String(name.into()));
+        for (k, v) in ["x", "y", "z"].into_iter().zip(pos) {
+            full.insert(k.into(), Tag::Int(v));
+        }
+        if let Some((_, mut loaded)) = sunrise_sim::save::decode_block_entity(&Tag::Compound(full))
+        {
+            keep_client_state(Some(&kept.entity), &mut loaded);
+            kept.entity = loaded;
+        }
+        true
+    }
+    /// A block the server made authoritative waits behind its prediction: its entity data
+    /// is applied once the block shows, when the ack settles the cell.
+    fn keep_entity_data_for_ack(
+        &mut self,
+        pos: [i32; 3],
+        kind: i32,
+        source: BlockEntityDataSource,
+        tag: &Tag,
+    ) {
+        const KEPT: usize = 8;
+        if let Some(prediction) = self
+            .client
+            .remote
+            .as_mut()
+            .and_then(|r| r.predictions.get_mut(&pos))
+        {
+            if prediction.entity_data.len() == KEPT {
+                prediction.entity_data.remove(0);
+            }
+            prediction.entity_data.push((kind, source, tag.clone()));
         }
     }
     pub(in crate::game) fn remote_block_entity_packet(

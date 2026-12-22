@@ -930,24 +930,9 @@ impl crate::game::ClientGame<'_> {
         if let Ok(slot) = usize::try_from(p.slot) {
             self.remote_hand_slot_set(lp, slot, changed);
         }
-        match p.slot {
-            0..=35 => lp.common.pl.inventory[p.slot as usize] = stack,
-            36..=39 => lp.common.pl.armor[3 - (p.slot - 36) as usize] = stack,
-            // Inventory.EQUIPMENT_SLOT_MAPPING: SLOT_OFFHAND, SLOT_BODY_ARMOR, SLOT_SADDLE.
-            40 => lp.common.pl.offhand = stack,
-            41 => {
-                lp.common
-                    .pl
-                    .equipment
-                    .set(sunrise_items::equipment::BODY, stack);
-            }
-            42 => {
-                lp.common
-                    .pl
-                    .equipment
-                    .set(sunrise_items::equipment::SADDLE, stack);
-            }
-            _ => {}
+        // Inventory.setItem: a slot past the player's own is ignored.
+        if let Ok(slot) = u32::try_from(p.slot) {
+            self.client_set_inventory_slot(lp, slot, stack);
         }
         self.remote_synced_since(lp, &before);
     }

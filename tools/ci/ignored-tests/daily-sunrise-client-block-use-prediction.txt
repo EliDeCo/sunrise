@@ -1,0 +1,15 @@
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::client_block_use_writes_are_predicted_and_settled_by_the_ack lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::the_ack_settles_blocks_only_and_a_predicted_slot_waits_for_the_server_slot_sync lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::a_canceled_use_request_settles_its_predictions_at_once lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::a_delayed_use_never_lowers_the_pending_sequence_of_a_cell lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::a_cell_that_went_to_another_block_and_back_keeps_its_block_entity lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::an_item_part_after_the_block_sees_the_stack_the_block_part_wrote lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::a_spectators_click_opens_no_write_scope lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::a_click_outside_the_world_border_predicts_nothing_and_takes_no_sequence lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::a_use_request_the_writer_refuses_settles_its_predictions_at_once lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::a_server_block_entity_update_before_the_ack_reaches_the_kept_entity lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::abandoning_one_use_keeps_the_writes_of_another_use_on_the_same_cells lib daily resources
+sunrise-client cut_layout::game::remote::block_entity_data_tests::a_data_update_during_a_prediction_leaves_the_live_entity_alone_and_reaches_the_kept_one lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::the_items_predicted_in_a_creative_use_are_no_creative_edits lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::an_item_a_listener_put_in_the_hand_waits_out_its_cooldown lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::a_block_entity_the_server_made_authoritative_gets_its_data_at_the_ack lib daily resources

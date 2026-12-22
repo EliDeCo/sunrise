@@ -487,3 +487,16 @@ fn held_pressure_refuses_send_play_and_cross_passage_without_moving() {
         });
     });
 }
+
+#[test]
+fn dropping_an_overlap_hands_back_the_packets_it_discards() {
+    let mut holds = state();
+    let _first = holds.start("first").unwrap();
+    holds.queue("A");
+    let second = holds.start("second").unwrap();
+    holds.queue("B");
+    let mut dropped = Vec::new();
+    let ended = holds.discard_with("second", second, |packet| dropped.push(packet));
+    assert_eq!(ended, Ok(()));
+    assert_eq!(dropped, ["B"]);
+}

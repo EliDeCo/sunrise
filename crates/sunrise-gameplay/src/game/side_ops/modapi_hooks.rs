@@ -6,6 +6,10 @@ impl SideOps for crate::game::server_side::ServerState {
         false
     }
 
+    fn side_use_prediction(&self) -> Option<UsePrediction> {
+        None
+    }
+
     fn side_fire_pending_block_entity_loads(
         lp: &mut crate::game::server_side::ServerTurn,
         game: &mut Self::Game<'_>,
@@ -139,7 +143,7 @@ use mod_api::PlayerRef;
 use mod_api::SwimmingCheck;
 use std::sync::Arc;
 use sunrise_gameplay_common::game::commands_common::Target;
-use sunrise_gameplay_common::game::side_ops::modapi_hooks::SideOps;
+use sunrise_gameplay_common::game::side_ops::modapi_hooks::{SideOps, UsePrediction};
 use sunrise_gameplay_common::game::transactions::{LevelKey, PlayerCapture};
 use sunrise_items::creative_catalog::Catalog;
 use sunrise_items::creative_catalog::Holders;

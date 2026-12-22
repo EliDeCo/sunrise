@@ -6,6 +6,7 @@ use std::{
 };
 use sunrise_client_lib::net::Session;
 use sunrise_core::geometry::Vec3;
+use sunrise_gameplay_common::game::side_ops::modapi_hooks::UsePrediction;
 use sunrise_items::items::ItemStack;
 use sunrise_level::{
     chunk::Chunk,
@@ -305,6 +306,10 @@ pub struct Remote {
     /// sequence its block updates only replace the remembered state; then the block
     /// takes it.
     pub(in crate::game) predictions: HashMap<[i32; 3], Prediction>,
+    /// The use this client is predicting now, if one is open.
+    pub(in crate::game) use_prediction: Option<UsePrediction>,
+    /// The uses whose held request a mod dropped; the next input turn settles them.
+    pub(in crate::game) abandoned_uses: Vec<i32>,
     /// The entities the level held when its `LocalPlayer` was added
     /// (`ClientLevel.addEntity` on login or respawn): `ClientLevel.tickEntities`
     /// ticks in the order entities were added, so these tick before the
