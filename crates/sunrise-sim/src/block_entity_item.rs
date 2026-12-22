@@ -695,10 +695,13 @@ mod tests {
                 .and_then(|c| c.get("minecraft:custom_name")),
             Some(&Tag::String("Box".into()))
         );
-        // An item without a patch places no empty one, as a chunk saves it.
+        // An item without a patch places an empty one, as a chunk saves it.
         let mut bare = patch.clone();
         bare.remove(&JavaString::from("minecraft:custom_name"));
-        assert_eq!(place(&fresh, &bare, false).get("components"), None);
+        assert_eq!(
+            place(&fresh, &bare, false).get("components"),
+            Some(&Tag::Compound(Compound::new()))
+        );
         // Another type's data is ignored.
         let other = saved("{id:\"example:tank\",x:9,y:9,z:9}");
         assert_eq!(place(&other, &patch, false).get("Amount"), None);

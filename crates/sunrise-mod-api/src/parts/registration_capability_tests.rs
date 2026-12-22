@@ -367,6 +367,46 @@ mod tests {
     }
 
     #[test]
+    fn block_container_refuses_a_malformed_items_path_and_accepts_a_nested_one() {
+        let mut registrar = super::super::PartRegistrar::new("paths");
+        let path = |keys: &[&str]| keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
+        for (name, keys) in [
+            ("empty_key", &["Inventory", ""][..]),
+            ("reserved", &["components", "Items"][..]),
+            ("shapes", &["sunrise:published_shapes", "Items"][..]),
+            ("under_items", &["Items", "Stacks"][..]),
+            (
+                "too_deep",
+                &["a", "b", "c", "d", "e", "f", "g", "h", "Items"][..],
+            ),
+        ] {
+            let block = (&mut registrar as &mut dyn Registrar).block_key(&format!("paths:{name}"));
+            (&mut registrar as &mut dyn Registrar).block_container(
+                &block,
+                crate::ModContainer {
+                    slots: 1,
+                    items_path: path(keys),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(registrar.refused.len(), 5);
+        let nested = (&mut registrar as &mut dyn Registrar).block_key("paths:nested");
+        (&mut registrar as &mut dyn Registrar).block_container(
+            &nested,
+            crate::ModContainer {
+                slots: 1,
+                items_path: path(&["Inventory", "Items"]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(registrar.refused.len(), 5);
+        assert!(
+            (&mut registrar as &mut dyn Registrar).is_block_capability_registered(&ITEMS, &nested)
+        );
+    }
+
+    #[test]
     fn stock_storage_refuses_malformed_shapes_and_negative_energy() {
         let mut registrar = super::super::PartRegistrar::new("bad_storage");
 
@@ -422,6 +462,7 @@ mod tests {
                         crate::ModContainerInsertRule::Any,
                     ],
                     menu: None,
+                    items_path: Vec::new(),
                 },
             ),
         ];
@@ -533,6 +574,7 @@ mod tests {
                 outputs: vec![255],
                 insert_rules: Vec::new(),
                 menu: None,
+                items_path: Vec::new(),
             },
         );
         let tank = (&mut registrar as &mut dyn Registrar).block_key("bad_storage:valid_tank");

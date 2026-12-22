@@ -211,24 +211,24 @@ differ as each line below says:
 - `id`, `x`, `y`, `z`: removed from the payload when the entity loads and from
   `block_entity_save_additional`'s output; the engine writes them on full-metadata saves and
   `/data get block`. `replace_data` keeps them, and `BlockEntityRef::data` omits them.
-- `keepPacked`: reserved chunk bookkeeping key — avoid using it for mod data. A raw incoming
-  `keepPacked` can stay in the decoded payload and appear in hook payloads, while chunk saves omit
-  it and `/data get` and `BlockEntityRef::data` strip it.
+- `keepPacked`: reserved chunk bookkeeping key — avoid using it for mod data. Chunk saves write
+  `keepPacked: 0b` as Java does (a record saved packed stays `1b`), a load strips it from the
+  payload, and `/data get` and `BlockEntityRef::data` omit it.
 - `sunrise:published_shapes`: the shapes `set_shapes` publishes. Removed from the payload when the
   entity loads (invalid shapes are discarded from the resident shape state, though a matching raw
   source can still carry an invalid tag into disk or command output through the source overlay) and
   from `block_entity_save_additional`'s output. `replace_data` keeps the resident shape, and the
   shared serializer emits this field when a checked shape is present (clearing it omits the field
   there, though update tags can emit an empty compound).
-- `components`: the block entity's component patch (vanilla's `BlockEntity.components`), kept in the
-  payload. Placing an item copies unconsumed, non-removal entries from the item's component patch
-  here (excluding `minecraft:block_entity_data` and `minecraft:block_state`), and placement
-  canonicalization can omit an empty patch. Ctrl + Pick Block copies collected components onto the
-  picked item's own component patch (omitting values equal to item defaults) rather than into
-  `minecraft:block_entity_data`. A chunk save keeps `components` only when it is a nonempty
-  compound, while `/data get`, `BlockEntityRef::data`, `block_entity_load_additional`'s
-  `event.tag`, and `block_entity_save_additional`'s `event.tag` preserve an existing empty
-  `components: {}` without synthesizing one.
+- `components`: the block entity's component patch (vanilla's `BlockEntity.components`). Placing an
+  item copies unconsumed, non-removal entries from the item's component patch here (excluding
+  `minecraft:block_entity_data` and `minecraft:block_state`). Ctrl + Pick Block copies collected
+  components onto the picked item's own component patch (omitting values equal to item defaults)
+  rather than into `minecraft:block_entity_data`. A chunk save, `/data get` and
+  `BlockEntityRef::data` always write `components`, as `{}` when the patch is empty (or not a
+  compound), as Java 26.3 does; a load keeps a nonempty patch in the payload and drops an empty one,
+  so `block_entity_load_additional`'s `event.tag` and `block_entity_save_additional`'s `event.tag`
+  do not synthesize `components: {}`.
 - `sunrise:attachments`: the block entity's [attachments](../attachments.md), stored separately from
   the payload. Chunk load decodes a compound from this field into the attachment map, and chunk save
   overlays serialized persistent attachments when the entity has an attachment map (preserving a

@@ -1041,6 +1041,8 @@ fn loaded_payload(old: &Tag, payload: &Tag, replace: bool) -> Tag {
                 }
             }
         }
+        // A saved block entity always has a component patch, empty when it has none.
+        metadata.insert("components".into(), Tag::Compound(Compound::new()));
         Tag::Compound(metadata)
     } else {
         old.clone()
@@ -1083,6 +1085,28 @@ mod payload_tests {
             // A merge keeps the fields the payload omits; a replace drops them.
             assert_eq!(loaded.get("kept").is_some(), !replace);
         }
+    }
+
+    #[test]
+    fn replacing_with_the_data_an_entity_already_holds_loads_nothing() {
+        let old = Tag::Compound(Compound::from([
+            ("id".into(), Tag::String("test:bus".into())),
+            ("x".into(), Tag::Int(1)),
+            ("y".into(), Tag::Int(2)),
+            ("z".into(), Tag::Int(3)),
+            ("components".into(), Tag::Compound(Compound::new())),
+            ("fuel".into(), Tag::Int(1)),
+        ]));
+        let same = Tag::Compound(Compound::from([("fuel".into(), Tag::Int(1))]));
+        assert_eq!(loaded_payload(&old, &same, true), old);
+        assert_eq!(loaded_payload(&old, &same, false), old);
+        // A replace without a patch still clears one the entity holds.
+        let Tag::Compound(mut patched) = old.clone() else {
+            unreachable!()
+        };
+        let patch = Compound::from([("minecraft:custom_name".into(), Tag::String("Box".into()))]);
+        patched.insert("components".into(), Tag::Compound(patch));
+        assert_eq!(loaded_payload(&Tag::Compound(patched), &same, true), old);
     }
 }
 

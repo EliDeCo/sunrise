@@ -392,6 +392,7 @@ fn fixture(
                             faces: std::array::from_fn(|_| vec![0, 1]),
                             insert_rules: Vec::new(),
                             menu: None,
+                            items_path: Vec::new(),
                         }),
                     )]
                     .into_iter()
@@ -2004,6 +2005,7 @@ fn extract_notifications_cross_signal_each_tick_and_comparator_ticks_every_secon
                             faces: std::array::from_fn(|_| vec![0]),
                             insert_rules: Vec::new(),
                             menu: None,
+                            items_path: Vec::new(),
                         }),
                     )]
                     .into_iter()

@@ -26,11 +26,16 @@ pub fn encode_with(
     items: &crate::items::Items,
     save_additional: impl FnOnce(&ModBlockEntity) -> Option<Compound>,
 ) -> Tag {
-    let mut map = fields(e, block, extra, items, save_additional);
+    let mut map = fields(
+        e,
+        block,
+        extra,
+        items,
+        save_additional,
+        mod_items_path(block),
+    );
     crate::block_entity_nbt::write_metadata(&mut map, block_entity_id(e, block), [p.0, p.1, p.2]);
-    if !matches!(e, BlockEntity::Mod(_)) {
-        map.insert("keepPacked".into(), Tag::Byte(0));
-    }
+    map.insert("keepPacked".into(), Tag::Byte(0));
     Tag::Compound(map)
 }
 
@@ -64,12 +69,31 @@ pub fn data_with(
     items: &crate::items::Items,
     save_additional: impl FnOnce(&ModBlockEntity) -> Option<Compound>,
 ) -> Tag {
-    let mut map = fields(e, block, extra, items, save_additional);
+    let mut map = fields(
+        e,
+        block,
+        extra,
+        items,
+        save_additional,
+        mod_items_path(block),
+    );
     if matches!(e, BlockEntity::Mod(_)) {
         map.remove_str("keepPacked");
     }
     crate::block_entity_nbt::write_metadata(&mut map, block_entity_id(e, block), [p.0, p.1, p.2]);
     Tag::Compound(map)
+}
+
+/// The saved location of a mod block's item list: its container's `items_path`, empty for the
+/// top-level `Items`. A block without engine-managed slots keeps `Items` as the mod's own field.
+pub fn mod_items_path(block: &str) -> &'static [String] {
+    #[cfg(test)]
+    if let Some((slots, path)) = super::block_entity_decode::TEST_CONTAINER.get() {
+        return if slots == 0 { &[] } else { path };
+    }
+    mod_api::__private::parts_installation::block_container(block)
+        .filter(|container| container.slots > 0)
+        .map_or(&[], |container| container.items_path.as_slice())
 }
 
 /// Merge modeled stacks with saved rows the engine did not take ownership of.
@@ -120,6 +144,7 @@ fn fields(
     }: DataFields<'_>,
     items: &crate::items::Items,
     save_additional: impl FnOnce(&ModBlockEntity) -> Option<Compound>,
+    items_path: &[String],
 ) -> Compound {
     if let BlockEntity::Mod(m) = e {
         let edited = save_additional(m);
@@ -146,6 +171,15 @@ fn fields(
         if let Some(name) = custom_name {
             map.entry("CustomName".into())
                 .or_insert_with(|| name.clone());
+        }
+        if !matches!(map.get_str("components"), Some(Tag::Compound(_))) {
+            map.insert("components".into(), Tag::Compound(Compound::new()));
+        }
+        if !crate::block_entity_nbt::nest_items(&mut map, items_path) {
+            log::error!(
+                "mod block entity {} at {block}: items path {items_path:?} is blocked by a non-compound field; its inventory stays in the top-level Items",
+                m.id()
+            );
         }
         return map;
     }
@@ -387,5 +421,72 @@ mod tests {
             .get("keepPacked"),
             Some(&Tag::Byte(0))
         );
+    }
+
+    #[test]
+    fn a_nested_items_path_saves_and_loads_both_ways() {
+        use crate::{containers::ModBlockEntityFields, items::ItemStack};
+        let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+        let path = ["Inventory".to_string(), "Items".to_string()];
+        let save = |entity: ModBlockEntity| {
+            let entity = BlockEntity::Mod(Box::new(entity));
+            let mut map = fields(
+                &entity,
+                "test:vault",
+                DataFields::default(),
+                &Default::default(),
+                |_| None,
+                &path,
+            );
+            crate::block_entity_nbt::write_metadata(&mut map, "test:vault", [1, 2, 3]);
+            Tag::Compound(map)
+        };
+        let nbt = parse("{Inventory:{Extra:1b}}");
+        let Tag::Compound(nbt) = nbt else {
+            unreachable!()
+        };
+        let filled = save(ModBlockEntity::new(
+            "test:vault".into(),
+            ModBlockEntityFields {
+                nbt: nbt.clone(),
+                items: vec![None, Some(ItemStack::new("minecraft:stone", 4))],
+                ..Default::default()
+            },
+        ));
+        assert!(filled.get("Items").is_none());
+        assert_eq!(
+            filled.get("Inventory"),
+            Some(&parse(
+                r#"{Extra:1b,Items:[{Slot:1b,id:"minecraft:stone",count:4}]}"#
+            ))
+        );
+        let loaded = crate::save::block_entity_decode::decode_mod_block_entity(
+            "test:vault".into(),
+            &filled,
+            9,
+            &path,
+        )
+        .unwrap();
+        assert_eq!(loaded.items[1], Some(ItemStack::new("minecraft:stone", 4)));
+        assert_eq!(loaded.nbt, nbt);
+        // Empty: no list, and no compound the mod did not have.
+        let empty = save(ModBlockEntity::new(
+            "test:vault".into(),
+            ModBlockEntityFields::default(),
+        ));
+        assert!(empty.get("Items").is_none() && empty.get("Inventory").is_none());
+        // A Java world's nested list loads, then saves back where it was.
+        let java = parse(
+            r#"{id:"test:vault",x:1,y:2,z:3,Inventory:{Items:[{Slot:0b,id:"minecraft:dirt",count:2}]}}"#,
+        );
+        let loaded = crate::save::block_entity_decode::decode_mod_block_entity(
+            "test:vault".into(),
+            &java,
+            9,
+            &path,
+        )
+        .unwrap();
+        assert_eq!(loaded.items[0], Some(ItemStack::new("minecraft:dirt", 2)));
+        assert_eq!(save(loaded).get("Inventory"), java.get("Inventory"));
     }
 }

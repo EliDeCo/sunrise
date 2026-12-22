@@ -2112,9 +2112,11 @@ fn native_saved_ids_must_match_the_declared_block_membership() {
 
 #[test]
 fn queued_client_update_fields_are_not_saved_or_taken_by_a_save() {
-    let saved = sunrise_core::nbt::parse_snbt(r#"{id:"test:machine",x:5,y:-60,z:12,progress:7}"#)
-        .unwrap()
-        .0;
+    let saved = sunrise_core::nbt::parse_snbt(
+        r#"{id:"test:machine",x:5,y:-60,z:12,progress:7,components:{},keepPacked:0b}"#,
+    )
+    .unwrap()
+    .0;
     let (pos, entity) = decode_block_entity(&saved).unwrap();
     let crate::containers::BlockEntity::Mod(machine) = &entity else {
         panic!("not a mod's");
@@ -2296,7 +2298,7 @@ fn a_slot_write_grows_a_mod_holder_only_to_that_slot() {
 #[test]
 fn mod_block_entity_round_trips() {
     let saved = sunrise_core::nbt::parse_snbt(
-        r#"{id:"gtmod:macerator",x:5,y:-60,z:12,energy:1200L,progress:7,Items:[{Slot:0b,id:"minecraft:iron_ore",count:3}]}"#,
+        r#"{id:"gtmod:macerator",x:5,y:-60,z:12,energy:1200L,progress:7,Items:[{Slot:0b,id:"minecraft:iron_ore",count:3}],components:{},keepPacked:0b}"#,
     )
     .unwrap()
     .0;
@@ -2326,10 +2328,11 @@ fn mod_block_entity_round_trips() {
         r#"Items:[{Slot:0b,id:"minecraft:air",count:1}]"#,
         r#"Items:[{Slot:0b,id:"minecraft:stone",count:1,note:"mine"}]"#,
     ] {
-        let saved =
-            sunrise_core::nbt::parse_snbt(&format!(r#"{{id:"gtmod:cable",x:0,y:0,z:0,{items}}}"#))
-                .unwrap()
-                .0;
+        let saved = sunrise_core::nbt::parse_snbt(&format!(
+            r#"{{id:"gtmod:cable",x:0,y:0,z:0,{items},components:{{}},keepPacked:0b}}"#
+        ))
+        .unwrap()
+        .0;
         let (pos, back) = decode_block_entity(&saved).expect("mod block entity");
         let crate::containers::BlockEntity::Mod(m) = &back else {
             panic!("not a mod's");
@@ -2364,7 +2367,7 @@ fn mod_block_entity_round_trips() {
     );
     // Saved again, they are written in slot order.
     let reordered = sunrise_core::nbt::parse_snbt(
-        r#"{id:"gtmod:macerator",x:5,y:-60,z:12,Items:[{Slot:0b,id:"minecraft:iron_ore",count:3},{Slot:2b,id:"minecraft:stone",count:2}]}"#,
+        r#"{id:"gtmod:macerator",x:5,y:-60,z:12,Items:[{Slot:0b,id:"minecraft:iron_ore",count:3},{Slot:2b,id:"minecraft:stone",count:2}],components:{},keepPacked:0b}"#,
     )
     .unwrap()
     .0;
@@ -2378,9 +2381,11 @@ fn mod_block_entity_round_trips() {
         r#"Items:[{Slot:1b,id:"minecraft:stone",count:1},{Slot:1b,id:"minecraft:dirt",count:1}]"#;
     let modeled = [Some(crate::items::ItemStack::new("minecraft:stone", 1))];
     let parse = |items| {
-        sunrise_core::nbt::parse_snbt(&format!(r#"{{id:"gtmod:cable",x:0,y:0,z:0,{items}}}"#))
-            .unwrap()
-            .0
+        sunrise_core::nbt::parse_snbt(&format!(
+            r#"{{id:"gtmod:cable",x:0,y:0,z:0,{items},components:{{}},keepPacked:0b}}"#
+        ))
+        .unwrap()
+        .0
     };
     for (input, output, slots) in [
         (
@@ -2449,8 +2454,8 @@ fn mod_block_entity_item_slots_round_trip_as_unsigned_bytes() {
     );
 
     // Reloading with the declared shape restores slots 0 and 255.
-    let reloaded =
-        decode_mod_block_entity("test:vault".into(), &encoded, 256).expect("declared mod vault");
+    let reloaded = decode_mod_block_entity("test:vault".into(), &encoded, 256, &[])
+        .expect("declared mod vault");
     assert_eq!(reloaded.items.len(), 256);
     assert_eq!(reloaded.items[0].as_ref(), Some(&stone));
     assert_eq!(reloaded.items[255].as_ref(), Some(&iron));
@@ -2470,7 +2475,8 @@ fn mod_block_entity_item_slots_round_trip_as_unsigned_bytes() {
     let mixed = parse(
         r#"{id:"test:vault",x:4,y:64,z:-2,Items:[{Slot:0b,id:"minecraft:stone",count:3},{Slot:256,id:"minecraft:dirt",count:7},{Slot:-1,id:"minecraft:coal",count:1},{Slot:1,id:"minecraft:sand",count:1},{Slot:5b,id:"minecraft:dirt",count:1},{Slot:5b,id:"minecraft:dirt",count:2},{Slot:9b,id:"minecraft:dirt",count:1},{raw:"no slot"}]}"#,
     );
-    let bounded = decode_mod_block_entity("test:vault".into(), &mixed, 9).expect("bounded vault");
+    let bounded =
+        decode_mod_block_entity("test:vault".into(), &mixed, 9, &[]).expect("bounded vault");
     assert_eq!(bounded.items[0].as_ref(), Some(&stone));
     assert!(bounded.items.iter().skip(1).all(Option::is_none));
     assert_eq!(
@@ -2481,7 +2487,8 @@ fn mod_block_entity_item_slots_round_trip_as_unsigned_bytes() {
     );
 
     // Slotless declared shape keeps Items verbatim in nbt.
-    let slotless = decode_mod_block_entity("test:vault".into(), &encoded, 0).expect("slotless");
+    let slotless =
+        decode_mod_block_entity("test:vault".into(), &encoded, 0, &[]).expect("slotless");
     assert!(slotless.items.is_empty());
     assert_eq!(slotless.nbt.get_str("Items"), encoded.get("Items"));
 
@@ -2490,7 +2497,7 @@ fn mod_block_entity_item_slots_round_trip_as_unsigned_bytes() {
         r#"{id:"test:vault",x:4,y:64,z:-2,Items:[{Slot:0b,raw:"low"},{Slot:256,raw:"high"}]}"#,
     );
     let mut claimed =
-        decode_mod_block_entity("test:vault".into(), &opaque, 256).expect("opaque rows");
+        decode_mod_block_entity("test:vault".into(), &opaque, 256, &[]).expect("opaque rows");
     assert!(claimed.has_opaque_item_slot(0));
     claimed.items.resize(256, None);
     *claimed.item_slot_mut(0) = Some(dirt.clone());
@@ -5297,4 +5304,299 @@ fn sunrise_generated_structures_migrate_without_overwriting_collisions() {
     );
     assert_eq!(fs::read(&canonical_collision).unwrap(), b"canonical-shared");
     assert_eq!(fs::read(&legacy_collision).unwrap(), b"old-shared");
+}
+
+#[test]
+fn mod_block_entity_save_writes_components_and_keep_packed_and_reloads_unchanged() {
+    use crate::containers::BlockEntity;
+    let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+    let empty = Tag::Compound(Compound::new());
+    for source in [
+        r#"{id:"test:machine",x:5,y:64,z:7,progress:3}"#,
+        r#"{id:"test:machine",x:5,y:64,z:7,progress:3,components:{"minecraft:custom_name":"Mill"}}"#,
+    ] {
+        let (pos, entity) = decode_block_entity(&parse(source)).expect("mod block entity");
+        assert!(matches!(entity, BlockEntity::Mod(_)));
+        let saved = block_entity_encode::encode(pos, &entity, "test:machine", &Default::default());
+        assert_eq!(saved.get("keepPacked"), Some(&Tag::Byte(0)), "{source}");
+        let patch = parse(source).get("components").cloned();
+        assert_eq!(
+            saved.get("components"),
+            Some(&patch.unwrap_or(empty.clone()))
+        );
+        // The command view has `components` but no chunk-only `keepPacked`.
+        let shown = block_entity_encode::data(
+            pos,
+            &entity,
+            "test:machine",
+            Default::default(),
+            &Default::default(),
+        );
+        assert!(shown.get("keepPacked").is_none());
+        assert_eq!(shown.get("components"), saved.get("components"));
+        // A restart reads the saved entity and writes the same bytes.
+        let (_, reloaded) = decode_block_entity(&saved).expect("reloaded");
+        assert_eq!(
+            block_entity_encode::encode(pos, &reloaded, "test:machine", &Default::default()),
+            saved
+        );
+    }
+}
+
+#[test]
+fn a_chunk_save_writes_components_and_keep_packed_for_a_mod_block_entity() {
+    let (reg, biomes) = loot_tests::fixture();
+    let chest = reg.default_state("minecraft:chest").unwrap();
+    let mut chunk = Chunk::empty(0, 0);
+    chunk.set(1, 64, 2, chest.0);
+    let entity = sunrise_core::nbt::parse_snbt(r#"{id:"test:machine",x:1,y:64,z:2,progress:3}"#)
+        .unwrap()
+        .0;
+    let (pos, entity) = decode_block_entity(&entity).expect("mod block entity");
+    chunk.block_entities.push((pos, entity));
+    let saved = encode_with(
+        &chunk,
+        &reg,
+        &biomes,
+        None,
+        LevelShape::OVERWORLD,
+        &Default::default(),
+    );
+    let Some(Tag::List(list)) = saved.tag.get("block_entities") else {
+        panic!("no block entities");
+    };
+    assert_eq!(list[0].get("keepPacked"), Some(&Tag::Byte(0)));
+    assert_eq!(
+        list[0].get("components"),
+        Some(&Tag::Compound(Compound::new()))
+    );
+    assert_eq!(list[0].get("progress"), Some(&Tag::Int(3)));
+}
+
+#[test]
+fn a_nested_items_path_loads_into_the_slots_and_a_default_path_is_unchanged() {
+    let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+    let nested = ["Inventory".to_string(), "Items".to_string()];
+    let filled = parse(
+        r#"{id:"test:vault",x:1,y:2,z:3,Inventory:{Items:[{Slot:1b,id:"minecraft:stone",count:4}],Extra:1b}}"#,
+    );
+    let vault = decode_mod_block_entity("test:vault".into(), &filled, 9, &nested).unwrap();
+    assert_eq!(
+        vault.items[1],
+        Some(crate::items::ItemStack::new("minecraft:stone", 4))
+    );
+    assert!(vault.nbt.get_str("Items").is_none());
+    assert_eq!(vault.nbt.get_str("Inventory"), Some(&parse("{Extra:1b}")));
+    let empty = parse(r#"{id:"test:vault",x:1,y:2,z:3,Inventory:{Items:[]}}"#);
+    let vault = decode_mod_block_entity("test:vault".into(), &empty, 9, &nested).unwrap();
+    assert!(vault.items.iter().all(Option::is_none));
+    assert!(vault.nbt.get_str("Inventory").is_none());
+    // The default path leaves a nested compound the mod's own.
+    let vault = decode_mod_block_entity("test:vault".into(), &filled, 9, &[]).unwrap();
+    assert!(vault.items.iter().all(Option::is_none));
+    assert!(vault.nbt.get_str("Inventory").is_some());
+}
+
+/// Declares `slots` and `path` as every block's container for this test thread.
+struct DeclaredContainer;
+impl DeclaredContainer {
+    fn new(slots: usize, path: &[&str]) -> Self {
+        let path: &'static [String] = Box::leak(
+            path.iter()
+                .map(|key| key.to_string())
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        block_entity_decode::TEST_CONTAINER.set(Some((slots, path)));
+        Self
+    }
+}
+impl Drop for DeclaredContainer {
+    fn drop(&mut self) {
+        block_entity_decode::TEST_CONTAINER.set(None);
+    }
+}
+
+#[test]
+fn a_legacy_top_level_inventory_migrates_to_the_declared_path_through_a_chunk_save() {
+    use crate::{containers::BlockEntity, items::ItemStack};
+    let _declared = DeclaredContainer::new(9, &["Inventory", "Items"]);
+    let path = ["Inventory".to_string(), "Items".to_string()];
+    let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+    let (reg, biomes) = loot_tests::fixture();
+    let chest = reg.default_state("minecraft:chest").unwrap();
+    let legacy = parse(
+        r#"{id:"test:vault",x:1,y:64,z:2,Items:[{Slot:0b,id:"minecraft:stone",count:2},{Slot:1b,id:"minecraft:dirt",count:3}]}"#,
+    );
+    let mut vault = decode_mod_block_entity("test:vault".into(), &legacy, 9, &path).unwrap();
+    // The legacy list is still the top-level `Items` until saved.
+    assert_eq!(vault.items[0], Some(ItemStack::new("minecraft:stone", 2)));
+    *vault.item_slot_mut(0) = None;
+    *vault.item_slot_mut(1) = Some(ItemStack::new("minecraft:gold_ingot", 5));
+    let mut chunk = Chunk::empty(0, 0);
+    chunk.set(1, 64, 2, chest.0);
+    chunk
+        .block_entities
+        .push(((1, 64, 2), BlockEntity::Mod(Box::new(vault))));
+    chunk.saved = Some(Arc::new(ChunkExtras {
+        block_entity_sources: vec![((1, 64, 2), legacy)],
+        ..ChunkExtras::default()
+    }));
+    let saved = encode_with(
+        &chunk,
+        &reg,
+        &biomes,
+        None,
+        LevelShape::OVERWORLD,
+        &Default::default(),
+    );
+    let Some(Tag::List(list)) = saved.tag.get("block_entities") else {
+        panic!("no block entities");
+    };
+    let record = &list[0];
+    assert!(
+        record.get("Items").is_none(),
+        "stale legacy list restored: {record:?}"
+    );
+    assert_eq!(
+        record.get("Inventory"),
+        Some(&parse(
+            r#"{Items:[{Slot:1b,id:"minecraft:gold_ingot",count:5}]}"#
+        ))
+    );
+    let reloaded = decode_mod_block_entity("test:vault".into(), record, 9, &path).unwrap();
+    assert_eq!(reloaded.items[0], None);
+    assert_eq!(
+        reloaded.items[1],
+        Some(ItemStack::new("minecraft:gold_ingot", 5))
+    );
+}
+
+#[test]
+fn a_nested_list_wins_over_a_stale_top_level_list_on_load() {
+    use crate::items::ItemStack;
+    let path = ["Inventory".to_string(), "Items".to_string()];
+    let tag = sunrise_core::nbt::parse_snbt(
+        r#"{id:"test:vault",x:1,y:2,z:3,Items:[{Slot:0b,id:"minecraft:stone",count:2}],Inventory:{Items:[{Slot:1b,id:"minecraft:dirt",count:3}]}}"#,
+    )
+    .unwrap()
+    .0;
+    let vault = decode_mod_block_entity("test:vault".into(), &tag, 9, &path).unwrap();
+    assert_eq!(vault.items[0], None);
+    assert_eq!(vault.items[1], Some(ItemStack::new("minecraft:dirt", 3)));
+}
+
+#[test]
+fn malformed_components_and_an_explicitly_empty_nested_list_round_trip() {
+    use crate::containers::BlockEntity;
+    let path = ["Inventory".to_string(), "Items".to_string()];
+    let _declared = DeclaredContainer::new(9, &["Inventory", "Items"]);
+    let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+    let java = parse(r#"{id:"test:vault",x:1,y:2,z:3,components:5,Inventory:{Items:[],Extra:1b}}"#);
+    let vault = decode_mod_block_entity("test:vault".into(), &java, 9, &path).unwrap();
+    let entity = BlockEntity::Mod(Box::new(vault));
+    for tag in [
+        block_entity_encode::encode((1, 2, 3), &entity, "test:vault", &Default::default()),
+        block_entity_encode::data(
+            (1, 2, 3),
+            &entity,
+            "test:vault",
+            Default::default(),
+            &Default::default(),
+        ),
+    ] {
+        assert_eq!(tag.get("components"), Some(&parse("{}")));
+        assert_eq!(tag.get("Inventory"), Some(&parse("{Items:[],Extra:1b}")));
+        assert!(tag.get("Items").is_none());
+    }
+}
+
+#[test]
+fn a_malformed_nested_leaf_keeps_the_legacy_inventory_on_load_and_save() {
+    use crate::{containers::BlockEntity, items::ItemStack};
+    let _declared = DeclaredContainer::new(9, &["Inventory", "Items"]);
+    let path = ["Inventory".to_string(), "Items".to_string()];
+    let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+    let tag = parse(
+        r#"{id:"test:vault",x:1,y:2,z:3,Items:[{Slot:0b,id:"minecraft:stone",count:2}],Inventory:{Items:5}}"#,
+    );
+    let vault = decode_mod_block_entity("test:vault".into(), &tag, 9, &path).unwrap();
+    assert_eq!(vault.items[0], Some(ItemStack::new("minecraft:stone", 2)));
+    assert_eq!(vault.nbt.get_str("Inventory"), Some(&parse("{Items:5}")));
+    let saved = block_entity_encode::encode(
+        (1, 2, 3),
+        &BlockEntity::Mod(Box::new(vault)),
+        "test:vault",
+        &Default::default(),
+    );
+    assert_eq!(saved.get("Inventory"), Some(&parse("{Items:5}")));
+    assert_eq!(
+        saved.get("Items"),
+        Some(&parse(r#"[{Slot:0b,id:"minecraft:stone",count:2}]"#))
+    );
+}
+
+#[test]
+fn the_data_view_of_a_live_entity_normalizes_components_and_keep_packed() {
+    use crate::containers::BlockEntity;
+    let _declared = DeclaredContainer::new(9, &["Inventory", "Items"]);
+    let path = ["Inventory".to_string(), "Items".to_string()];
+    let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+    let source = parse(r#"{id:"test:vault",x:1,y:2,z:3,components:5,keepPacked:1b}"#);
+    let vault = decode_mod_block_entity("test:vault".into(), &source, 9, &path).unwrap();
+    let entity = BlockEntity::Mod(Box::new(vault));
+    let overlay = |current: &Tag| {
+        overlay_block_entity_source(
+            &source,
+            &entity,
+            "minecraft:chest",
+            current,
+            &Default::default(),
+        )
+    };
+    // The command view: `components: {}` and no chunk-only `keepPacked`.
+    let command = overlay(&block_entity_encode::data(
+        (1, 2, 3),
+        &entity,
+        "test:vault",
+        Default::default(),
+        &Default::default(),
+    ));
+    assert_eq!(command.get("components"), Some(&parse("{}")));
+    assert!(command.get("keepPacked").is_none());
+    // The chunk save: the writer's `keepPacked: 0b`, not the source's `1b`.
+    let chunk = overlay(&block_entity_encode::encode(
+        (1, 2, 3),
+        &entity,
+        "test:vault",
+        &Default::default(),
+    ));
+    assert_eq!(chunk.get("components"), Some(&parse("{}")));
+    assert_eq!(chunk.get("keepPacked"), Some(&Tag::Byte(0)));
+}
+
+#[test]
+fn a_slotless_mods_scalar_items_field_stays_top_level_across_a_save_and_reload() {
+    use crate::containers::BlockEntity;
+    let _declared = DeclaredContainer::new(0, &["Inventory", "Items"]);
+    let path = ["Inventory".to_string(), "Items".to_string()];
+    let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+    let tag = parse(r#"{id:"test:cable",x:1,y:2,z:3,Items:5,Inventory:{Items:[]}}"#);
+    let cable = decode_mod_block_entity("test:cable".into(), &tag, 0, &path).unwrap();
+    assert_eq!(cable.nbt.get_str("Items"), Some(&Tag::Int(5)));
+    assert_eq!(cable.nbt.get_str("Inventory"), Some(&parse("{Items:[]}")));
+    let saved = block_entity_encode::encode(
+        (1, 2, 3),
+        &BlockEntity::Mod(Box::new(cable)),
+        "test:cable",
+        &Default::default(),
+    );
+    assert_eq!(saved.get("Items"), Some(&Tag::Int(5)));
+    assert_eq!(saved.get("Inventory"), Some(&parse("{Items:[]}")));
+    let reloaded = decode_mod_block_entity("test:cable".into(), &saved, 0, &path).unwrap();
+    assert_eq!(reloaded.nbt.get_str("Items"), Some(&Tag::Int(5)));
+    assert_eq!(
+        reloaded.nbt.get_str("Inventory"),
+        Some(&parse("{Items:[]}"))
+    );
 }
