@@ -14,8 +14,9 @@ pub enum MobCrossbowError {
     /// The handle names no live mob of the server level: gone, removed, dying
     /// or the Ender Dragon.
     Stale,
-    /// A transaction is open, or the mob is held out of the level for its own
-    /// tick.
+    /// A transaction is open (the level tick's own around each listener
+    /// too), a suspended one is parked, the mob's crossbow is mid-volley, or
+    /// the mob is held out of the level for its own tick.
     Busy,
     /// The hand holds no `minecraft:crossbow`.
     NotCrossbow,
@@ -28,8 +29,8 @@ pub enum MobCrossbowError {
     NothingDrawn,
     /// Firing: the crossbow holds no projectiles.
     NotLoaded,
-    /// Firing: the aim is zero, or it, the power or the inaccuracy is not
-    /// finite.
+    /// Firing: the aim is zero, too long to normalise or not finite, the power
+    /// is not in `0..=10`, or the inaccuracy is not in `0..=100`.
     InvalidShot,
 }
 

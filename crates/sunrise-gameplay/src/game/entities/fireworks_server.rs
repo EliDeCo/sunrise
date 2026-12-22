@@ -616,8 +616,9 @@ impl crate::game::ServerGame<'_> {
             .actor_conn()
             .filter(|_| owner == Some(Who::Player));
         let key = self.spawn_rocket(lp, base, rocket, own)?;
-        self.lan_add_joined(lp, key);
-        Some(key)
+        let id = lp.common.lv.store.base(key)?.id.get();
+        // `addFreshEntity`: a join listener may keep it out, and the rocket is then not launched.
+        self.add_fresh(lp, key, id).then_some(key)
     }
     /// `FireworkRocketItem.useOn`: launch from the clicked point.
     pub fn launch_firework(
