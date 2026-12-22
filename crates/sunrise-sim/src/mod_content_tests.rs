@@ -2307,46 +2307,33 @@ fn declared_stew_effects_generate_food_and_search_variants_and_work_in_recipes()
     fs::remove_dir_all(scratch).unwrap();
 }
 
-#[test]
-fn mod_flower_stews_follow_the_mods_registration_order() {
-    use crate::items::ItemStack;
-    use sunrise_items::creative_catalog::{Catalog, Holders, Parameters};
-    use sunrise_mod_package::content::{Block, StewEffect};
-    use sunrise_world::loot::PackOverlay;
-
-    let base = stew_base("stew-order");
-    let scratch = base.parent().unwrap();
-    let mut m = folder_mod(
-        &scratch.join("good"),
-        &[("sunrise-mod.toml", &manifest("testmod", ""))],
-    );
-    let flower = |id: &str, duration| Block {
+/// A block whose stew is luck for `duration`, which tells the flowers apart.
+fn stew_flower(id: &str, duration: i32) -> sunrise_mod_package::content::Block {
+    sunrise_mod_package::content::Block {
         id: id.into(),
         template: "minecraft:test".into(),
         item: true,
-        suspicious_stew_effects: Some(vec![StewEffect {
+        suspicious_stew_effects: Some(vec![sunrise_mod_package::content::StewEffect {
             id: "minecraft:luck".into(),
             duration,
         }]),
-        ..Block::default()
-    };
-    m.content
-        .declare(
-            &[
-                flower("testmod:z_flower", 11),
-                flower("testmod:a_flower", 22),
-            ],
-            &[],
-        )
-        .unwrap();
+        ..Default::default()
+    }
+}
+
+/// Each Food & Drinks stew's first effect with `mods` loaded in this order.
+fn food_stews(base: &Path, mods: &[ContentMod]) -> Vec<(String, i32)> {
+    use sunrise_items::creative_catalog::{Catalog, Holders, Parameters};
+    use sunrise_world::loot::PackOverlay;
+
+    let scratch = base.parent().unwrap();
     let root = scratch.join("out");
-    let mods = [m];
-    build_fixture(&base, Path::new(""), &mods, &root).unwrap();
+    build_fixture(base, Path::new(""), mods, &root).unwrap();
     let resources = resolved_server_resources(
-        &base,
+        base,
         root.clone(),
         Path::new(""),
-        &mods,
+        mods,
         scratch.join("cache"),
     )
     .unwrap();
@@ -2365,24 +2352,78 @@ fn mod_flower_stews_follow_the_mods_registration_order() {
         items: &items,
     };
     let lists = catalog.build(params, None, |_, _, _| {});
-    let stews: Vec<(&str, i32)> = lists[0]
+    lists[0]
         .display
         .iter()
-        .filter(|stack: &&ItemStack| &*stack.item == "minecraft:suspicious_stew")
+        .filter(|stack| &*stack.item == "minecraft:suspicious_stew")
         .map(|stack| {
             let (id, ticks) = &stack.data().unwrap().stew_effects[0];
-            (&**id, *ticks)
+            (id.to_string(), *ticks)
         })
-        .collect();
-    assert_eq!(
-        stews,
-        [
-            ("minecraft:night_vision", 100),
-            ("minecraft:blindness", 220),
-            ("minecraft:luck", 11),
-            ("minecraft:luck", 22),
-        ]
+        .collect()
+}
+
+/// The two vanilla stews, then luck stews of these durations.
+fn stews_after_vanilla(durations: [i32; 2]) -> Vec<(String, i32)> {
+    [("night_vision", 100), ("blindness", 220)]
+        .into_iter()
+        .chain(durations.map(|duration| ("luck", duration)))
+        .map(|(id, ticks)| (format!("minecraft:{id}"), ticks))
+        .collect()
+}
+
+#[test]
+fn mod_flower_stews_follow_the_mods_registration_order() {
+    let base = stew_base("stew-order");
+    let scratch = base.parent().unwrap();
+    let mut m = folder_mod(
+        &scratch.join("good"),
+        &[("sunrise-mod.toml", &manifest("testmod", ""))],
     );
+    m.content
+        .declare(
+            &[
+                stew_flower("testmod:z_flower", 11),
+                stew_flower("testmod:a_flower", 22),
+            ],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(food_stews(&base, &[m]), stews_after_vanilla([11, 22]));
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn mod_flower_stews_follow_mod_load_order() {
+    use sunrise_mod_package::dependencies::{Overrides, resolve_manifests};
+    use sunrise_mod_package::manifest::Side;
+
+    let base = stew_base("stew-load-order");
+    let scratch = base.parent().unwrap();
+    let mut mods = Vec::new();
+    let mut manifests = Vec::new();
+    for (id, dependencies, duration) in [
+        ("aaddon", "[dependencies]\nzbase = \"*\"\n", 22),
+        ("zbase", "", 11),
+    ] {
+        let dir = scratch.join(id);
+        let text = manifest(id, "") + dependencies;
+        let mut m = folder_mod(&dir, &[("sunrise-mod.toml", &text)]);
+        m.content
+            .declare(&[stew_flower(&format!("{id}:flower"), duration)], &[])
+            .unwrap();
+        mods.push(Some(m));
+        manifests.push(sunrise_mod_package::Package::read(&dir).unwrap().manifest);
+    }
+    let order = resolve_manifests(
+        &manifests.iter().collect::<Vec<_>>(),
+        Side::Both,
+        &Overrides::default(),
+    )
+    .unwrap()
+    .order;
+    let mods: Vec<ContentMod> = order.into_iter().filter_map(|i| mods[i].take()).collect();
+    assert_eq!(food_stews(&base, &mods), stews_after_vanilla([11, 22]));
     fs::remove_dir_all(scratch).unwrap();
 }
 

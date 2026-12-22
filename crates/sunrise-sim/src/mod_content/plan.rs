@@ -724,8 +724,8 @@ impl<'a> Plan<'a> {
                 });
             }
         }
-        // Java's item registry order within a mod: what generated creative rows follow, not the ids.
-        let item_registration_order = sorted
+        // Java's item registry order (`mods` is in load order): creative rows follow it, ids don't.
+        let item_registration_order = mods
             .iter()
             .flat_map(|m| {
                 let blocks = m.content.blocks.iter().filter(|b| b.item).map(|b| &b.id);
