@@ -5727,3 +5727,52 @@ fn a_slotless_mods_scalar_items_field_stays_top_level_across_a_save_and_reload()
         Some(&parse("{Items:[]}"))
     );
 }
+
+#[test]
+fn placing_a_legacy_item_onto_an_empty_nested_container_keeps_its_items() {
+    use crate::{
+        block_entity_item,
+        containers::{BlockEntity, ModBlockEntity},
+        items::ItemStack,
+    };
+    let _declared = DeclaredContainer::new(9, &["Inventory", "Items"]);
+    let path = ["Inventory".to_string(), "Items".to_string()];
+    let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+
+    let empty = BlockEntity::Mod(Box::new(ModBlockEntity::new(
+        "test:vault".into(),
+        Default::default(),
+    )));
+    let saved = block_entity_encode::data(
+        (1, 2, 3),
+        &empty,
+        "test:vault",
+        Default::default(),
+        &Default::default(),
+    );
+    assert_eq!(saved.get("Inventory"), Some(&parse("{Items:[]}")));
+
+    let Tag::Compound(components) = parse(
+        r#"{"minecraft:block_entity_data":{id:"test:vault",Items:[{Slot:0b,id:"minecraft:stone",count:2}]}}"#,
+    ) else {
+        unreachable!()
+    };
+    let placed = block_entity_item::place(&saved, &components, false);
+    let vault = decode_mod_block_entity("test:vault".into(), &placed, 9, &path).unwrap();
+    assert_eq!(vault.items[0], Some(ItemStack::new("minecraft:stone", 2)));
+    assert!(vault.nbt.get_str("Inventory").is_none());
+
+    let resaved = block_entity_encode::encode(
+        (1, 2, 3),
+        &BlockEntity::Mod(Box::new(vault)),
+        "test:vault",
+        &Default::default(),
+    );
+    assert!(resaved.get("Items").is_none());
+    assert_eq!(
+        resaved.get("Inventory"),
+        Some(&parse(
+            r#"{Items:[{Slot:0b,id:"minecraft:stone",count:2}]}"#
+        ))
+    );
+}

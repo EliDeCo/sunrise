@@ -1134,6 +1134,28 @@ mod payload_tests {
             assert_ne!(loaded_payload(&old, &same, true, None), old);
         }
     }
+
+    #[test]
+    fn replacing_or_merging_an_empty_nested_container_with_legacy_items_keeps_them() {
+        let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+        let path = ["Inventory".to_string(), "Items".to_string()];
+        let old = parse(r#"{id:"test:vault",x:1,y:2,z:3,components:{},Inventory:{Items:[]}}"#);
+        let legacy = parse(r#"{Items:[{Slot:0b,id:"minecraft:stone",count:2}]}"#);
+        let expected_items = parse(r#"[{Slot:0b,id:"minecraft:stone",count:2}]"#);
+        for replace in [true, false] {
+            let Tag::Compound(mut merged) = loaded_payload(&old, &legacy, replace, Some(&path))
+            else {
+                unreachable!()
+            };
+            block_entity_nbt::lift_items(&mut merged, &path);
+            assert_eq!(
+                merged.get_str("Items"),
+                Some(&expected_items),
+                "replace={replace}"
+            );
+            assert!(merged.get_str("Inventory").is_none(), "replace={replace}");
+        }
+    }
 }
 
 /// Whether the block entity keeps a `CustomName` (`Nameable`): its saved form does.
