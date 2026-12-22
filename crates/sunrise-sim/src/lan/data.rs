@@ -369,13 +369,18 @@ impl WorldTags {
 
     fn for_registry(&self, registry: &str) -> Option<&sunrise_world::loot::RegistryTags> {
         let kind = registry.strip_prefix("minecraft:")?;
-        if kind == "damage_type" {
-            Some(&self.damage)
-        } else {
-            self.items
+        match kind {
+            "damage_type" => Some(&self.damage),
+            // A rejected reload keeps these bindings, which the files no longer give.
+            "instrument" => self
+                .items
+                .tags_loaded(crate::items::TagRegistry::Instrument)
+                .then_some(&*self.items.instrument_tag_order),
+            _ => self
+                .items
                 .ordered_tags()
                 .into_iter()
-                .find_map(|(name, tags)| (name == kind).then_some(tags))
+                .find_map(|(name, tags)| (name == kind).then_some(tags)),
         }
     }
 }
@@ -2002,6 +2007,84 @@ mod tests {
                 .iter()
                 .any(|r| r.registry == registry)
         );
+    }
+
+    #[test]
+    fn first_join_after_a_rejected_reload_sends_the_kept_instrument_tags() {
+        use sunrise_world::loot::PackOverlay;
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        for name in ["items.json", "registries.json"] {
+            std::fs::write(root.join(name), "{}").unwrap();
+        }
+        let instruments = root.join("data/minecraft/instrument");
+        let tag_files = root.join("data/minecraft/tags/instrument");
+        std::fs::create_dir_all(&instruments).unwrap();
+        std::fs::create_dir_all(&tag_files).unwrap();
+        std::fs::write(
+            instruments.join("horn.json"),
+            r#"{"description":"Horn","range":256.0,"sound_event":"minecraft:horn","use_duration":7.0}"#,
+        )
+        .unwrap();
+        let names = ["goat_horns", "regular_goat_horns", "screaming_goat_horns"];
+        for name in names {
+            let file = tag_files.join(format!("{name}.json"));
+            std::fs::write(file, r#"{"values":["horn"]}"#).unwrap();
+        }
+        let defaults = sunrise_world::item_defaults::read(root).unwrap();
+        let mut opened = Items::empty();
+        opened
+            .load_resource_registries(root, &PackOverlay::NONE, &defaults)
+            .unwrap();
+        let (packed, admitted) = SyncData::stage_registry_definitions(
+            root,
+            &defaults,
+            &PackOverlay::NONE,
+            &BTreeMap::new(),
+            &Default::default(),
+            |_| true,
+        );
+        admitted.unwrap();
+
+        // `/reload` over files none of which binds, before anyone has joined.
+        let broken = names.map(|name| {
+            (
+                format!("tags/minecraft:instrument/{name}"),
+                vec![br#"{"replace":true,"values":["demo:missing"]}"#.to_vec()],
+            )
+        });
+        let overlay = PackOverlay::new(&broken);
+        let mut reloaded = Items::empty();
+        reloaded
+            .load_resource_registries(root, &overlay, &defaults)
+            .unwrap();
+        reloaded.retain_unbound_tags(&opened);
+        let damage = Catalog::default();
+        let world_tags = WorldTags::new(Arc::new(reloaded), &damage);
+        let joined = SyncData::load_with_frozen_damage(
+            root,
+            &overlay,
+            &FrozenDamage::new(&damage, &overlay),
+            None,
+            Some(&Arc::new(packed)),
+            &defaults,
+            &crate::crafting::ResolvedSources::default(),
+            default_generation(),
+            &NoSources,
+            None,
+            Some(&world_tags),
+        )
+        .unwrap();
+        let mut client = Dynamic::default();
+        client.add_tags(&joined.tags);
+        for name in names {
+            let tag = format!("minecraft:{name}");
+            assert_eq!(
+                client.tag("minecraft:instrument", &tag),
+                Some(&[0][..]),
+                "{tag}"
+            );
+        }
     }
 
     #[test]

@@ -928,6 +928,44 @@ fn pillager_outpost_chest_sets_goat_horn_instruments_and_preserves_java_rng_stre
 }
 
 #[test]
+fn the_catalog_refuses_an_unknown_instrument_or_instrument_tag() {
+    for (options, known) in [
+        ("minecraft:ponder_goat_horn", true),
+        ("minecraft:missing_horn", false),
+        ("#minecraft:missing_horns", false),
+    ] {
+        let seq = NEXT_LUCK_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "sunrise-loot-instrument-unknown-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data/minecraft/loot_table/test")).unwrap();
+        fs::write(root.join("items.json"), r#"{"minecraft:goat_horn":{}}"#).unwrap();
+        write_regular_goat_horn_data(&root);
+        fs::write(
+            root.join("data/minecraft/loot_table/test/horn.json"),
+            format!(
+                r#"{{"pools":[{{"rolls":1,"entries":[{{"type":"minecraft:item","name":"minecraft:goat_horn"}}],"modifier":{{"type":"minecraft:set_instrument","options":"{options}"}}}}]}}"#
+            ),
+        )
+        .unwrap();
+        let defaults = sunrise_world::item_defaults::shared(&root).unwrap();
+        match Items::catalog(&root, &PackOverlay::NONE, &defaults) {
+            Ok(_) => assert!(known, "{options} loaded"),
+            Err(error) => {
+                let error = error.to_string();
+                assert!(
+                    !known && error.contains("missing_horn"),
+                    "{options}: {error}"
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn set_random_potion_tag_picks_in_vanilla_order_and_advances_rng() {
     let seq = NEXT_LUCK_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(

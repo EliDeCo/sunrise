@@ -879,6 +879,8 @@ pub struct Items {
 struct CatalogSources {
     rows: [FxHashMap<String, u32>; 4], // LOOKUP
     block_tags: FxHashSet<String>,     // LOOKUP
+    instruments: Arc<HashMap<String, Instrument>>,
+    instrument_tags: Arc<HashMap<String, Vec<String>>>,
     registry: Option<Arc<dyn sunrise_world::loot::bind::LootRegistry>>,
 }
 
@@ -910,6 +912,8 @@ impl CatalogSources {
         Self {
             rows,
             block_tags: items.block_tags.keys().cloned().collect(), // ORDER-FREE: collected into a set
+            instruments: Arc::clone(&items.instruments),
+            instrument_tags: Arc::clone(&items.instrument_tag_order),
             registry: sunrise_world::native_load_hooks::loot_registry(),
         }
     }
@@ -940,18 +944,20 @@ impl sunrise_world::loot::bind::GenerationSources for CatalogSources {
 
     fn has_entry(
         &self,
-        _registry: sunrise_world::loot::kinds::RegistryKind,
-        _id: &Identifier,
+        registry: sunrise_world::loot::kinds::RegistryKind,
+        id: &Identifier,
     ) -> bool {
-        true
+        registry != sunrise_world::loot::kinds::RegistryKind::Instrument
+            || self.instruments.contains_key(id.as_str())
     }
 
     fn has_tag(
         &self,
-        _registry: sunrise_world::loot::kinds::RegistryKind,
-        _tag: &Identifier,
+        registry: sunrise_world::loot::kinds::RegistryKind,
+        tag: &Identifier,
     ) -> bool {
-        true
+        registry != sunrise_world::loot::kinds::RegistryKind::Instrument
+            || self.instrument_tags.contains_key(tag.as_str())
     }
 
     fn has_row_tag(&self, registry: sunrise_world::rows::RowRegistry, tag: &Identifier) -> bool {
