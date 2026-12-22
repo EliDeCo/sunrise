@@ -1361,9 +1361,10 @@ impl RecipeIndex {
     ) -> Self {
         Self::from_known_entries(sources.into_iter().filter_map(|(id, v)| {
             let kind = v["type"].as_str().unwrap_or_default();
-            let mod_crafting = mod_api::__private::parts_installation::recipe_serializer(kind)
-                .is_some_and(|(recipe_type, _)| recipe_type == "minecraft:crafting");
-            let special = if mod_crafting {
+            let mod_type = mod_api::__private::parts_installation::recipe_serializer(kind)
+                .map(|(recipe_type, _)| recipe_type);
+            let mod_crafting = mod_type.as_deref() == Some("minecraft:crafting");
+            let special = if mod_type.is_some() {
                 crate::crafting::mod_kinds::special(v)?
             } else {
                 kind.starts_with("minecraft:crafting_special_")
@@ -1372,7 +1373,12 @@ impl RecipeIndex {
                     // (`BrewingRecipe`), so it never takes display numbers.
                     || kind == "minecraft:brewing"
             };
-            let displays = if special || mod_crafting {
+            // A mod's machine recipe keeps its display number whether special or not.
+            let displays = if mod_crafting {
+                0
+            } else if mod_type.is_some() {
+                1
+            } else if special {
                 0
             } else if kind == "minecraft:crafting_transmute" {
                 // TransmuteRecipe.display: one per material count.

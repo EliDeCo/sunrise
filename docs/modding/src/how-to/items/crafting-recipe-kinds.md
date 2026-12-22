@@ -124,6 +124,13 @@ The mod still reads the recipe's source JSON through `recipes_of_type`, not the
 serializer's native `Value`. Type declarations may be forward references;
 startup validates them after all mods register.
 
+`Recipe.isSpecial` applies to these recipes too: a special one is unknown to
+`/recipe` and is never learned from a reward. Override
+`RecipeSerializer::is_special(&value)` (default `false`), or register a raw
+serializer whose recipes are all special with
+`register_special_raw_recipe_serializer(serializer_id, recipe_type_id)`.
+`limited_crafting` only gates the crafting grid, which never reads these recipes.
+
 Every engine serializer is registered too, including serializers in the
 `minecraft:` namespace. An **unregistered serializer refuses the entire recipe
 load**, naming the file and ID. Dedicated startup stops; a failed `/reload`

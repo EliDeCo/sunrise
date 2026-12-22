@@ -1623,11 +1623,10 @@ impl ResolvedRecipe {
             DecodedRecipe::Mod(slot) => {
                 let kind = self.file["type"].as_str().unwrap_or_default();
                 let crafting = self.recipe_type.as_deref() == Some("minecraft:crafting");
-                let special = crafting
-                    && slot
-                        .get()
-                        .and_then(Option::as_ref)
-                        .is_some_and(mod_kinds::ModRecipe::is_special);
+                let special = slot
+                    .get()
+                    .and_then(Option::as_ref)
+                    .is_some_and(mod_kinds::ModRecipe::is_special);
                 Some(KnownEntry {
                     special,
                     displays: usize::from(!crafting),

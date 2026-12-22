@@ -172,3 +172,96 @@ fn special_mod_crafting_recipe_is_unknown_to_recipe_command() {
         });
     });
 }
+
+struct MachineProbe(Arc<Mutex<Vec<String>>>);
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for MachineProbe {
+    fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+        r.register_recipe_type("cutting");
+        r.register_raw_recipe_serializer("board", "machine_probe:cutting");
+        r.register_special_raw_recipe_serializer("special_board", "machine_probe:cutting");
+    }
+    fn data_pack_files(
+        &self,
+        _: &mut dyn mod_api::ServerHost,
+        event: &mut mod_api::DataPackFilesEvent<'_>,
+    ) {
+        for (name, serializer) in [("plain", "board"), ("hidden", "special_board")] {
+            event.files.push((
+                format!("recipe/machine_probe:{name}"),
+                format!(r#"{{"type":"machine_probe:{serializer}"}}"#).into_bytes(),
+            ));
+        }
+        event.files.push((
+            "advancement/machine_probe:pickup".into(),
+            br#"{"criteria":{"d":{"trigger":"minecraft:inventory_changed","conditions":{"items":[{"items":"minecraft:diamond"}]}}},
+                "rewards":{"recipes":["machine_probe:plain","machine_probe:hidden"]}}"#
+                .to_vec(),
+        ));
+    }
+    fn player_recipe_discovered(
+        &self,
+        _: &mut dyn mod_api::ServerHost,
+        event: &mut mod_api::PlayerRecipeDiscoveredEvent<'_>,
+    ) -> mod_api::Flow {
+        self.0.lock().unwrap().push(event.recipe.to_owned());
+        mod_api::Flow::Continue
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn special_mod_machine_recipe_is_skipped_by_recipe_command_and_pickup_awards() {
+    let discovered = Arc::new(Mutex::new(Vec::new()));
+    let entry = mod_api::ModEntry::new("machine_probe", Box::new(MachineProbe(discovered.clone())));
+    let mods: mod_api::Mods = vec![entry].into();
+    sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
+    mod_platform::testing::with_mods(mods, || {
+        super::native_entity_refs::tests::with_game(|game| {
+            game.with_turn(|game, lp| {
+                let scratch = tempfile::tempdir().unwrap();
+                game.server.session.install_fixture_root(scratch.path());
+                game.reload_datapacks(lp, false, &[]).unwrap();
+                sunrise_gameplay::game::native_guest_turn_tests::open_fixture_hub(game, lp);
+                sunrise_gameplay::game::native_guest_turn_tests::add_fixture_guest(game, 12);
+                sunrise_gameplay::game::native_entity_refs::tests::prepare_entity_ticking_neighborhood(
+                    game,
+                    lp,
+                    sunrise_core::position::ChunkPos::new(0, 0),
+                );
+                sunrise_gameplay::game::native_guest_turn_tests::admit_fixture_guests(game, lp, &[12]);
+                let knows = |game: &mut sunrise_gameplay::game::ServerGame<'_>, id: &str| {
+                    let host = game.server.lan.as_ref().unwrap();
+                    let record = game.server.players.by_conn_mut(host, 12).unwrap();
+                    record.server.data.recipe_book.knows(id)
+                };
+                let (plain, hidden) = ("machine_probe:plain", "machine_probe:hidden");
+                // Picking up the item completes the advancement that rewards both recipes.
+                game.as_player(lp, 12, |game, lp| {
+                    lp.common.pl.inventory[0] =
+                        Some(sunrise_items::items::ItemStack::new("minecraft:diamond", 1));
+                    game.tick_advancements(lp);
+                })
+                .unwrap();
+                assert!(knows(game, plain));
+                assert!(!knows(game, hidden));
+                let found = discovered.lock().unwrap().clone();
+                assert!(found.iter().any(|id| id == plain));
+                assert!(!found.iter().any(|id| id == hidden));
+                for verb in ["give", "take"] {
+                    let line = format!("recipe {verb} @a {hidden}");
+                    let result = game.native_run_command_with_output(lp, &line);
+                    assert!(!result.success, "{result:?}");
+                    assert_eq!(result.feedback, [format!("Unknown recipe: {hidden}")]);
+                }
+                let take = format!("recipe take @a {plain}");
+                assert!(game.native_run_command_with_output(lp, &take).success);
+                assert!(!knows(game, plain));
+                game.native_run_command_with_output(lp, "recipe give @a *");
+                assert!(knows(game, plain));
+                assert!(!knows(game, hidden));
+                assert!(!discovered.lock().unwrap().iter().any(|id| id == hidden));
+            });
+        });
+    });
+}
