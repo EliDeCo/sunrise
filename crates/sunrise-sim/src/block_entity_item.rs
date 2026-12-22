@@ -999,7 +999,7 @@ mod tests {
                 .and_then(|c| c.get("minecraft:custom_name")),
             Some(&Tag::String("Box".into()))
         );
-        // A mod entity with no extra components saves an empty compound.
+        // An item without a patch places an empty one, as a chunk saves it.
         let mut bare = patch.clone();
         bare.remove(&JavaString::from("minecraft:custom_name"));
         assert_eq!(

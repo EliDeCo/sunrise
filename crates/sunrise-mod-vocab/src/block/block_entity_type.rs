@@ -170,6 +170,10 @@ impl<'a> ImplicitComponentInput<'a> {
             consumed: Vec::new(),
         }
     }
+    /// Inspect the raw item component patch without marking any component as consumed.
+    pub fn patch(&self) -> &crate::Compound {
+        self.patch
+    }
     /// Record a query and resolve its value, honoring explicit removals.
     pub fn get(&mut self, id: &str) -> Option<&'a crate::Tag> {
         self.consumed.push(id.to_owned());
@@ -427,7 +431,9 @@ mod implicit_component_tests {
         let mut patch = crate::Compound::new();
         patch.insert("!example:a".into(), crate::Tag::Int(0));
         patch.insert("example:b".into(), crate::Tag::Int(3));
+        patch.insert("example:extra".into(), crate::Tag::Int(9));
         let mut input = ImplicitComponentInput::new(&patch, Some(&defaults));
+        assert_eq!(input.patch(), &patch);
         assert_eq!(input.get("example:a"), None);
         assert_eq!(input.get("example:b"), Some(&crate::Tag::Int(3)));
         assert_eq!(input.get("missing"), None);
