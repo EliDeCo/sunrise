@@ -104,6 +104,7 @@ impl crate::game::ClientGame<'_> {
                 prediction.state = chunk.block(x & 15, y, z & 15);
                 prediction.group = Some(ReceivedGroup(chunk.connection_cell(x & 15, y, z & 15)));
                 prediction.removed_entity = None;
+                prediction.entity_data.clear();
             }
         }
     }
@@ -209,6 +210,7 @@ impl crate::game::ClientGame<'_> {
                     removed_entity: None,
                     group: None,
                     writes: Vec::new(),
+                    entity_data: Vec::new(),
                 });
             match p.writes.iter_mut().find(|w| w.0 == seq) {
                 Some(write) => write.1 = state,
@@ -247,6 +249,10 @@ impl crate::game::ClientGame<'_> {
             .as_mut()
             .and_then(|r| r.predictions.get_mut(&pos))
         {
+            if self.common.res.facts().get(p.state).name != self.common.res.facts().get(state).name
+            {
+                p.entity_data.clear();
+            }
             p.state = state;
             if group.is_some() {
                 p.group = group;
@@ -358,6 +364,9 @@ impl crate::game::ClientGame<'_> {
                 .flatten();
             if let Some(group) = prediction.group {
                 group.apply(&mut lp.common.lv.world, pos);
+            }
+            for (kind, source, tag) in prediction.entity_data {
+                self.remote_block_entity_data(lp, pos, kind, source, &tag);
             }
             if !changed {
                 continue;

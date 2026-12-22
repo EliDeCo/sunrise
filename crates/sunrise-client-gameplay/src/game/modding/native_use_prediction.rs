@@ -29,7 +29,10 @@ impl ClientGame<'_> {
             .remote
             .as_mut()
             .and_then(|r| r.use_prediction.replace(open));
+        // The creative inventory sync sends only the player's own edits, none of a prediction's.
+        let before = self.creative_stacks(lp);
         let result = run(self, lp);
+        self.remote_synced_since(lp, &before);
         let closed = self
             .client
             .remote
@@ -132,7 +135,7 @@ impl ClientGame<'_> {
         }
         let stack = stack.filter(|s| s.count > 0);
         let main = slot as usize == lp.common.pl.selected;
-        if !self.write_synced_slot(lp, slot, stack) {
+        if !self.client_set_inventory_slot(lp, slot, stack) {
             return false;
         }
         if let Some(open) = self
@@ -145,19 +148,6 @@ impl ClientGame<'_> {
             open.wrote_off |= inventory_slot(slot) == Some(Slot::Offhand);
         }
         true
-    }
-
-    /// A write the creative inventory sync must not send on as an edit.
-    fn write_synced_slot(
-        &mut self,
-        lp: &mut crate::game::ClientTurn,
-        slot: u32,
-        stack: Option<ItemStack>,
-    ) -> bool {
-        let before = self.creative_stacks(lp);
-        let written = self.client_set_inventory_slot(lp, slot, stack);
-        self.remote_synced_since(lp, &before);
-        written
     }
 
     /// `Inventory.setItem` on this client's player, by `inventory_slot`'s numbers; false past them.

@@ -162,8 +162,12 @@ impl crate::game::ClientGame<'_> {
                             if let Some(answer) = answer {
                                 return game.finish_remote_item_on(lp, click.hand, answer);
                             }
+                            let listed = held.clone();
                             let mut held = held;
                             game.refresh_predicted_held(lp, click.hand, &mut held);
+                            if !game.refreshed_item_ready(lp, listed.as_ref(), held.as_ref()) {
+                                return false;
+                            }
                             let stand_fits =
                                 game.remote_armor_stand_fits(lp, &click.hit, held.as_ref());
                             game.remote_vanilla_item_on(
@@ -211,9 +215,32 @@ impl crate::game::ClientGame<'_> {
         if answer.is_some() {
             return answer;
         }
-        let mut held = held.cloned();
-        self.refresh_predicted_held(lp, hand, &mut held);
-        held.and_then(|stack| self.item_on_interaction(lp, hit, hand, &stack))
+        let mut now = held.cloned();
+        self.refresh_predicted_held(lp, hand, &mut now);
+        if !self.refreshed_item_ready(lp, held, now.as_ref()) {
+            return None;
+        }
+        now.and_then(|stack| self.item_on_interaction(lp, hit, hand, &stack))
+    }
+    /// A stack a listener put in the hand gets the use eligibility the click checked of the old one.
+    fn refreshed_item_ready(
+        &self,
+        lp: &crate::game::ClientTurn,
+        before: Option<&ItemStack>,
+        now: Option<&ItemStack>,
+    ) -> bool {
+        before == now || now.is_some_and(|stack| self.item_off_cooldown(lp, stack))
+    }
+    fn item_off_cooldown(&self, lp: &crate::game::ClientTurn, stack: &ItemStack) -> bool {
+        self.items().get(&stack.item).is_some_and(|info| {
+            !lp.common
+                .pl
+                .cooldowns
+                .is_on_cooldown(&sunrise_items::cooldowns::group(
+                    stack,
+                    info.use_cooldown.as_ref(),
+                ))
+        })
     }
     pub(in crate::game::client_side) fn remote_item_use_aim(
         &self,
@@ -721,22 +748,17 @@ impl crate::game::ClientGame<'_> {
             }
         };
         self.refresh_predicted_held(lp, hand, &mut held);
-        let item_used =
-            canceled.is_none()
-                && use_item.or(true)
-                && (self.may_build(lp)
-                    || self.with_hand(lp, hand, |g, lp| g.can_place_on_in_adventure(lp, hit.pos)))
-                && held
+        let item_used = canceled.is_none()
+            && use_item.or(true)
+            && (self.may_build(lp)
+                || self.with_hand(lp, hand, |g, lp| g.can_place_on_in_adventure(lp, hit.pos)))
+            && held
+                .as_ref()
+                .is_none_or(|stack| self.items().get(&stack.item).is_some())
+            && (item_forced
+                || held
                     .as_ref()
-                    .is_none_or(|stack| self.items().get(&stack.item).is_some())
-                && (item_forced
-                    || held.as_ref().is_some_and(|stack| {
-                        self.items().get(&stack.item).is_some_and(|info| {
-                            !lp.common.pl.cooldowns.is_on_cooldown(
-                                &sunrise_items::cooldowns::group(stack, info.use_cooldown.as_ref()),
-                            )
-                        })
-                    }));
+                    .is_some_and(|stack| self.item_off_cooldown(lp, stack)));
         if let Some(click) = cauldron_click
             && canceled.is_none_or(|answer| !answer.consumes_action() && answer != Answer::Fail)
             && !result.consumes_action()
@@ -820,9 +842,13 @@ impl crate::game::ClientGame<'_> {
         } else {
             None
         };
+        let listed = held.clone();
         self.refresh_predicted_held(lp, hand, &mut held);
-        let item_used =
-            item_used && !spectator && !result.consumes_action() && item_answer.is_none();
+        let item_used = item_used
+            && !spectator
+            && !result.consumes_action()
+            && item_answer.is_none()
+            && self.refreshed_item_ready(lp, listed.as_ref(), held.as_ref());
         let reacts = result.consumes_action();
         let debug_stick = item_used
             && held

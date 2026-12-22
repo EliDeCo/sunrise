@@ -1,6 +1,7 @@
 use crate::game::remote::interaction_event_tests::*;
 use mod_api::{self, InteractionResult as Answer, LogicalSide, UsePhase};
 use std::sync::Arc;
+use sunrise_gameplay_common::game::api_values::TryIntoApi as _;
 use sunrise_gameplay_common::game::native_hooks::{
     ModGameExt1 as _, SharedGameExt1 as _, StaleBlockClick,
 };
@@ -394,6 +395,8 @@ struct Predicting {
     pass: Arc<std::sync::atomic::AtomicBool>,
     /// Counts of the stack the item's own use saw.
     seen: Arc<std::sync::Mutex<Vec<u32>>>,
+    /// The ItemAfterBlock listener puts this item in the hand instead of a smaller stack.
+    swap_item: Arc<std::sync::Mutex<Option<ItemStack>>>,
 }
 
 #[mod_api::__subscriptions]
@@ -401,8 +404,10 @@ impl mod_api::Hooks for Predicting {
     fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
         let lever = r.block_key("minecraft:lever");
         r.block_part(lever, self.clone());
-        let stick = r.item_key("minecraft:stick");
-        r.item_part(stick, self.clone());
+        for item in ["minecraft:stick", "minecraft:blaze_rod"] {
+            let item = r.item_key(item);
+            r.item_part(item, self.clone());
+        }
     }
     fn right_click_block(
         &self,
@@ -425,10 +430,15 @@ impl mod_api::Hooks for Predicting {
         host: mod_api::HostSide<'_>,
         event: &mut mod_api::UseItemOnBlockEvent<'_>,
     ) -> mod_api::Flow {
-        if event.phase == UsePhase::ItemAfterBlock && matches!(host, mod_api::HostSide::Client(_)) {
-            assert_eq!(event.click.stack.unwrap().count(), 5);
+        if event.phase == UsePhase::ItemAfterBlock
+            && let mod_api::HostSide::Client(host) = host
+        {
             self.log.lock().unwrap().push("item_after_block");
-            if let mod_api::HostSide::Client(host) = host {
+            if let Some(swap) = self.swap_item.lock().unwrap().clone() {
+                let swap = swap.try_into_api().unwrap();
+                assert!(host.predict_set_inventory_slot(0, Some(swap)));
+            } else {
+                assert_eq!(event.click.stack.unwrap().count(), 5);
                 let mut held = event.click.stack.unwrap().clone();
                 held.set_count(3).unwrap();
                 assert!(host.predict_set_inventory_slot(0, Some(held)));
@@ -892,5 +902,101 @@ fn abandoning_one_use_keeps_the_writes_of_another_use_on_the_same_cells() {
 
         ack(game, lp, first);
         assert_eq!([at(lp, 0), at(lp, 1), at(lp, 2)], [lever, air, air]);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn the_items_predicted_in_a_creative_use_are_no_creative_edits() {
+    let plan = Predicting::default();
+    let water = ItemStack::new("minecraft:potion", 1).with_potion("minecraft:water");
+    *plan.swap_item.lock().unwrap() = Some(water);
+    with_predicting_game(&plan, |game, lp| {
+        let dirt = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:dirt")
+            .unwrap();
+        lp.common.lv.world.set(0, 64, 0, dirt).unwrap();
+        game.set_test_forced_hit(Some(hit()));
+        assert!(lp.common.pl.creative);
+
+        // The listener puts a water potion in the hand; the click pours it and the game
+        // adds the bottle to another slot. Neither is the player's edit.
+        click(game, lp);
+        let bottle = |s: &ItemStack| &*s.item == "minecraft:glass_bottle";
+        assert!(lp.common.pl.inventory.iter().flatten().any(bottle));
+        let synced = &game.client.remote.as_ref().unwrap().synced;
+        assert_eq!(
+            synced[..36],
+            lp.common.pl.inventory[..36],
+            "no creative edit"
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn an_item_a_listener_put_in_the_hand_waits_out_its_cooldown() {
+    let plan = Predicting::default();
+    plan.pass.store(true, std::sync::atomic::Ordering::SeqCst);
+    *plan.swap_item.lock().unwrap() = Some(ItemStack::new("minecraft:blaze_rod", 1));
+    with_predicting_game(&plan, |game, lp| {
+        lever_scene(game, lp);
+        let group = std::sync::Arc::from("minecraft:blaze_rod");
+        lp.common.pl.cooldowns.add(group, 40);
+        click(game, lp);
+        assert_eq!(count(lp, 0), Some(1), "the listener's stack is in the hand");
+        assert!(
+            plan.seen.lock().unwrap().is_empty(),
+            "no use of the item on cooldown"
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_block_entity_the_server_made_authoritative_gets_its_data_at_the_ack() {
+    use mod_api::BlockEntityDataSource::UpdatePacket;
+    use sunrise_core::nbt::Tag;
+    use sunrise_level::containers::BlockEntity;
+    with_predicting_game(&Predicting::default(), |game, lp| {
+        let [stone, _, planks, _] = states(game);
+        let chest = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:chest")
+            .unwrap();
+        let remote = game.client.remote.as_mut().unwrap();
+        std::sync::Arc::make_mut(&mut remote.builtin)
+            .registries
+            .insert(
+                "minecraft:block_entity_type".into(),
+                sunrise_protocol::registry::Ids::from_names(vec!["minecraft:chest".to_owned()]),
+            );
+        let mut item = Tag::from(&ItemStack::new("minecraft:apple", 7));
+        let Tag::Compound(fields) = &mut item else {
+            panic!("a stack is a compound")
+        };
+        fields.insert("Slot".into(), Tag::Byte(0));
+        let update = Tag::compound([("Items", Tag::List(vec![item]))]);
+
+        // Stone shows a predicted block while the server's chest and its contents arrive.
+        lp.common.lv.world.set(4, 64, 0, stone).unwrap();
+        let flags = mod_api::BlockUpdateFlags::NEIGHBORS;
+        game.with_use_prediction(lp, 1, [0, 64, 0], |game, lp| {
+            assert!(game.predict_set_block(lp, [4, 64, 0], planks, flags));
+        });
+        block_update(game, lp, [4, 64, 0], chest);
+        game.remote_block_entity_data(lp, [4, 64, 0], 0, UpdatePacket, &update);
+        assert_eq!(at(lp, 4), planks);
+        ack(game, lp, 1);
+        assert_eq!(at(lp, 4), chest);
+        let kept = lp.common.lv.world.block_entities.get(&(4, 64, 0));
+        let apples = Some(ItemStack::new("minecraft:apple", 7));
+        let found = matches!(kept, Some(BlockEntity::Chest(items)) if items[0] == apples);
+        assert!(found, "{kept:?}");
     });
 }
