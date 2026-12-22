@@ -4085,6 +4085,7 @@ server = [
     "LivingBackendMut::living_drop",
     "LivingBackendMut::living_heal",
     "LivingBackendMut::living_hurt_and_break",
+    "LivingBackendMut::living_hurt_armor",
     "LivingBackendMut::living_knockback",
     "LivingBackendMut::living_random_teleport",
     "LivingBackendMut::living_release_using_item",

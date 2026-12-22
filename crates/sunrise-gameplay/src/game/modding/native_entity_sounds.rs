@@ -188,6 +188,17 @@ impl crate::game::ServerGame<'_> {
         let Some((entity_id, at)) = self.resolve_entity_broadcast_event(lp, entity) else {
             return false;
         };
+        self.broadcast_event_by_id_immediate(lp, entity_id, at, id);
+        true
+    }
+    /// `broadcast_entity_event_immediate` for an entity already known to be in this level.
+    pub(in crate::game::server_side) fn broadcast_event_by_id_immediate(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        entity_id: i32,
+        at: [f64; 3],
+        id: u8,
+    ) {
         let key = u32::try_from(entity_id)
             .ok()
             .filter(|_| self.server.lan.is_some())
@@ -205,7 +216,6 @@ impl crate::game::ServerGame<'_> {
         if !routed {
             self.lan_queue_entity_event(lp, entity_id, id as i8, at);
         }
-        true
     }
     /// `Entity.isSpectator`: true for a player in spectator mode, false for
     /// every other entity.

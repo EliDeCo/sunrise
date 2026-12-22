@@ -218,6 +218,15 @@ negative amounts repair. It returns the pre-shrink stack only on break, and `Non
 nothing breaks or the entity or slot is unavailable. Creative players' equipment is
 exempt. The operation does not fire equip effects.
 
+Vanilla mobs do not wear out their head, chest, leg or foot armor. For a mob that should,
+`living.hurt_armor(host, damage_type, damage, slots)` wears the listed pieces as
+`LivingEntity.doHurtEquipment` does for a player: `damage` is the hit before armor absorbed
+any, a `#minecraft:bypasses_armor` type wears nothing, and `armor_hurt` hears the pieces and
+may change or cancel the wear. Call it once for a hit the mob took, from code that holds a
+`ServerHost` such as a command executor, with `&[Head, Chest, Legs, Feet]`. It returns `false`
+inside a transaction, because a worn-out piece cannot be taken back, and from an `armor_hurt`
+listener, which changes the wear through `new_damage` instead.
+
 `mob.set_wanted_position(host, [x, y, z], speed)` writes `MoveControl` directly,
 without pathfinding or requiring loaded terrain. `wanted_position(host)` and
 `speed_modifier(host)` read its stored position and speed, including after the

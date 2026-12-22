@@ -1489,7 +1489,7 @@ pub fn durability_damage(damage: f32) -> f32 {
     (damage / 4.0).max(1.0)
 }
 /// The durability damage a mod left for `slot` (`mod_api::ArmorHurt::new_damage`, cast to int
-/// as vanilla casts it); an entry it removed keeps vanilla's `fallback`.
+/// as vanilla casts it, at most `i32::MAX`); an entry it removed keeps vanilla's `fallback`.
 pub fn answered_wear(
     entries: &[mod_api::ArmorHurt],
     slot: sunrise_core::equipment_slot::EquipmentSlot,
@@ -1498,7 +1498,7 @@ pub fn answered_wear(
     entries
         .iter()
         .find(|e| e.slot == slot)
-        .map_or(fallback, |e| e.new_damage as u32)
+        .map_or(fallback, |e| (e.new_damage as u32).min(i32::MAX as u32))
 }
 
 pub fn armor_slot(index: usize) -> sunrise_core::equipment_slot::EquipmentSlot {

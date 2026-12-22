@@ -18,10 +18,12 @@ use mod_api::{
     LivingRef, ModifierLifetime,
 };
 use mod_api::{EntityId, Incarnation};
+use std::sync::atomic::Ordering;
 use sunrise_gameplay_common::game::native_equipment_read::hand_slot;
 pub(in crate::game::server_side) use sunrise_gameplay_common::game::native_living_body::{
     mob_attribute_modifiers, visit_attribute_modifiers,
 };
+use sunrise_gameplay_common::game::{irrevocable_gate::SharedResources, transactions::LevelKey};
 use sunrise_items::items::{EntityTypeTags, ItemStack};
 use sunrise_sim::health::{Attack, DamageLevel, HitEffects, Hurting, Knock, NO_ATTACK};
 use sunrise_sim::mobs::Who;
@@ -56,6 +58,19 @@ pub(in crate::game::server_side) fn armor_index(slot: EquipmentSlot) -> Option<u
         EquipmentSlot::Feet => Some(3),
         _ => None,
     }
+}
+
+/// The distinct armor indexes of `slots` in call order, and how many there are.
+fn armor_indexes(slots: &[EquipmentSlot]) -> ([usize; 4], usize) {
+    let mut worn = [0; 4];
+    let mut count = 0;
+    for index in slots.iter().copied().filter_map(armor_index) {
+        if !worn[..count].contains(&index) {
+            worn[count] = index;
+            count += 1;
+        }
+    }
+    (worn, count)
 }
 
 /// A player's stack in `slot`, from its inventory, armour and off hand.
@@ -1135,6 +1150,62 @@ impl ServerGame<'_> {
             self.broadcast_entity_event_immediate(lp, living.entity(), event as u8);
         }
         broken
+    }
+
+    /// The wear half of `getDamageAfterArmorAbsorb`: `doHurtEquipment` of `slots`,
+    /// unless `damage_type` is in `#bypasses_armor`.
+    pub fn living_hurt_armor(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        living: LivingRef,
+        damage_type: &str,
+        damage: f32,
+        slots: &[EquipmentSlot],
+    ) -> bool {
+        // Wear is irrevocable and an `armor_hurt` listener must not nest another wear.
+        if !self.common.is_logical_server()
+            || !damage.is_finite()
+            || self.server.armor_hurt_dispatching.load(Ordering::Acquire)
+            || self.common.transactions.has_open_frames()
+            || self
+                .admit_irrevocable_strict(
+                    lp,
+                    Some(LevelKey::of(&lp.common.lv)),
+                    SharedResources::NONE,
+                )
+                .is_err()
+        {
+            return false;
+        }
+        let damage_types = &self.common.health_resources.damage;
+        let Some(type_id) = damage_types.id(damage_type) else {
+            return false;
+        };
+        let bypasses = damage_types.in_tag(type_id, "minecraft:bypasses_armor");
+        let source = sunrise_sim::health::HurtSource {
+            damage_type,
+            causing: 0,
+            direct: 0,
+            direct_type: None,
+            position: None,
+        };
+        match self.native_living_target(lp, living) {
+            Some(target @ (Target::Player | Target::Guest(_))) => self
+                .for_player_in_own_level(lp, target, |game, lp| {
+                    if !bypasses {
+                        let (worn, count) = armor_indexes(slots);
+                        game.hurt_equipment(lp, &source, damage, &worn[..count]);
+                    }
+                })
+                .is_some(),
+            Some(Target::Mob(id)) => {
+                if !bypasses {
+                    self.hurt_mob_equipment(lp, id, damage, &source, slots);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn damage_player_equipment(

@@ -1378,6 +1378,8 @@ pub struct ServerState {
     pub pending_particles: Vec<sunrise_sim::lan::server_effects::ServerQueuedParticle>,
     pub(in crate::game) pending_explosions: Vec<sunrise_sim::lan::server_effects::ServerExplosion>,
     pub pending_native_sounds: Vec<sunrise_gameplay_common::game::creatures::NativeSound>,
+    /// Whether an `armor_hurt` dispatch is running, which `LivingRef::hurt_armor` refuses to nest in.
+    pub(in crate::game) armor_hurt_dispatching: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub effect_rng: sunrise_core::random::LegacyRandom,
     pub sculk: sculk_server::SculkState,
 
@@ -1878,6 +1880,7 @@ impl ServerState {
             pending_particles: Vec::new(),
             pending_explosions: Vec::new(),
             pending_native_sounds: Vec::new(),
+            armor_hurt_dispatching: Default::default(),
             effect_rng,
             sculk,
             session,

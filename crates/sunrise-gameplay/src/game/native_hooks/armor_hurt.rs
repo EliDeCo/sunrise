@@ -1,4 +1,29 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use sunrise_sim::health::HurtSource;
+
+/// Marks an `armor_hurt` dispatch as running until dropped, also when a listener unwinds.
+struct Dispatching {
+    flag: Arc<AtomicBool>,
+    outer: bool,
+}
+
+impl Dispatching {
+    fn enter(flag: &Arc<AtomicBool>) -> Self {
+        Self {
+            outer: flag.swap(true, Ordering::AcqRel),
+            flag: flag.clone(),
+        }
+    }
+}
+
+impl Drop for Dispatching {
+    fn drop(&mut self) {
+        self.flag.store(self.outer, Ordering::Release);
+    }
+}
 
 /// The hook points. Each does nothing in Sunrise.
 impl crate::game::ServerGame<'_> {
@@ -23,6 +48,7 @@ impl crate::game::ServerGame<'_> {
         entries: &mut Vec<mod_api::ArmorHurt>,
         cancel: &mut bool,
     ) {
+        let _dispatching = Dispatching::enter(&self.server.armor_hurt_dispatching);
         self.fire_armor_hurt(lp, player, entity, kind, source, entries, cancel);
     }
 }
