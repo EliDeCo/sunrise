@@ -71,13 +71,19 @@ pub fn section_bounds_for_aabb_inflated(bounds: Aabb, radius: f64) -> (SectionPo
 /// Box cells walked one by one even when fewer sections are occupied.
 const DENSE_WALK_CELLS: u64 = 64;
 
-/// The coordinate in `lo..=hi` that a key field of `bits` bits holds as `packed`: `packed` itself when it is in range, else its lowest alias there (keys wrap, so a section far out packs as a nearer one).
-fn coordinate_in(packed: i32, lo: i32, hi: i32, bits: u32) -> Option<i32> {
-    if (lo..=hi).contains(&packed) {
-        return Some(packed);
-    }
-    let alias = i64::from(lo) + (i64::from(packed) - i64::from(lo)).rem_euclid(1 << bits);
-    (alias <= i64::from(hi)).then_some(alias as i32)
+/// The first coordinate the dense walk meets in `lo..=hi` that a key field of `bits` bits holds as `packed` (keys wrap, so a section far out packs as a nearer one); `by_key_order` walks the non-negative coordinates first, as z and y do.
+fn first_coordinate(packed: i32, lo: i32, hi: i32, bits: u32, by_key_order: bool) -> Option<i32> {
+    let at_or_after = |from: i64, to: i64| {
+        let alias = from + (i64::from(packed) - from).rem_euclid(1 << bits);
+        (alias <= to).then_some(alias)
+    };
+    let (lo, hi) = (i64::from(lo), i64::from(hi));
+    let found = if by_key_order && lo < 0 && hi >= 0 {
+        at_or_after(0, hi).or_else(|| at_or_after(lo, -1))
+    } else {
+        at_or_after(lo, hi)
+    };
+    found.map(|alias| alias as i32)
 }
 
 /// `lo..=hi` in vanilla's packed-key order: non-negative coordinates first, then negative ones.
@@ -247,9 +253,9 @@ impl<O: Occupant> SectionIndex<O> {
             .iter()
             .filter_map(|(&section, bucket)| {
                 let at = unpack_section(section);
-                let x = coordinate_in(at.x, min.x, max.x, 22)?;
-                let z = coordinate_in(at.z, min.z, max.z, 22)?;
-                let y = coordinate_in(at.y, min.y, max.y, 20)?;
+                let x = first_coordinate(at.x, min.x, max.x, 22, false)?;
+                let z = first_coordinate(at.z, min.z, max.z, 22, true)?;
+                let y = first_coordinate(at.y, min.y, max.y, 20, true)?;
                 Some(((x, z as u32, y as u32), bucket))
             })
             .collect();
@@ -512,7 +518,8 @@ mod tests {
         let walked = collect(|visit| {
             index.visit_sections_in_aabb(huge, visit);
         });
-        assert_eq!(walked, dense);
+        // Wider than the key's x range, so the dense walk meets x = 0 and 1 at the low bound before x = -1.
+        assert_eq!(walked, vec![6, 4, 3, 5, 2, 0, 1]);
         let mut seen = 0;
         let control = index.visit_sections_in_aabb(huge, |_| {
             seen += 1;
@@ -575,5 +582,53 @@ mod tests {
         });
         all.sort_unstable();
         assert_eq!(all, vec![0, 1, 2, 3], "each section once");
+    }
+
+    #[test]
+    fn the_occupied_walk_meets_each_section_where_the_dense_walk_first_does() {
+        let mut index = SectionIndex::<EntityKey>::new();
+        // Y = -16,777,227 and -16,777,195 are sections -1048577 and -1048575, which the key stores as -1 and 1.
+        let at = [
+            (0, -1_048_577, 0),
+            (0, -1_048_575, 0),
+            (0, 5, 0),
+            (0, -5, 0),
+        ];
+        for (slot, (x, y, z)) in at.into_iter().enumerate() {
+            let key = EntityKey::from_parts(slot as u32, 0);
+            index.insert(key, pack_section(SectionPos::new(x, y, z)));
+        }
+        let boxes = [
+            (-1_048_580, -1),
+            (-1_048_580, -1_048_570),
+            (-1_048_582, 6),
+            (-1_048_582, 1_048_580),
+        ];
+        for (low, high) in boxes {
+            let (min, max) = (SectionPos::new(0, low, 0), SectionPos::new(0, high, 0));
+            let mut dense = collect(|visit| {
+                index.visit_dense_in_box(min, max, visit);
+            });
+            let mut seen = Vec::new();
+            dense.retain(|slot| {
+                let first = !seen.contains(slot);
+                seen.push(*slot);
+                first
+            });
+            let occupied = collect(|visit| {
+                index.visit_occupied_in_box(min, max, visit);
+            });
+            assert_eq!(occupied, dense, "box y {low}..={high}");
+            let mut first = Vec::new();
+            index.visit_occupied_in_box(min, max, |key| {
+                first.push(key.slot());
+                QueryControl::Stop
+            });
+            assert_eq!(
+                first,
+                dense[..1],
+                "box y {low}..={high} stopping at the first"
+            );
+        }
     }
 }
