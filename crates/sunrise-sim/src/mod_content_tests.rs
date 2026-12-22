@@ -8188,9 +8188,9 @@ fn spawn_rule_sets_the_valid_spawn_flags_of_every_declared_state() {
     }
 }
 
-/// Mod items leave creative search `lines` empty so the active asset stack names them.
+/// Search takes mod items from the creative tabs, so the plan writes them no search rows.
 #[test]
-fn creative_search_leaves_mod_item_names_to_the_language_consumer() {
+fn creative_search_gets_no_rows_of_its_own_for_mod_items() {
     let (base, _) = block_base("plan-search-lines", &[]);
     let m = folder_mod(
         &base.parent().unwrap().join("example"),
@@ -8214,14 +8214,7 @@ fn creative_search_leaves_mod_item_names_to_the_language_consumer() {
     .unwrap();
     plan.creative_tabs(&mut doc).unwrap();
     let doc = serde_json::to_value(doc).unwrap();
-    assert_eq!(
-        doc["tabs"][0]["search_metadata"],
-        serde_json::json!([{
-            "stack": r#"{count:1,id:"example:ruby"}"#,
-            "lines": [],
-            "ungrouped": true,
-        }])
-    );
+    assert_eq!(doc["tabs"][0]["search_metadata"], serde_json::json!([]));
     fs::remove_dir_all(base.parent().unwrap()).unwrap();
 }
 

@@ -924,8 +924,9 @@ They come after vanilla's tabs, ten to a page; the
 buttons above the inventory turn the pages. The title is a lang key or English
 text: `"title": "itemGroup.ruby"` uses that key from the mod's lang files, and a
 lang file's `itemGroup.<mod id>.<file name>` (`creative_tab/gems.json` →
-`itemGroup.ruby.gems`) translates any title. A mod's items join the search tab
-under their names.
+`itemGroup.ruby.gems`) translates any title. As in Java, the search tab holds only what
+the other tabs hold, so a mod item on no tab (none lists it and no listener adds it) is
+not in it.
 
 A file only makes new tabs. To edit a registered tab's contents, listen to
 `build_creative_mode_tab_contents` (NeoForge's `BuildCreativeModeTabContentsEvent`). It fires for every tab on the

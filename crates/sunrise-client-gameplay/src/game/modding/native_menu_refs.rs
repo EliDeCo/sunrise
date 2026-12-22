@@ -1049,20 +1049,35 @@ pub mod tests {
                     game.client.creative_screen.0.scroll = 1.0;
                     is_potion(hover(game, lp, Creative::DISPLAY));
 
-                    game.client.creative_screen.0 = Creative::from_json(&serde_json::json!({
-                        "schema": 4, "item_features": {}, "potion_features": {}, "tabs": [{
-                            "id": "minecraft:search", "type": "SEARCH", "title": "Search Items",
-                            "build": [], "search_metadata": [{
-                                "stack": r#"{id:"minecraft:stone",count:17}"#,
-                                "ungrouped": true
-                            }]
-                        }]
-                    }))
-                    .unwrap();
+                    search_only_stone(&mut game.client.creative_screen.0);
                     is_stone(hover(game, lp, Creative::DISPLAY));
                     is_sword(hover(game, lp, 0));
                 });
             },
+        );
+    }
+
+    #[cfg(test)]
+    /// A new screen whose one tab, Search, holds 17 stone.
+    fn search_only_stone(creative: &mut sunrise_client::creative::Creative) {
+        use sunrise_items::creative_catalog::TabContents;
+
+        *creative = sunrise_client::creative::Creative::from_json(&serde_json::json!({
+            "schema": 4, "item_features": {}, "potion_features": {}, "tabs": [{
+                "id": "minecraft:search", "type": "SEARCH", "title": "Search Items", "build": []
+            }]
+        }))
+        .unwrap();
+        let stone = ItemStack::new("minecraft:stone", 17);
+        let search = TabContents {
+            display: vec![stone.clone()],
+            search: vec![stone],
+        };
+        creative.publish(
+            vec![Arc::new(search)].into(),
+            Default::default(),
+            Default::default(),
+            &Default::default(),
         );
     }
 
@@ -1075,7 +1090,6 @@ pub mod tests {
             "game::client_side::native_menu_refs::tests::creative_catalog_shows_the_scrolled_list",
             || {
                 use mod_api::{Tag, prelude::ScreensClientHost};
-                use sunrise_client::creative::Creative;
                 use sunrise_core::nbt::JavaString;
                 use sunrise_gameplay_common::game::{
                     api_values::TryIntoEngine as _, tables::GameItems as _,
@@ -1189,16 +1203,7 @@ pub mod tests {
                     assert_eq!(menu.creative_catalog(host), None, "inventory screen");
 
                     game.client.screen = super::super::Screen::Creative;
-                    game.client.creative_screen.0 = Creative::from_json(&serde_json::json!({
-                        "schema": 4, "item_features": {}, "potion_features": {}, "tabs": [{
-                            "id": "minecraft:search", "type": "SEARCH", "title": "Search Items",
-                            "build": [], "search_metadata": [{
-                                "stack": r#"{id:"minecraft:stone",count:17}"#,
-                                "ungrouped": true
-                            }]
-                        }]
-                    }))
-                    .unwrap();
+                    search_only_stone(&mut game.client.creative_screen.0);
                     check(game, lp, &|cell| {
                         (cell == 0).then_some(("minecraft:stone", 17, None))
                     });
