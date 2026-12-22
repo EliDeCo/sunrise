@@ -333,6 +333,18 @@ pub fn summon_stand(
         .unwrap()
 }
 
+/// `push_entities_up` whose write refuses, as a farmland trample does when a listener changed the cell.
+pub fn push_entities_up_refused(
+    game: &mut crate::game::ServerGame<'_>,
+    lp: &mut crate::game::server_side::ServerTurn,
+    pos: [i32; 3],
+    old: sunrise_world::registry::BlockStateId,
+    new: sunrise_world::registry::BlockStateId,
+) -> bool {
+    let pos = sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
+    game.push_entities_up(lp, pos, old, new, |_, _| false)
+}
+
 /// Whether anything the server sent the acting player since `before` is a chat line.
 pub fn told_since(lp: &crate::game::server_side::ServerTurn, before: usize) -> bool {
     use sunrise_protocol::packets::play::Clientbound as C;

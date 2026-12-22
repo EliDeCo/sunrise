@@ -2260,7 +2260,16 @@ impl crate::game::ServerGame<'_> {
                     from
                 }
             };
-            *moved = Some((from, [from.x, from.y + dy, from.z]));
+            let to = [from.x, from.y + dy, from.z];
+            // The client hears it before the section listeners hear the move, so a teleport they make lands after it.
+            let told = self.tell_lift(lp, target, to, dy);
+            let queued = self.acting_teleport_seq(lp, target);
+            *moved = Some(Lifted {
+                from,
+                to,
+                told,
+                queued,
+            });
             if !matches!(target, MoveWho::Entity(_)) {
                 self.entity_section_moved_id(lp, selected.id);
             }
@@ -2269,12 +2278,24 @@ impl crate::game::ServerGame<'_> {
             return true;
         }
         for (selected, moved) in lift.into_iter().rev() {
-            let Some((from, _)) = moved else {
+            let Some(Lifted {
+                from,
+                to,
+                told,
+                queued,
+            }) = moved
+            else {
                 continue;
             };
             let Some(target) = self.resolve_push_target(lp, selected) else {
                 continue;
             };
+            // A guest a listener has teleported since stands where it was sent, or will be at its turn's end.
+            if told.is_some_and(|id| self.lift_counter(target) != Some(id))
+                || self.acting_teleport_seq(lp, target) != queued
+            {
+                continue;
+            }
             match target {
                 MoveWho::Player => lp.common.pl.player.as_mut().unwrap().position = from,
                 MoveWho::Guest(conn) => {
@@ -2304,11 +2325,72 @@ impl crate::game::ServerGame<'_> {
                         .set_position(ServerOccupant::Entity(key), from);
                 }
             }
+            if told.is_some() {
+                self.tell_lift(lp, target, from.components(), from.y - to[1]);
+            }
             if matches!(target, MoveWho::Player) {
                 self.entity_section_joined(lp, selected.id, from.components());
             }
         }
         false
+    }
+}
+
+/// One body `push_entities_up` lifted: where it was, where it went, and the teleport that told its client.
+struct Lifted {
+    from: Vec3,
+    to: [f64; 3],
+    told: Option<i32>,
+    /// The acting player's queued-teleport count when it was lifted.
+    queued: u64,
+}
+
+impl crate::game::ServerGame<'_> {
+    /// `ServerPlayer.teleportRelative(0, dy, 0)` for a lifted guest, the guest whose turn it is too (its turn
+    /// exit then finds the hub's teleport and sends none of its own): the id of the teleport sent.
+    fn tell_lift(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        target: MoveWho,
+        to: [f64; 3],
+        dy: f64,
+    ) -> Option<i32> {
+        let conn = match target {
+            MoveWho::Guest(conn) => conn,
+            MoveWho::Player => self.server.players.actor_conn()?,
+            MoveWho::Entity(_) => return None,
+        };
+        let host = self.server.lan.as_mut()?;
+        let i = host.hub.guests.connection_index(conn)?;
+        let mut players = crate::game::server_side::players::ServerPlayers::new(
+            &mut self.server.players,
+            &mut lp.common.pl,
+            &mut lp.pl,
+        );
+        host.hub.teleport_up(i, to, dy, &mut players);
+        Some(host.hub.guests[i].teleport_counter)
+    }
+
+    /// How many teleports the acting player `target` names has had queued for its turn's end.
+    fn acting_teleport_seq(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        target: MoveWho,
+    ) -> u64 {
+        match (target, lp.common.pl.player.as_ref()) {
+            (MoveWho::Player, Some(p)) => p.teleport_seq,
+            _ => 0,
+        }
+    }
+
+    /// The id of the last teleport sent to the guest `target` names.
+    fn lift_counter(&self, target: MoveWho) -> Option<i32> {
+        let conn = match target {
+            MoveWho::Guest(conn) => conn,
+            MoveWho::Player => self.server.players.actor_conn()?,
+            MoveWho::Entity(_) => return None,
+        };
+        Some(self.server.lan.as_ref()?.hub.guest(conn)?.teleport_counter)
     }
 }
 

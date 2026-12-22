@@ -743,8 +743,7 @@ impl ServerGame<'_> {
         let before = p.position;
         p.position = transition.position_for(before);
         p.velocity = transition.velocity_for(p.velocity);
-        p.teleported = true;
-        p.teleported_delta = transition.delta;
+        p.queue_teleport(transition.delta);
         self.common.previous_position = p.position;
         let (to, own) = (p.position, self.own_entity_id(lp));
         if let Ok(own) = u32::try_from(own) {

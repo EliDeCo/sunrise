@@ -690,6 +690,34 @@ impl LevelWriteHost for JournalLevelWrite<'_, '_> {
     fn perform_bonemeal(&mut self, _pos: [i32; 3]) -> bool {
         false
     }
+    /// Queues `Block.pushEntitiesUp` for the root commit: it runs there, after the block write
+    /// that follows has been journalled and applied to the level, and an abort discards it.
+    #[inline]
+    fn push_entities_up(
+        &mut self,
+        pos: [i32; 3],
+        old_state: BlockState,
+        new_state: BlockState,
+    ) -> bool {
+        let (Ok(old), Ok(new)): (Result<BlockStateId, _>, Result<BlockStateId, _>) = (
+            old_state.try_into_engine(&()),
+            new_state.try_into_engine(&()),
+        ) else {
+            return false;
+        };
+        let Some(level) = super::Dim::try_from_id(self.level.dimension_id()) else {
+            return false;
+        };
+        self.is_loaded(pos)
+            && self.at.g.pack.assets.registry.state(old).is_some()
+            && self.at.g.pack.assets.registry.state(new).is_some()
+            && self.queue(PendingWrite::PushEntitiesUp {
+                level,
+                pos,
+                old,
+                new,
+            })
+    }
 }
 
 impl ServerGame<'_> {
@@ -850,6 +878,24 @@ impl ServerGame<'_> {
                 if let Some(level_id) = LevelId::loaded(lp, self, level) {
                     let _ = self.run_in_level(lp, level_id, |_game, lp| {
                         lp.common.lv.block_ticks.queue_block_event(event);
+                    });
+                }
+            }
+            PendingWrite::PushEntitiesUp {
+                level,
+                pos,
+                old,
+                new,
+            } => {
+                if let Some(level_id) = LevelId::loaded(lp, self, level) {
+                    let _ = self.run_in_level(lp, level_id, |game, lp| {
+                        game.push_entities_up(
+                            lp,
+                            sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]),
+                            old,
+                            new,
+                            |_, _| true,
+                        );
                     });
                 }
             }

@@ -330,6 +330,9 @@ mod native_live_holder_tests;
 #[cfg(test)]
 #[path = "game/modding/native_living_renderers_tests.rs"]
 mod native_living_renderers_tests;
+#[cfg(test)]
+#[path = "game/modding/native_push_entities_up_tests.rs"]
+mod native_push_entities_up_tests;
 
 #[cfg(test)]
 #[path = "game/modding/native_living_travel_sweep_tests.rs"]

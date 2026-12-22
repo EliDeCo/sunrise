@@ -1723,6 +1723,21 @@ impl<'a: 'b, 'b, T: std::ops::DerefMut<Target = Ticks>> mod_api::LevelWriteHost
         self.level
             .native_queue_entity_teleport(entity, Some(dimension), pos, rotation)
     }
+
+    fn push_entities_up(
+        &mut self,
+        pos: [i32; 3],
+        old_state: mod_api::BlockState,
+        new_state: mod_api::BlockState,
+    ) -> bool {
+        let (Ok(old), Ok(new)) = (
+            old_state.try_into_engine(&()),
+            new_state.try_into_engine(&()),
+        ) else {
+            return false;
+        };
+        self.level.native_push_entities_up(pos, old, new)
+    }
 }
 
 // Each side binds its own loaded tags, so a predicting client's level answers from the synced ones.
@@ -1801,6 +1816,32 @@ impl super::GameLevel<'_> {
         }
         self.events
             .push(LevelEvent::ContextualGameEvent { at, event, context });
+        true
+    }
+
+    /// `Block.pushEntitiesUp(old, new, level, pos)` for a hook that holds the level's write host:
+    /// queues both states, so the push runs after the write that follows, in order with the
+    /// events that write emits (`server_process_level_events`), whatever the cell holds then.
+    /// False off an authoritative server, at a position that isn't loaded, or for a state the
+    /// game does not know.
+    pub(in crate::game) fn native_push_entities_up(
+        &mut self,
+        pos: [i32; 3],
+        old: sunrise_world::registry::BlockStateId,
+        new: sunrise_world::registry::BlockStateId,
+    ) -> bool {
+        if !self.native_authoritative
+            || !self.world.is_loaded_at(pos[0], pos[1], pos[2])
+            || self.registry.state(old).is_none()
+            || self.registry.state(new).is_none()
+        {
+            return false;
+        }
+        self.events.push(LevelEvent::PushEntitiesUp {
+            pos: sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]),
+            old,
+            new,
+        });
         true
     }
 }
