@@ -177,14 +177,7 @@ impl adv::World for View<'_, '_> {
         })
     }
     fn in_tag(&self, registry: &str, tag: &str, id: &str) -> bool {
-        let tags = TagSources {
-            pack_tags: self.0.server.world_tables.0.as_ref().map(|t| &*t.pack_tags),
-            items: self.0.items(),
-            mob_data: self.0.res.mob_data(),
-            damage: &self.0.health_resources.damage,
-            resources: &self.0.options.resources,
-        };
-        tags.contains(registry, tag, id)
+        self.0.registry_tag_contains(registry, tag, id)
     }
 }
 pub(in crate::game::server_side) fn now_text() -> String {
@@ -194,6 +187,21 @@ pub(in crate::game::server_side) fn now_text() -> String {
     adv::date_text(secs)
 }
 impl crate::game::ServerGame<'_> {
+    pub(in crate::game) fn registry_tag_contains(
+        &self,
+        registry: &str,
+        tag: &str,
+        id: &str,
+    ) -> bool {
+        let tags = TagSources {
+            pack_tags: self.server.world_tables.0.as_ref().map(|t| &*t.pack_tags),
+            items: self.items(),
+            mob_data: self.res.mob_data(),
+            damage: &self.health_resources.damage,
+            resources: &self.options.resources,
+        };
+        tags.contains(registry, tag, id)
+    }
     /// `ItemPredicate.test` (the `item_filter` of a filtered item modifier).
     pub fn loot_item_filter(
         &self,

@@ -126,15 +126,19 @@ pub trait CommandRegistriesGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     }
 
     /// Active enchantment registry snapshot for command codecs and completions.
-    /// Replace both ID views; keep the existing registry tags intact.
+    /// Replace both ID views and the world's tags; keep the existing registry tags intact.
     fn sync_enchantment_registries(&mut self) {
-        let ids: Vec<String> = self
-            .active_enchantment_definitions()
+        let definitions = self.active_enchantment_definitions();
+        let ids: Vec<String> = definitions
             .list
             .iter()
             .map(|entry| entry.id.to_string())
             .collect();
-        self.common_mut().ui.registries.set_enchantment_ids(ids);
+        let mut tags: Vec<String> = definitions.tags.keys().cloned().collect(); // ORDER-FREE: sorted below
+        tags.sort();
+        let registries = &mut self.common_mut().ui.registries;
+        registries.set_enchantment_ids(ids);
+        registries.enchantment_tags = Some(tags);
     }
 
     /// `ResourceOrIdArgument`'s loot tables from the active item tables.

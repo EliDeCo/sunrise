@@ -150,6 +150,7 @@ impl TagSources<'_> {
         }
         match registry {
             "item" => self.items.item_in_tag(tag, id),
+            "enchantment" => self.items.enchantments.in_tag(tag, id),
             "block" => self.items.block_in_tag(tag, id),
             "damage_type" => self
                 .damage

@@ -2150,6 +2150,15 @@ impl crate::game::ServerGame<'_> {
                                     }
                                 }
                         }
+                        ("minecraft:enchantments" | "minecraft:stored_enchantments", Some(v)) => {
+                            let levels = if id == "minecraft:enchantments" {
+                                stack.enchantments()
+                            } else {
+                                stack.stored_enchantments()
+                            };
+                            self.stack_component_present(stack, &id)
+                                && self.enchantments_predicate(&v, levels)
+                        }
                         (_, Some(v)) => present.is_some_and(|have| {
                             sunrise_game_data::nbt_path::compare_nbt(&v, Some(have))
                         }),
@@ -2166,6 +2175,19 @@ impl crate::game::ServerGame<'_> {
             .iter()
             .filter(|t| !java_trim(t).is_empty())
             .all(|term| split_top_level(term, '|').iter().any(|alt| test(alt)))
+    }
+    fn enchantments_predicate(
+        &self,
+        entries: &sunrise_core::nbt::Tag,
+        levels: &[(std::sync::Arc<str>, u32)],
+    ) -> bool {
+        sunrise_command::item::enchantment_predicates(entries).is_ok_and(|predicates| {
+            predicates.iter().all(|predicate| {
+                predicate.contained_in(levels, |tag, id| {
+                    self.registry_tag_contains("enchantment", tag, id)
+                })
+            })
+        })
     }
     /// `ItemPredicateArgument.createComponentExistencePredicate`: the stack's
     /// effective component presence, with its patch ahead of its prototype.

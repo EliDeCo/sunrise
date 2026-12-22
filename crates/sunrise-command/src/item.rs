@@ -659,10 +659,142 @@ fn int_bounds(t: &Tag) -> Result<(), String> {
         _ => Err(either(not_map(t), "Not a number".into())),
     }
 }
+/// The `HolderSet<Enchantment>` of an `EnchantmentPredicate`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnchantmentSet {
+    Tag(String),
+    Ids(Vec<String>),
+}
+/// `EnchantmentPredicate`: an optional holder set and `MinMaxBounds.Ints` levels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnchantmentPredicate {
+    pub enchantments: Option<EnchantmentSet>,
+    pub min: Option<i32>,
+    pub max: Option<i32>,
+}
+impl EnchantmentPredicate {
+    /// `EnchantmentPredicate.containedIn`; `in_tag` takes the tag, then the enchantment.
+    pub fn contained_in<S: AsRef<str>>(
+        &self,
+        levels: &[(S, u32)],
+        in_tag: impl Fn(&str, &str) -> bool,
+    ) -> bool {
+        levels.iter().any(|(id, level)| {
+            let (id, level) = (id.as_ref(), i64::from(*level));
+            let selected = match &self.enchantments {
+                None => true,
+                Some(EnchantmentSet::Tag(tag)) => in_tag(tag, id),
+                Some(EnchantmentSet::Ids(ids)) => ids.iter().any(|known| known == id),
+            };
+            selected
+                && self.min.is_none_or(|min| level >= i64::from(min))
+                && self.max.is_none_or(|max| level <= i64::from(max))
+        })
+    }
+}
+/// `EnchantmentPredicate.CODEC.listOf()`, before the registry lookups.
+pub fn enchantment_predicates(t: &Tag) -> Result<Vec<EnchantmentPredicate>, String> {
+    list_of(t)?.iter().map(enchantment_predicate).collect()
+}
+/// `NbtOps.getStream`: a list, or an array (only an empty one holds no wrong element).
+fn list_of(t: &Tag) -> Result<&[Tag], String> {
+    match t {
+        Tag::List(values) => Ok(values),
+        Tag::ByteArray(values) if values.is_empty() => Ok(&[]),
+        Tag::IntArray(values) if values.is_empty() => Ok(&[]),
+        Tag::LongArray(values) if values.is_empty() => Ok(&[]),
+        _ => Err("Not a list".into()),
+    }
+}
+fn enchantment_predicate(t: &Tag) -> Result<EnchantmentPredicate, String> {
+    let Tag::Compound(_) = t else {
+        return Err(not_map(t));
+    };
+    let id = |value: &Tag| {
+        let Tag::String(raw) = value else {
+            return Err("Not a string".to_owned());
+        };
+        let raw = raw.to_string_lossy();
+        parse_identifier(&raw).ok_or_else(|| format!("Not a valid resource location: {raw}"))
+    };
+    let enchantments = match t.get("enchantments") {
+        None => None,
+        Some(value @ Tag::String(raw)) => Some(match raw.to_string_lossy().strip_prefix('#') {
+            Some(tag) => EnchantmentSet::Tag(
+                parse_identifier(tag)
+                    .ok_or_else(|| format!("Not a valid resource location: {tag}"))?,
+            ),
+            None => EnchantmentSet::Ids(vec![id(value)?]),
+        }),
+        Some(values) => Some(EnchantmentSet::Ids(
+            list_of(values)?.iter().map(id).collect::<Result<_, _>>()?,
+        )),
+    };
+    let (min, max) = match t.get("levels") {
+        None => (None, None),
+        Some(levels) => level_bounds(levels)?,
+    };
+    Ok(EnchantmentPredicate {
+        enchantments,
+        min,
+        max,
+    })
+}
+/// `MinMaxBounds.Ints.CODEC`: `{min, max}` or one number, each read by `Codec.INT`.
+fn level_bounds(t: &Tag) -> Result<(Option<i32>, Option<i32>), String> {
+    let int = |value: &Tag| {
+        int_of(value)
+            .map(|n| n as i32)
+            .ok_or_else(|| "Not a number".to_owned())
+    };
+    let Tag::Compound(_) = t else {
+        let exact = int(t)?;
+        return Ok((Some(exact), Some(exact)));
+    };
+    let min = t.get("min").map(int).transpose()?;
+    let max = t.get("max").map(int).transpose()?;
+    if let (Some(min), Some(max)) = (min, max)
+        && min > max
+    {
+        return Err(format!(
+            "Swapped bounds in range: {min} is higher than {max}"
+        ));
+    }
+    Ok((min, max))
+}
+/// `HolderSetCodec` and `RegistryFixedCodec`: every tag and id must be bound.
+fn bound_enchantments(predicate: &EnchantmentPredicate, reg: &Registries) -> Result<(), String> {
+    match &predicate.enchantments {
+        None => Ok(()),
+        Some(EnchantmentSet::Tag(tag))
+            if reg.enchantment_tags.as_ref().map_or_else(
+                || reg.tags("minecraft:enchantment").contains(tag),
+                |live| live.contains(tag),
+            ) =>
+        {
+            Ok(())
+        }
+        Some(EnchantmentSet::Tag(tag)) => {
+            Err(format!("Missing tag: '{tag}' in 'minecraft:enchantment'"))
+        }
+        Some(EnchantmentSet::Ids(ids)) => ids.iter().try_for_each(|id| {
+            if reg.ids("minecraft:enchantment").contains(id) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Failed to get element {id} from registry minecraft:enchantment"
+                ))
+            }
+        }),
+    }
+}
 /// DataComponentPredicate type codecs.
-pub fn decode_predicate(id: &str, t: &Tag) -> Result<(), String> {
+pub fn decode_predicate(id: &str, t: &Tag, reg: &Registries) -> Result<(), String> {
     sunrise_world::item_defaults::validate_partial_predicate_tag(id, t)?;
     match id {
+        "minecraft:enchantments" | "minecraft:stored_enchantments" => enchantment_predicates(t)?
+            .iter()
+            .try_for_each(|predicate| bound_enchantments(predicate, reg)),
         "minecraft:count" => int_bounds(t),
         "minecraft:damage" => match t {
             Tag::Compound(_) => Ok(()),
@@ -1096,7 +1228,7 @@ fn predicate_grammar() -> Grammar<IV> {
             };
             let reader = s.reader();
             let result = if let Some(IV::Pred(p)) = s.scope.get("predicate_type") {
-                decode_predicate(&p, value.as_ref().unwrap_or(&Tag::End)).map_err(|m| {
+                decode_predicate(&p, value.as_ref().unwrap_or(&Tag::End), reg(s)).map_err(|m| {
                     CommandError::tr_at("arguments.item.predicate.malformed", &[&p, &m], &reader)
                 })
             } else if let (Some(IV::Comp(c)), Some(v)) = (s.scope.get("component_type"), value) {
