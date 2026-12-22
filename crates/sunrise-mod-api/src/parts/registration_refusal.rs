@@ -24,6 +24,9 @@ impl PartRegistrar {
         let recipe_book_filters = self.recipe_book_filters.clone();
         let registered = self.registered;
         let block_entity_transforms = self.block_entity_transforms.clone();
+        let block_entity_implicit_components = self.block_entity_implicit_components.clone();
+        let block_entity_implicit_hooks: std::collections::HashSet<String> =
+            self.block_entity_implicit_hooks.keys().cloned().collect();
         let type_identities = self.type_identities.clone();
         let custom_registry_count = self.custom_registries.len();
         let data_map_count = self.data_maps.len();
@@ -48,6 +51,12 @@ impl PartRegistrar {
                         &mut registrar.block_entity_transforms,
                         block_entity_transforms,
                     );
+                    registrar.block_entity_implicit_components = block_entity_implicit_components;
+                    let rejected_hooks: Vec<_> = registrar
+                        .block_entity_implicit_hooks
+                        .extract_if(|id, _| !block_entity_implicit_hooks.contains(id))
+                        .map(|(_, hooks)| hooks)
+                        .collect();
                     let rejected_factories = std::mem::replace(
                         &mut registrar.menu_screen_factories,
                         menu_screen_factories,
@@ -95,6 +104,7 @@ impl PartRegistrar {
                     discard_startup_registrations(owner, rejected_tags.blocks);
                     discard_startup_registrations(owner, rejected_tags.items);
                     discard_startup_registrations(owner, rejected_transforms.into_values());
+                    discard_startup_registrations(owner, rejected_hooks);
                     discard_startup_registrations(
                         owner,
                         rejected_factories.into_values(),
@@ -281,6 +291,8 @@ mod tests {
                 .block_entity_type("callback")
                 .blocks(&[])
                 .transform(|_: &mut crate::Compound, _: crate::StructureTransform| Ok(()))
+                .implicit_component("Energy", "broken:energy")
+                .remove_components_from_tag(&["Energy"])
                 .build();
             r.block_entity_part(&kind, Callback).unwrap();
             r.register_config(crate::ConfigSpec::new(crate::ConfigKind::Common, ""), None)
@@ -420,6 +432,8 @@ mod tests {
         );
         assert!(registrar.block_entity_types.is_empty());
         assert!(registrar.block_entity_transforms.is_empty());
+        assert!(registrar.block_entity_implicit_components.is_empty());
+        assert!(registrar.block_entity_implicit_hooks.is_empty());
         assert!(registrar.parts.block_entity_kinds.is_empty());
         let keys = registrar.registry_keys.borrow();
         assert!(keys.declared_fluids.contains_key("healthy:soup"));

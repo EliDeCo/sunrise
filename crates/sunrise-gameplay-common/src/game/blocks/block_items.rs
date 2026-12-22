@@ -2,6 +2,8 @@
 //! (`sunrise_client::block_entity_item`): the item Pick Block gives, with the
 //! block entity's data on Ctrl in creative, and the data and components a
 //! placed item gives its block entity.
+use crate::game::api_values::TryIntoApi;
+use crate::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 use sunrise_core::nbt::{Compound, JavaString, Tag};
 use sunrise_game_data::block_entity_nbt;
 use sunrise_items::{item_data, items::ItemStack};
@@ -11,6 +13,58 @@ use sunrise_world::{
     level::{Behaviours, classes::Class},
     registry::{BlockRegistry, BlockStateId},
 };
+
+pub fn mod_collected(saved: &Tag, state: BlockStateId) -> Option<mod_api::ImplicitComponentOutput> {
+    let Tag::Compound(data) = saved else {
+        return None;
+    };
+    let Tag::String(id) = data.get_str("id")? else {
+        return None;
+    };
+    let id = id.to_string_lossy();
+    match try_mod_collected(&id, data, state) {
+        Ok(output) => output,
+        Err(error) => {
+            log::warn!("block entity {id}: collecting implicit components failed: {error}");
+            None
+        }
+    }
+}
+
+fn try_mod_collected(
+    id: &str,
+    data: &Compound,
+    state: BlockStateId,
+) -> Result<Option<mod_api::ImplicitComponentOutput>, String> {
+    let Some(registration) = mod_api::__private::block_entity_implicit_hooks(id) else {
+        return Ok(None);
+    };
+    let Some(callback) = registration.hooks.collect.as_ref() else {
+        return Ok(None);
+    };
+    let kind = mod_api::__private::block_entity_type_key(id)
+        .ok_or_else(|| "invalid block entity type".to_owned())?;
+    let state = state
+        .try_into_api()
+        .map_err(|error| format!("invalid state: {error:?}"))?;
+    let coord = |key| match data.get_str(key) {
+        Some(Tag::Int(value)) => *value,
+        _ => 0,
+    };
+    let event = mod_api::CollectImplicitComponentsEvent::new(
+        [coord("x"), coord("y"), coord("z")],
+        state,
+        kind,
+        data,
+    );
+    let mut output = mod_api::ImplicitComponentOutput::default();
+    registration
+        .collect_owner
+        .call("block entity implicit components", "collect", || {
+            callback.collect(&event, &mut output)
+        })?;
+    Ok(Some(output))
+}
 
 /// The state to write and the state after the BlockItem's property tag, shared with prediction.
 pub fn item_block_state(
@@ -149,11 +203,7 @@ impl crate::game::CommonGame<'_> {
         if matches!(entity, BlockEntity::Banner(_) | BlockEntity::Sign(_)) {
             return false;
         }
-        let name = if matches!(entity, BlockEntity::Mod(_)) {
-            save::text(tag.get("CustomName")).map(|name| Tag::String(name.as_str().into()))
-        } else {
-            tag.get("CustomName").and_then(block_entity_nbt::component)
-        };
+        let name = tag.get("CustomName").and_then(block_entity_nbt::component);
         if lp.lv.world.block_names.get(&key) == name.as_ref() {
             return false;
         }
@@ -223,7 +273,12 @@ pub trait BlockItemsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         stack: &mut ItemStack,
     ) {
         if let Some(saved) = self.saved_block_entity(lp, (pos[0], pos[1], pos[2]), true) {
-            apply_patch(stack, block_entity_item::pick(&saved));
+            let defaults = self.res.items().component_defaults.get(stack.item.as_ref());
+            let collected = mod_collected(&saved, lp.common.lv.world.block(pos[0], pos[1], pos[2]));
+            apply_patch(
+                stack,
+                block_entity_item::pick_with_hooks(&saved, defaults, collected.as_ref()),
+            );
         }
     }
 
@@ -324,7 +379,10 @@ pub trait BlockItemsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             && (banner || pot || statue)
             && let Some(saved) = self.saved_block_entity(lp, key, false)
         {
-            let mut picked = block_entity_item::pick(&saved);
+            let defaults = self.res.items().component_defaults.get(stack.item.as_ref());
+            let collected = mod_collected(&saved, state);
+            let mut picked =
+                block_entity_item::pick_with_hooks(&saved, defaults, collected.as_ref());
             if pot {
                 picked.retain(|k, _| *k == JavaString::from("minecraft:pot_decorations"));
             }
@@ -347,8 +405,78 @@ pub trait BlockItemsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         let key = (pos[0], pos[1], pos[2]);
         self.pending.clear(pos);
         let saved = self.saved_block_entity(lp, key, false)?;
-        let (placed, custom_data_loaded) =
-            block_entity_item::place_with_load_result(&saved, &components(stack), game_master);
+        let defaults = self.res.items().component_defaults.get(stack.item.as_ref());
+        let server = self.is_logical_server();
+        let hook = server
+            .then(|| {
+                let Tag::String(id) = saved.get("id")? else {
+                    return None;
+                };
+                let id = id.to_string_lossy();
+                let registration = mod_api::__private::block_entity_implicit_hooks(&id)?;
+                let callback = registration.hooks.apply.as_ref()?;
+                let Some(kind) = mod_api::__private::block_entity_type_key(&id) else {
+                    log::warn!("block entity {id} at {pos:?}: invalid block entity type");
+                    return None;
+                };
+                let Some(level) = self.level(lp, lp.common.lv.dim().id()) else {
+                    log::warn!("block entity {id} at {pos:?}: no level to apply components in");
+                    return None;
+                };
+                let state_id = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
+                let state = match state_id.try_into_api() {
+                    Ok(state) => state,
+                    Err(error) => {
+                        log::warn!("block entity at {pos:?}: invalid state: {error:?}");
+                        return None;
+                    }
+                };
+                Some((registration, callback, kind, level, state))
+            })
+            .flatten();
+        let mut apply = |data: &mut Compound, input: &mut mod_api::ImplicitComponentInput<'_>| {
+            let Some((registration, callback, kind, level, state)) = &hook else {
+                return;
+            };
+            let before_data = data.clone();
+            let before_input = input.clone();
+            let host = crate::game::native_level_signals::ReadLevel::new(
+                lp,
+                self,
+                *level,
+                &lp.common.lv.world,
+            );
+            let mut event = mod_api::ApplyImplicitComponentsEvent::new(
+                stack.item.as_ref(),
+                pos,
+                *state,
+                *kind,
+                input,
+                data,
+            );
+            if let Err(error) =
+                registration
+                    .apply_owner
+                    .call("block entity implicit components", "apply", || {
+                        callback.apply(&host, &mut event)
+                    })
+            {
+                log::warn!("block entity at {pos:?}: applying implicit components failed: {error}");
+                *event.data = before_data;
+                *event.components = before_input;
+            }
+        };
+        let (placed, custom_data_loaded) = block_entity_item::place_with_hooks(
+            &saved,
+            &components(stack),
+            game_master,
+            defaults,
+            if hook.is_some() {
+                Some(&mut apply)
+            } else {
+                None
+            },
+        );
         if placed == saved {
             return None;
         }

@@ -272,6 +272,81 @@ differ as each line below says:
   `BlockEntityRef::data` exposes only any raw payload copy, while `/data get` can surface it from a
   matching loaded source.
 
+### Implicit item components
+
+Declare a bidirectional mapping between a top-level block entity NBT key and an item data component
+ID with `.implicit_component(key, component)` on `BlockEntityTypeBuilder`:
+
+```rust,ignore
+let cell = r.block_entity_type("cell")
+    .blocks(&["cell"])
+    .implicit_component("CustomName", "minecraft:custom_name")
+    .implicit_component("Energy", "mymod:energy")
+    .build();
+```
+
+Each entry carries the same NBT value in both directions, matching vanilla's
+`collectImplicitComponents`, `applyImplicitComponents`, and `removeComponentsFromTag`:
+
+- On Ctrl + Pick Block and `minecraft:copy_components` loot, each declared `key` is removed from
+  `minecraft:block_entity_data` and emitted as `component` on the item. It overrides any same-named
+  entry in the block entity's `components` patch, clears that entry when the key is unset, and is
+  omitted from a picked item's patch when its value equals the item prototype's default.
+- On item placement, `component` is consumed and written back to `key` instead of remaining in the
+  block entity's `components` patch. When the item's patch omits `component`, it falls back to the
+  item prototype's default unless the item explicitly removes it (`!<component>`). Any change made
+  to the block entity by a declared mapping counts as loaded custom data.
+- Declared mappings apply only to mod block entity types; vanilla types keep their built-in
+  implicit components.
+
+### Implicit component callbacks
+
+Where a one-to-one key mapping is not enough, the builder takes callbacks. The simple mappings keep
+working beside them.
+
+```rust,ignore
+use mod_api::{ApplyImplicitComponentsEvent, CollectImplicitComponentsEvent, ImplicitComponentOutput, LevelHost, Tag};
+
+let cell = r.block_entity_type("cell")
+    .blocks(&["cell"])
+    .apply_implicit_components(|_host: &dyn LevelHost, event: &mut ApplyImplicitComponentsEvent<'_, '_>| {
+        if let Some(value) = event.components.get("mymod:energy") {
+            event.data.insert("Energy".into(), value.clone());
+        }
+    })
+    .collect_implicit_components(|event: &CollectImplicitComponentsEvent<'_>, output: &mut ImplicitComponentOutput| {
+        if let Some(value) = event.data.get(&"Energy".into()) {
+            output.set("mymod:energy", value.clone());
+        }
+    })
+    .remove_components_from_tag(&["Energy"])
+    .build();
+```
+
+- **Apply** runs only on the server, when an item is placed, after its
+  `minecraft:block_entity_data` is merged and the simple mappings are written, and before
+  `on_placed`. A predicting client applies only the simple mappings.
+  `event.components.get(id)` reads the item's component patch, falling back to the item
+  prototype's default unless the patch removes it (`!<id>`). Every queried ID counts as consumed,
+  found or not, and is left out of the block entity's `components` patch.
+  `event.components.patch()` is a read-only view of the raw patch that marks nothing as consumed
+  and can be iterated while calling `get`. `event.data` is the mod payload to edit; the engine's
+  `id`, `x`, `y` and `z` cannot be changed. A panic discards that call's edits and queries.
+- **Collect** runs on every path that collects a block entity's components, and reads only its
+  saved data. `output.set(id, value)` overrides a collected component and `output.remove(id)`
+  drops it. On a picked item, a value equal to the prototype default is omitted. `remove` never
+  adds `!<id>`, so the prototype's default stays on the item. Both methods need a namespaced ID
+  other than `minecraft:block_entity_data`. The game logs a warning and drops invalid IDs.
+  A panic discards that call's output.
+- **`remove_components_from_tag`** lists extra NBT keys that Ctrl + Pick Block strips from
+  `minecraft:block_entity_data`. The list is empty by default. Mapped keys are always stripped.
+  When a declared collect callback fails or is disabled, these extra keys stay in the data.
+
+A panic in either callback disables only that callback for the rest of the session.
+
+Block behavior predicates read the block entity's saved NBT without running
+`block_entity_save_additional`, so live state that only that hook serializes is not visible to them.
+
 ### Reading data loaded by the server
 
 Implement `BlockEntityPart::block_entity_load_additional` to refresh mod-owned state after the server

@@ -13,6 +13,7 @@ use std::sync::{
 };
 use sunrise_core::geometry::Vec3;
 use sunrise_core::nbt::Compound;
+use sunrise_core::nbt::JavaString;
 use sunrise_core::nbt::Tag;
 use sunrise_gameplay::game::server_side::native_hooks_server::block_entity_tick::{
     Loan, ResidentBlockEntityAccess,
@@ -59,6 +60,10 @@ pub(crate) const UNSUBSCRIBED: &str = "view_tick:unsubscribed";
 pub(crate) const MACHINE: &str = "view_tick:machine";
 pub(crate) const CONTAINER_MACHINE: &str = "view_tick:container_machine";
 pub(crate) const UNSUBSCRIBED_MACHINE: &str = "view_tick:unsubscribed_machine";
+pub(crate) const IMPLICIT: &str = "view_tick:implicit";
+pub(crate) const IMPLICIT_MACHINE: &str = "view_tick:implicit_machine";
+pub(crate) const MEAL: &str = "view_tick:meal";
+pub(crate) const MEAL_MACHINE: &str = "view_tick:meal_machine";
 
 pub(crate) fn row(kind: &str, value: i32) -> BlockEntity {
     BlockEntity::Mod(Box::new(ModBlockEntity::new(
@@ -80,10 +85,11 @@ pub(crate) fn place_subject(
         .world
         .chunks
         .insert(CHUNK, Arc::new(Chunk::empty(0, 0)));
-    let block_id = if kind == UNSUBSCRIBED {
-        UNSUBSCRIBED_MACHINE
-    } else {
-        MACHINE
+    let block_id = match kind {
+        UNSUBSCRIBED => UNSUBSCRIBED_MACHINE,
+        IMPLICIT => IMPLICIT_MACHINE,
+        MEAL => MEAL_MACHINE,
+        _ => MACHINE,
     };
     let block = game.pack.assets.registry.default_state(block_id).unwrap();
     lp.common.lv.world.set(POS.0, POS.1, POS.2, block).unwrap();
@@ -1195,6 +1201,16 @@ pub(crate) struct Effects {
     pub(crate) retake: Arc<Mutex<Retake>>,
     /// The ticker panics after counting its tick.
     pub(crate) panics: Arc<std::sync::atomic::AtomicBool>,
+    /// Calls of the meal type's apply hook.
+    pub(crate) meal_applies: Arc<AtomicU32>,
+    /// The meal's apply hook panics after counting its call.
+    pub(crate) meal_apply_panics: Arc<std::sync::atomic::AtomicBool>,
+    /// Calls of the meal type's collect hook.
+    pub(crate) meal_collects: Arc<AtomicU32>,
+    /// The meal's collect hook writes partial output and panics.
+    pub(crate) meal_collect_panics: Arc<std::sync::atomic::AtomicBool>,
+    /// The meal block entity's data as `set_placed_by` sees it.
+    pub(crate) meal_placed: Arc<Mutex<Option<Compound>>>,
 }
 #[mod_api::sunrise_part]
 impl BlockEntityPart for Effects {
@@ -1242,6 +1258,12 @@ impl BlockPart for Effects {
             self.notices.fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    fn set_placed_by(&self, host: &mut dyn ServerHost, event: &mut mod_api::SetPlacedByEvent<'_>) {
+        *self.meal_placed.lock().unwrap() = host
+            .block_entity(event.level, event.pos)
+            .and_then(|entity| entity.data(host));
+    }
 }
 #[mod_api::__subscriptions]
 impl Hooks for Effects {
@@ -1254,6 +1276,69 @@ impl Hooks for Effects {
         r.block_entity_type("unsubscribed")
             .blocks(&[UNSUBSCRIBED_MACHINE])
             .build();
+        r.block_entity_type("implicit")
+            .blocks(&[IMPLICIT_MACHINE])
+            .implicit_component("Energy", "test:energy")
+            .implicit_component("CustomName", "minecraft:custom_name")
+            .build();
+        let meal_applies = self.meal_applies.clone();
+        let apply_panics = self.meal_apply_panics.clone();
+        let collects = self.meal_collects.clone();
+        let collect_panics = self.meal_collect_panics.clone();
+        r.block_entity_type("meal")
+            .blocks(&[MEAL_MACHINE])
+            .apply_implicit_components(
+                move |_: &dyn LevelHost,
+                      event: &mut mod_api::ApplyImplicitComponentsEvent<'_, '_>| {
+                    meal_applies.fetch_add(1, Ordering::Relaxed);
+                    if apply_panics.load(Ordering::Relaxed) {
+                        panic!("the meal apply panics");
+                    }
+                    let Some(Tag::Compound(mut slot)) = event.components.get("test:meal").cloned()
+                    else {
+                        return;
+                    };
+                    slot.insert("Slot".into(), Tag::Byte(6));
+                    event.data.insert(
+                        "Inventory".into(),
+                        Tag::compound([
+                            ("Size", Tag::Int(9)),
+                            ("Items", Tag::List(vec![Tag::Compound(slot)])),
+                        ]),
+                    );
+                },
+            )
+            .collect_implicit_components(
+                move |event: &mod_api::CollectImplicitComponentsEvent<'_>,
+                      output: &mut mod_api::ImplicitComponentOutput| {
+                    collects.fetch_add(1, Ordering::Relaxed);
+                    if collect_panics.load(Ordering::Relaxed) {
+                        output.set("test:meal", Tag::Int(0));
+                        panic!("the meal collect panics");
+                    }
+                    let Some(Tag::Compound(inventory)) = event.data.get_str("Inventory") else {
+                        return;
+                    };
+                    let Some(Tag::List(items)) = inventory.get_str("Items") else {
+                        return;
+                    };
+                    let meal = items.iter().find_map(|item| match item {
+                        Tag::Compound(slot) if slot.get_str("Slot") == Some(&Tag::Byte(6)) => {
+                            Some(slot)
+                        }
+                        _ => None,
+                    });
+                    if let Some(slot) = meal {
+                        let mut value = slot.clone();
+                        value.remove(&JavaString::from("Slot"));
+                        output.set("test:meal", Tag::Compound(value));
+                    }
+                },
+            )
+            .remove_components_from_tag(&["Inventory"])
+            .build();
+        let meal_machine = r.block_key(MEAL_MACHINE);
+        r.block_part(meal_machine, self.clone());
         let container_machine = r.block_key(CONTAINER_MACHINE);
         r.block_container(
             &container_machine,
@@ -1273,6 +1358,12 @@ impl Hooks for Effects {
             .unwrap();
         event
             .register(mod_api::Block::new(UNSUBSCRIBED_MACHINE, "minecraft:stone").with_item(false))
+            .unwrap();
+        event
+            .register(mod_api::Block::new(IMPLICIT_MACHINE, "minecraft:furnace").with_item(true))
+            .unwrap();
+        event
+            .register(mod_api::Block::new(MEAL_MACHINE, "minecraft:furnace").with_item(true))
             .unwrap();
     }
 }
@@ -1789,6 +1880,407 @@ fn chunk_save_reloads_reordered_slotless_items() {
             };
             assert!(entity.items.is_empty());
             assert_eq!(entity.nbt.get_str("Items"), Some(&reordered));
+        });
+    });
+}
+
+fn meal_stack() -> ItemStack {
+    sunrise_items::item_data::parse_stack(
+        r#"{id:"view_tick:meal_machine",count:1,components:{"test:meal":{id:"minecraft:bread",count:1b},"minecraft:block_entity_data":{id:"view_tick:meal",Extra:5}}}"#,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// The Inventory the meal apply hook writes for `bread` in slot 6.
+fn meal_inventory(bread: &Tag) -> Tag {
+    let Tag::Compound(mut slot_six) = bread.clone() else {
+        panic!("test:meal is a compound");
+    };
+    slot_six.insert("Slot".into(), Tag::Byte(6));
+    Tag::compound([
+        ("Size", Tag::Int(9)),
+        ("Items", Tag::List(vec![Tag::Compound(slot_six)])),
+    ])
+}
+
+fn data_get_block(
+    game: &mut sunrise_gameplay::game::ServerGame<'_>,
+    lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+) -> String {
+    game.server.chat_capture = Some(Vec::new());
+    let ok = game.run_command(lp, "data get block 1 64 1");
+    let messages = game.server.chat_capture.take().unwrap_or_default();
+    assert!(ok, "data get block failed");
+    messages
+        .first()
+        .map(sunrise_game_data::text::Text::plain)
+        .expect("data get block answers")
+}
+
+#[test]
+#[ignore = "daily"]
+fn implicit_components_place_reload_pick_and_copy() {
+    use std::borrow::Cow;
+    use sunrise_gameplay_common::game::block_items::{self, BlockItemsGameExt1};
+    use sunrise_sim::{block_entity_item, save};
+
+    const NAME: &str = "cut_layout::game::server_side::native_hooks_server::block_entity_tick::tick_tests::implicit_components_place_reload_pick_and_copy";
+    if run_fresh_cases(NAME, "SUNRISE_RESIDENT_VIEW_IMPLICIT_COMPONENTS", &["run"]) {
+        return;
+    }
+    with_ticker(|game, _| {
+        assert_eq!(
+            mod_api::__private::block_entity_implicit_components(IMPLICIT).to_vec(),
+            vec![
+                ("Energy".to_owned(), "test:energy".to_owned()),
+                ("CustomName".to_owned(), "minecraft:custom_name".to_owned()),
+            ]
+        );
+        game.with_turn(|game, lp| {
+            let stack = sunrise_items::item_data::parse_stack(
+                r#"{id:"minecraft:furnace",count:1,components:{"test:energy":500,"minecraft:custom_name":{text:"Named",color:"gold"},"minecraft:custom_data":{extra:7}}}"#,
+            )
+            .unwrap()
+            .unwrap();
+            let carried = block_items::components(&stack);
+            assert_eq!(carried.get_str("test:energy"), Some(&Tag::Int(500)));
+            let name = carried.get_str("minecraft:custom_name").cloned().unwrap();
+            let extra = carried.get_str("minecraft:custom_data").cloned().unwrap();
+
+            // Placement: the block entity placed from the stack, through the production path.
+            place_subject(game, lp, IMPLICIT);
+            game.apply_placed_item(lp, [POS.0, POS.1, POS.2], &stack, false);
+            let key: Pos = POS;
+            let saved = game.saved_block_entity(lp, key, false).expect("placed entity");
+            assert_eq!(saved.get("Energy"), Some(&Tag::Int(500)));
+            assert_eq!(saved.get("CustomName"), Some(&name));
+            let Some(Tag::Compound(components)) = saved.get("components") else {
+                panic!("the placed entity keeps its extra component");
+            };
+            assert_eq!(components.len(), 1);
+            assert_eq!(components.get_str("minecraft:custom_data"), Some(&extra));
+
+            let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+            let subject = game.block_entity(lp, level, AT).unwrap();
+            let expect_data = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                               lp: &sunrise_gameplay::game::server_side::ServerTurn,
+                               subject: BlockEntityRef| {
+                let data = subject
+                    .data(&sunrise_gameplay::game::server_side::ServerAtRef { g: game, lp })
+                    .unwrap();
+                assert_eq!(data.get_str("Energy"), Some(&Tag::Int(500)));
+                assert_eq!(data.get_str("CustomName"), Some(&name));
+            };
+            expect_data(game, lp, subject);
+
+            // Chunk save and reload keeps the implicit NBT and the extra component.
+            let save_reload = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                               lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+                let snapshots =
+                    game.with_entities(lp, [lp.common.lv.world.chunks.get(&CHUNK).unwrap()]);
+                let registry = game.pack.assets.registry;
+                let biomes = game.res.biomes();
+                let encoded = save::encode(&snapshots[0], registry, biomes, game.res.items());
+                save::decode(&encoded, registry, biomes).unwrap()
+            };
+            let mut loaded = save_reload(game, lp);
+            let BlockEntity::Mod(entity) = &loaded.block_entities[0].1 else {
+                panic!("expected a mod block entity");
+            };
+            assert_eq!(entity.nbt.get_str("Energy"), Some(&Tag::Int(500)));
+            assert_eq!(entity.nbt.get_str("CustomName"), Some(&name));
+            assert!(
+                loaded
+                    .block_names
+                    .iter()
+                    .any(|(pos, tag)| *pos == POS && *tag == name),
+                "the chunk keeps the styled custom name"
+            );
+            lp.common.lv.world.install_chunk_block_entities(&mut loaded);
+            lp.common.lv.world.chunks.insert(CHUNK, Arc::new(loaded));
+            lp.common.lv.world.modified.clear();
+            let level = game.level(lp, lp.common.lv.dim().id()).unwrap();
+            let subject = game.block_entity(lp, level, AT).unwrap();
+            game.fire_pending_block_entity_loads(lp);
+            expect_data(game, lp, subject);
+            let reloaded = save_reload(game, lp);
+            let BlockEntity::Mod(entity) = &reloaded.block_entities[0].1 else {
+                panic!("expected a mod block entity");
+            };
+            assert_eq!(entity.nbt.get_str("Energy"), Some(&Tag::Int(500)));
+
+            // Pick with data: the implicit NBT and the extra come back as stack components.
+            let picked = game.picked_stack(lp, [POS.0, POS.1, POS.2], true).expect("picked");
+            let picked = block_items::components(&picked);
+            assert_eq!(picked.get_str("test:energy"), Some(&Tag::Int(500)));
+            assert_eq!(picked.get_str("minecraft:custom_name"), Some(&name));
+            assert_eq!(picked.get_str("minecraft:custom_data"), Some(&extra));
+
+            // Loot copy_components over the production collected components.
+            let saved = game.saved_block_entity(lp, key, false).expect("reloaded entity");
+            assert_eq!(saved.get("components"), Some(&Tag::Compound(components.clone())));
+            let collected = block_entity_item::collected_components(&saved);
+            assert_eq!(collected.get_str("test:energy"), Some(&Tag::Int(500)));
+            assert_eq!(collected.get_str("minecraft:custom_name"), Some(&name));
+            assert_eq!(collected.get_str("minecraft:custom_data"), Some(&extra));
+            let copy = |function: &str| {
+                let function = serde_json::from_str::<serde_json::Value>(function).unwrap();
+                let mut copied = Vec::new();
+                sunrise_world::loot::copy::copy_components(
+                    &function,
+                    |source| (source == "block_entity").then(|| Cow::Borrowed(&collected)),
+                    |id, value| copied.push((id, value.clone())),
+                );
+                copied.sort_by(|a, b| a.0.cmp(&b.0));
+                copied
+            };
+            assert_eq!(
+                copy(r#"{"source":"block_entity","include":["test:energy","minecraft:custom_name"]}"#),
+                vec![
+                    ("minecraft:custom_name".to_owned(), name.clone()),
+                    ("test:energy".to_owned(), Tag::Int(500)),
+                ]
+            );
+            assert_eq!(copy(r#"{"source":"block_entity"}"#).len(), 3);
+
+            use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.hold_console_body(
+                lp,
+                Box::new(PlayerMotion::new(game.motion, Vec3::new(3.5, 64.0, 1.5))),
+            );
+            game.update_chunk_tickets(lp);
+            assert!(data_get_block(game, lp).contains("gold"), "/data get keeps the styled name");
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn implicit_components_meal_inventory_round_trip() {
+    use std::borrow::Cow;
+    use sunrise_gameplay::game::server_side::advancements::View;
+    use sunrise_gameplay_common::game::Hit;
+    use sunrise_gameplay_common::game::block_items::{self, BlockItemsGameExt1};
+    use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
+    use sunrise_sim::save;
+
+    const NAME: &str = "cut_layout::game::server_side::native_hooks_server::block_entity_tick::tick_tests::implicit_components_meal_inventory_round_trip";
+    if run_fresh_cases(NAME, "SUNRISE_RESIDENT_VIEW_IMPLICIT_MEAL", &["run"]) {
+        return;
+    }
+    with_ticker(|game, effects| {
+        game.with_turn(|game, lp| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            lp.common
+                .lv
+                .world
+                .chunks
+                .insert(CHUNK, Arc::new(Chunk::empty(0, 0)));
+            let stone = game.pack.assets.registry.default_state("minecraft:stone").unwrap();
+            lp.common.lv.world.set(POS.0, POS.1 - 1, POS.2, stone).unwrap();
+            game.hold_console_body(
+                lp,
+                Box::new(sunrise_sim::motion::PlayerMotion::new(
+                    game.motion,
+                    sunrise_core::geometry::Vec3::new(3.5, 64.0, 1.5),
+                )),
+            );
+            game.update_chunk_tickets(lp);
+
+            let stack = meal_stack();
+            let bread = block_items::components(&stack)
+                .get_str("test:meal")
+                .cloned()
+                .unwrap();
+            let inventory = meal_inventory(&bread);
+
+            // The player's own placement: `BlockItem.place` onto the stone's top face.
+            let place = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                         lp: &mut sunrise_gameplay::game::server_side::ServerTurn,
+                         stack: ItemStack| {
+                let hit = Hit {
+                    pos: [POS.0, POS.1 - 1, POS.2],
+                    inside: false,
+                    face: [0, 1, 0],
+                    point: [1.5, f64::from(POS.1), 1.5],
+                };
+                let selected = lp.common.pl.selected;
+                lp.common.pl.inventory[selected] = Some(stack);
+                game.server.forced_hit = Some(hit);
+                assert!(game.use_hand(lp, Some(&hit)).unwrap());
+                game.server.forced_hit = None;
+                lp.common.pl.inventory[selected] = None;
+            };
+            let expect_data = |game: &mut sunrise_gameplay::game::ServerGame<'_>,
+                               lp: &mut sunrise_gameplay::game::server_side::ServerTurn| {
+                let said = data_get_block(game, lp);
+                assert!(said.contains("components: {}"), "{said}");
+                assert!(!said.contains("test:meal"), "{said}");
+                let saved = game.saved_block_entity(lp, POS, false).expect("meal entity");
+                assert_eq!(saved.get("Inventory"), Some(&inventory));
+                assert_eq!(saved.get("Extra"), Some(&Tag::Int(5)));
+                assert!(saved.get("test:meal").is_none());
+            };
+            let expect_predicate = |game: &sunrise_gameplay::game::ServerGame<'_>,
+                                    lp: &sunrise_gameplay::game::server_side::ServerTurn| {
+                let matches = |count: u8| {
+                    let predicate = serde_json::json!({"block": {
+                        "blocks": MEAL_MACHINE,
+                        "nbt": r#"{Inventory:{Size:9,Items:[{Slot:6b,id:"minecraft:bread",count:1b}]}}"#,
+                        "components": {"test:meal": {"id": "minecraft:bread", "count": count}},
+                    }});
+                    sunrise_sim::advancements::location(&predicate, [1.5, 64.5, 1.5], &View(game, lp))
+                };
+                assert!(matches(1));
+                assert!(!matches(2));
+            };
+
+            place(game, lp, stack);
+            assert_eq!(effects.meal_applies.load(Ordering::Relaxed), 1);
+            let placed = effects
+                .meal_placed
+                .lock()
+                .unwrap()
+                .take()
+                .expect("set_placed_by saw the block entity");
+            assert_eq!(placed.get_str("Inventory"), Some(&inventory));
+            assert_eq!(placed.get_str("Extra"), Some(&Tag::Int(5)));
+            expect_data(game, lp);
+            expect_predicate(game, lp);
+
+            // Chunk save and reload keeps the slot without running the apply hook again.
+            let snapshots =
+                game.with_entities(lp, [lp.common.lv.world.chunks.get(&CHUNK).unwrap()]);
+            let registry = game.pack.assets.registry;
+            let biomes = game.res.biomes();
+            let encoded = save::encode(&snapshots[0], registry, biomes, game.res.items());
+            let mut loaded = save::decode(&encoded, registry, biomes).unwrap();
+            lp.common.lv.world.block_entities.remove(&POS);
+            lp.common.lv.world.install_chunk_block_entities(&mut loaded);
+            lp.common.lv.world.chunks.insert(CHUNK, Arc::new(loaded));
+            lp.common.lv.world.modified.clear();
+            game.fire_pending_block_entity_loads(lp);
+            expect_data(game, lp);
+            expect_predicate(game, lp);
+            assert_eq!(effects.meal_applies.load(Ordering::Relaxed), 1);
+
+            // Ctrl + pick: the meal is a component and Inventory is stripped from the data.
+            let picked = game.picked_stack(lp, AT, true).expect("picked");
+            let components = block_items::components(&picked);
+            assert_eq!(components.get_str("test:meal"), Some(&bread));
+            let Some(Tag::Compound(data)) = components.get_str("minecraft:block_entity_data")
+            else {
+                panic!("the pick keeps the rest of the data");
+            };
+            assert!(data.get_str("Inventory").is_none());
+            assert_eq!(data.get_str("Extra"), Some(&Tag::Int(5)));
+
+            // A real break, then `copy_components` over what the removed block left behind.
+            let selected = lp.common.pl.selected;
+            lp.common.pl.inventory[selected] =
+                Some(ItemStack::new("minecraft:iron_pickaxe", 1));
+            let saved = game.saved_block_entity(lp, POS, false).unwrap();
+            let state = lp.common.lv.world.block(POS.0, POS.1, POS.2);
+            assert!(game.break_block_as_player(lp, AT, None).unwrap());
+            assert!(!lp.common.lv.world.block_entities.contains_key(&POS));
+            let source = sunrise_gameplay_common::game::spill_common::source_snapshot(
+                saved, None, None, state,
+            );
+            let function =
+                serde_json::json!({"source": "block_entity", "include": ["test:meal"]});
+            let mut copied = Vec::new();
+            sunrise_world::loot::copy::copy_components(
+                &function,
+                |name| (name == "block_entity").then(|| Cow::Borrowed(&source.components)),
+                |id, value| copied.push((id, value.clone())),
+            );
+            assert_eq!(copied, vec![("test:meal".to_owned(), bread.clone())]);
+
+            // Placing the picked stack puts the meal back into slot 6.
+            place(game, lp, picked);
+            assert_eq!(effects.meal_applies.load(Ordering::Relaxed), 2);
+            expect_data(game, lp);
+        });
+    });
+}
+
+/// Panicking meal hooks: collect still reads Inventory, and a collect panic keeps it on pick.
+#[test]
+#[ignore = "daily"]
+fn implicit_components_panic_isolation() {
+    use sunrise_gameplay_common::game::block_items::{self, BlockItemsGameExt1};
+
+    const NAME: &str = "cut_layout::game::server_side::native_hooks_server::block_entity_tick::tick_tests::implicit_components_panic_isolation";
+    const FLAG: &str = "SUNRISE_RESIDENT_VIEW_IMPLICIT_PANIC";
+    if run_fresh_cases(NAME, FLAG, &["apply", "collect"]) {
+        return;
+    }
+    let case = std::env::var(FLAG).unwrap();
+    with_ticker(|game, effects| {
+        game.with_turn(|game, lp| {
+            place_subject(game, lp, MEAL);
+            let stack = meal_stack();
+            let bread = block_items::components(&stack)
+                .get_str("test:meal")
+                .cloned()
+                .unwrap();
+            let inventory = meal_inventory(&bread);
+            let block_data =
+                |components: &Compound| match components.get_str("minecraft:block_entity_data") {
+                    Some(Tag::Compound(data)) => data.clone(),
+                    _ => panic!("the pick keeps the rest of the data"),
+                };
+
+            // A normal placement: apply writes the Inventory the later steps read.
+            game.apply_placed_item(lp, AT, &stack, false);
+            assert_eq!(effects.meal_applies.load(Ordering::Relaxed), 1);
+
+            match case.as_str() {
+                "apply" => {
+                    effects.meal_apply_panics.store(true, Ordering::Relaxed);
+                    // Do not carry the meal on the failing call. Only collect can restore it.
+                    let empty = ItemStack::new(MEAL_MACHINE, 1);
+                    game.apply_placed_item(lp, AT, &empty, false);
+                    assert_eq!(effects.meal_applies.load(Ordering::Relaxed), 2);
+
+                    let picked = game.picked_stack(lp, AT, true).expect("picked");
+                    assert!(effects.meal_collects.load(Ordering::Relaxed) > 0);
+                    let components = block_items::components(&picked);
+                    assert_eq!(components.get_str("test:meal"), Some(&bread));
+                    let data = block_data(&components);
+                    assert!(data.get_str("Inventory").is_none());
+                    assert_eq!(data.get_str("Extra"), Some(&Tag::Int(5)));
+                }
+                "collect" => {
+                    effects.meal_collect_panics.store(true, Ordering::Relaxed);
+                    let picked = game.picked_stack(lp, AT, true).expect("picked");
+                    let collected = effects.meal_collects.load(Ordering::Relaxed);
+                    assert!(collected > 0, "the collect hook ran");
+                    let components = block_items::components(&picked);
+                    assert!(
+                        components.get_str("test:meal").is_none(),
+                        "the partial output is discarded"
+                    );
+                    let data = block_data(&components);
+                    assert_eq!(data.get_str("Inventory"), Some(&inventory));
+                    assert_eq!(data.get_str("Extra"), Some(&Tag::Int(5)));
+
+                    // The poisoned collect is not called again.
+                    let picked = game.picked_stack(lp, AT, true).expect("picked");
+                    let components = block_items::components(&picked);
+                    assert!(components.get_str("test:meal").is_none());
+                    assert_eq!(
+                        block_data(&components).get_str("Inventory"),
+                        Some(&inventory)
+                    );
+                    assert_eq!(effects.meal_collects.load(Ordering::Relaxed), collected);
+                }
+                other => panic!("unknown case {other}"),
+            }
         });
     });
 }

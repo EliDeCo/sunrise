@@ -117,9 +117,9 @@ pub(in crate::game::server_side) fn block_drops_of(
         let name = &level.facts.get(state).name;
         let current = level.encode_live_block_entity(key, block_entity, name);
         let saved = live_full_metadata(level.world, key, block_entity, name, level.items, current);
-        copied.record_from(level.world, at, saved);
+        copied.record_from(level.world, at, saved, state);
     } else if let Some(tag) = saved_entity(level.world, at) {
-        copied.record_saved(at, &tag);
+        copied.record_saved(at, &tag, state);
     }
     let dynamic = copied.dynamic(at);
     let roll = sunrise_items::items::BlockLootRoll {
@@ -166,6 +166,7 @@ impl crate::game::ServerGame<'_> {
                                 world_items!(self),
                             )
                         },
+                        state,
                     )
                 })
         });
@@ -365,6 +366,7 @@ impl crate::game::ServerGame<'_> {
                     |key, entity, block| {
                         self.encode_live_block_entity(lp, key, entity, block, world_items!(self))
                     },
+                    state,
                 )
             });
         let request = ServerTableRoll {

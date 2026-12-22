@@ -185,7 +185,7 @@ impl crate::game::ServerGame<'_> {
                 let recorded = if !lp.common.lv.world.block_entities.contains_key(&key)
                     && let Some(saved) = self.block_entity_nbt(lp, p)
                 {
-                    self.common.pending.record_saved(p, &saved);
+                    self.common.pending.record_saved(p, &saved, state);
                     true
                 } else {
                     false
