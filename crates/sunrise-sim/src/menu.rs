@@ -3200,7 +3200,7 @@ impl Menu {
             let Some(have) = self.slot(i).cloned() else {
                 continue;
             };
-            if !cost.test(&have) {
+            if !cost.test(env.items, &have) {
                 continue;
             }
             let current = self.state.containers[MAIN][payment].clone();

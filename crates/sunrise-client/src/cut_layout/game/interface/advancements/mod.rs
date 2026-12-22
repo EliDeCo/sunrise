@@ -783,8 +783,8 @@ pub(crate) mod custom_data_equipment_tests {
                         failures.push((i, pattern, actual, want));
                     }
                 }
-                // Existing non-equipment views are unprojected and retain unsupported legacy behavior.
-                assert!(game.loot_item_filter(lp, &item_predicate("{h289:99b}"), &stack));
+                // A stack's own view reads its effective custom_data.
+                assert!(!game.loot_item_filter(lp, &item_predicate("{h289:99b}"), &stack));
                 assert_eq!(game.level_data.game_time, clock, "zero observation ticks");
             }
             assert!(

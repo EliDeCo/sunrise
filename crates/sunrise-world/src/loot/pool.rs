@@ -7,7 +7,7 @@ use super::access::{
 use super::bind::LootGeneration;
 use super::conditions::{target_facts, test_optional};
 use super::eval::{self, Out};
-use super::functions::{contains_tag, filter_holds};
+use super::functions::{contains_tag, filter_holds, stored_components};
 use super::item_predicates::{self, ComponentStack};
 use super::kinds::{ContextArg, EntityTarget};
 use super::luck::{entry_weight, pool_rolls, weight_draw};
@@ -395,11 +395,15 @@ fn provide_slots<'i, I: LootItems + 'i, S: LootSession<'i, I>>(
             for copy in provide_slots(gen_, *slot_source, session)? {
                 let held = match copy {
                     Some(mut candidate) => {
-                        filter_holds(item_filter, &mut candidate, items).then_some(Some(candidate))
+                        filter_holds(item_filter, &mut candidate, items)?.then_some(Some(candidate))
                     }
-                    None => item_predicates::matches(item_filter, &empty_stack(), |r, t, i| {
-                        contains_tag(items, r, t, i)
-                    })
+                    None => item_predicates::matches(
+                        item_filter,
+                        &empty_stack(),
+                        &|s| items.stack_components(s),
+                        &|id, patch| stored_components(items, id, patch),
+                        |r, t, i| contains_tag(items, r, t, i),
+                    )?
                     .then_some(None),
                 };
                 kept.extend(held);

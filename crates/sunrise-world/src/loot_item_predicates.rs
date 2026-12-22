@@ -1,4 +1,5 @@
 //! Item predicate matching shared by filtered loot functions and block-entity component checks.
+use super::access::LootError;
 use super::{LootExplorationView, LootStackAccess, LootToolAccess, custom_data_matches, number};
 use serde_json::Value;
 use sunrise_core::nbt::{Compound, Tag};
@@ -39,7 +40,13 @@ impl ComponentStack {
             enchantments: enchantment_levels(components.get_str("minecraft:enchantments")),
             components: components
                 .iter()
-                .map(|(id, value)| (id.to_string_lossy(), Some(value.clone())))
+                .map(|(id, value)| {
+                    let id = id.to_string_lossy();
+                    match id.strip_prefix('!') {
+                        Some(removed) => (removed.to_owned(), None),
+                        None => (id, Some(value.clone())),
+                    }
+                })
                 .collect(),
         }
     }
@@ -99,19 +106,92 @@ impl LootStackAccess for ComponentStack {
     }
 }
 
-/// Match the predicate against a candidate, borrowing the evaluator's authoritative tags.
+/// A stored stack's effective components: its item's prototype under its patch.
+pub type Template<'a> = &'a dyn Fn(&str, &[(String, Option<Tag>)]) -> Compound;
+
+/// Match a candidate; `effective` answers its prototype-plus-patch components.
 pub fn matches(
     predicate: &Value,
     stack: &dyn LootStackAccess,
+    effective: &dyn Fn(&dyn LootStackAccess) -> Result<Compound, LootError>,
+    template: Template<'_>,
+    contains_tag: impl Fn(&str, &str, &str) -> bool,
+) -> Result<bool, LootError> {
+    if !item_and_count_hold(predicate, stack, &contains_tag) {
+        return Ok(false);
+    }
+    if !tests_components(predicate) {
+        return Ok(true);
+    }
+    if super::pool::stack_is_empty(stack) {
+        return Ok(components_hold(predicate, stack, template, &contains_tag));
+    }
+    let count = super::pool::stack_count(stack);
+    let mut own = ComponentStack::new(stack.item_id(), count, &effective(stack)?);
+    own.map |= stack.map();
+    Ok(components_hold(predicate, &own, template, &contains_tag))
+}
+
+/// `ItemPredicate.test` over a stack whose `components` are already its effective ones.
+pub fn matches_effective(
+    predicate: &Value,
+    stack: &dyn LootStackAccess,
+    template: Template<'_>,
     contains_tag: impl Fn(&str, &str, &str) -> bool,
 ) -> bool {
-    if !predicate["items"].is_null()
-        && !in_set("item", &predicate["items"], stack.item_id(), &contains_tag)
-    {
+    item_and_count_hold(predicate, stack, &contains_tag)
+        && components_hold(predicate, stack, template, &contains_tag)
+}
+
+fn item_and_count_hold(
+    predicate: &Value,
+    stack: &dyn LootStackAccess,
+    contains_tag: &dyn Fn(&str, &str, &str) -> bool,
+) -> bool {
+    (predicate["items"].is_null()
+        || in_set("item", &predicate["items"], stack.item_id(), contains_tag))
+        && int_bounds(&predicate["count"], super::pool::stack_count(stack))
+}
+
+fn tests_components(predicate: &Value) -> bool {
+    ["components", "predicates"].iter().any(|key| {
+        predicate[*key]
+            .as_object()
+            .is_some_and(|map| !map.is_empty())
+    })
+}
+
+/// `matches` for a stored stack, reading its components only once item and count hold.
+fn stored_matches(
+    predicate: &Value,
+    stack: &ComponentStack,
+    template: Template<'_>,
+    contains_tag: &dyn Fn(&str, &str, &str) -> bool,
+) -> bool {
+    if !item_and_count_hold(predicate, stack, contains_tag) {
         return false;
     }
-    if !int_bounds(&predicate["count"], super::pool::stack_count(stack)) {
-        return false;
+    if !tests_components(predicate) {
+        return true;
+    }
+    let effective = template(&stack.item, &stack.components);
+    let own = ComponentStack::new(&stack.item, stack.count, &effective);
+    components_hold(predicate, &own, template, contains_tag)
+}
+
+/// `DataComponentMatchers.test` over effective components.
+fn components_hold(
+    predicate: &Value,
+    stack: &dyn LootStackAccess,
+    template: Template<'_>,
+    contains_tag: &dyn Fn(&str, &str, &str) -> bool,
+) -> bool {
+    let exact = &predicate["components"];
+    if !exact.is_null() {
+        let have = super::copy::stack_components(None, stack.components());
+        if !super::exact_components_match(exact, &have) {
+            return false;
+        }
     }
     let predicates = &predicate["predicates"];
     if predicates.get("minecraft:map_id").is_some() && !stack.map() {
@@ -133,7 +213,7 @@ pub fn matches(
         }
     }
     if let Some(container) = predicates.get("minecraft:container")
-        && !container_matches(&container["items"], stack, &contains_tag)
+        && !container_matches(&container["items"], stack, template, contains_tag)
     {
         return false;
     }
@@ -154,7 +234,7 @@ pub fn matches(
                         .find(|(name, _)| name == id)
                         .map_or(0, |(_, level)| *level);
                     level != 0
-                        && in_set("enchantment", &entry["enchantments"], id, &contains_tag)
+                        && in_set("enchantment", &entry["enchantments"], id, contains_tag)
                         && int_bounds(&entry["levels"], level)
                 })
             }
@@ -165,7 +245,7 @@ fn in_set(
     registry: &str,
     set: &Value,
     id: &str,
-    contains_tag: &impl Fn(&str, &str, &str) -> bool,
+    contains_tag: &dyn Fn(&str, &str, &str) -> bool,
 ) -> bool {
     match set {
         Value::String(value) => value
@@ -187,6 +267,7 @@ fn in_set(
 fn container_matches(
     items: &Value,
     stack: &dyn LootStackAccess,
+    template: Template<'_>,
     contains_tag: &dyn Fn(&str, &str, &str) -> bool,
 ) -> bool {
     let Some(Some(Tag::List(entries))) = stack
@@ -202,7 +283,9 @@ fn container_matches(
         .iter()
         .filter_map(|entry| contained_stack(entry.get("item")?))
         .collect();
-    let test = |predicate: &Value, stack: &ComponentStack| matches(predicate, stack, contains_tag);
+    let test = |predicate: &Value, stack: &ComponentStack| {
+        stored_matches(predicate, stack, template, contains_tag)
+    };
     let contains = items["contains"]
         .as_array()
         .into_iter()
@@ -246,15 +329,20 @@ fn contained_stack(item: &Tag) -> Option<ComponentStack> {
 
 /// The levels of a `minecraft:enchantments` component (`ItemEnchantments.CODEC`: enchantment
 /// to level).
-pub(super) fn enchantment_levels(component: Option<&Tag>) -> Vec<(String, i32)> {
+pub fn enchantment_levels(component: Option<&Tag>) -> Vec<(String, i32)> {
     let Some(Tag::Compound(levels)) = component else {
         return Vec::new();
     };
     levels
         .iter()
-        .filter_map(|(id, level)| match level {
-            Tag::Int(level) => Some((id.to_string_lossy(), *level)),
-            _ => None,
+        .filter_map(|(id, level)| {
+            let level = match level {
+                Tag::Byte(level) => i32::from(*level),
+                Tag::Short(level) => i32::from(*level),
+                Tag::Int(level) => *level,
+                _ => return None,
+            };
+            Some((id.to_string_lossy(), level))
         })
         .collect()
 }

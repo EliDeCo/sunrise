@@ -76,6 +76,9 @@ impl adv::World for View<'_, '_> {
     fn predicate(&self, id: &str) -> Option<&Value> {
         self.0.server.fns.0.store.predicates.get(id)
     }
+    fn item_components(&self, stack: &ItemStack) -> sunrise_core::nbt::Compound {
+        sunrise_items::item_data::effective_components(stack, self.0.items())
+    }
     fn dimension(&self) -> &str {
         self.1.common.lv.dim().id()
     }
@@ -254,7 +257,7 @@ pub(in crate::game) fn item_view(s: &ItemStack) -> ItemView {
             .collect(),
         potion: s.potion().map(str::to_owned),
         custom_name: s.custom_name().is_some(),
-        custom_data: None,
+        stack: Some(s.clone()),
     }
 }
 impl crate::game::ServerGame<'_> {
@@ -915,19 +918,9 @@ impl crate::game::ServerGame<'_> {
         synced: sunrise_sim::mobs::MobSyncedRef<'_>,
     ) -> EntityView {
         let id = base.id.get();
-        // mainhand, offhand, head, chest, legs, feet.
-        let slot = |i: Option<&str>| i.map(|id| item_view(&ItemStack::new(id, 1)));
-        let mut equipment: [Option<ItemView>; 7] = Default::default();
-        equipment[0] = slot(m.extra.main_hand_id());
-        equipment[1] = slot(m.extra.off_hand_id());
-        equipment[2] = slot(m.extra.head_id());
-        equipment[3] = slot(m.extra.slot_id(sunrise_items::equipment::CHEST));
-        equipment[4] = slot(m.extra.slot_id(sunrise_items::equipment::LEGS));
-        equipment[5] = slot(m.extra.slot_id(sunrise_items::equipment::FEET));
-        equipment[6] = m.extra.body_stack().map(item_view);
-        // Only the new snapshot is adopted; the existing view fields stay as
-        // constructed above. Body and other view consumers stay unprojected.
+        // mainhand, offhand, head, chest, legs, feet, body.
         use sunrise_sim::mobs::finalize;
+        let mut equipment: [Option<ItemView>; 7] = Default::default();
         for (view, slot) in equipment[..6].iter_mut().zip([
             finalize::MAINHAND,
             finalize::OFFHAND,
@@ -936,13 +929,9 @@ impl crate::game::ServerGame<'_> {
             finalize::LEGS,
             finalize::FEET,
         ]) {
-            if let Some(view) = view {
-                let data = finalize::item_stack(m, slot)
-                    .and_then(|stack| stack.custom_data().cloned())
-                    .unwrap_or_default();
-                view.custom_data = Some(sunrise_core::nbt::Tag::Compound(data));
-            }
+            *view = finalize::item_stack(m, slot).map(|stack| item_view(&stack));
         }
+        equipment[6] = m.extra.body_stack().map(item_view);
 
         let passengers: Vec<EntityView> = self
             .mob_passengers(lp, id)
@@ -1071,6 +1060,20 @@ impl crate::game::ServerGame<'_> {
         list: &[(usize, usize)],
         mut test: impl FnMut(&adv::Criterion, &dyn adv::World) -> bool,
     ) {
+        self.trigger_criteria_reading(lp, tree, list, |c, view, _| test(c, view));
+    }
+    /// `trigger_criteria_with`, for a test that also reads the acting player's turn.
+    fn trigger_criteria_reading(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        tree: &Tree,
+        list: &[(usize, usize)],
+        mut test: impl FnMut(
+            &adv::Criterion,
+            &dyn adv::World,
+            &crate::game::server_side::ServerTurn,
+        ) -> bool,
+    ) {
         if self.server.players.actor_fake() {
             return;
         }
@@ -1085,7 +1088,7 @@ impl crate::game::ServerGame<'_> {
                 {
                     continue;
                 }
-                if test(c, &view) {
+                if test(c, &view, lp) {
                     hits.push((ai, ci));
                 }
             }
@@ -1606,16 +1609,6 @@ impl crate::game::ServerGame<'_> {
             let player = self.native_acting_id(lp);
             self.native_player_inventory_changed(lp, player, &stacks);
         }
-        let stacks: Vec<ItemView> = lp
-            .common
-            .pl
-            .inventory
-            .iter()
-            .chain(lp.common.pl.armor.iter())
-            .chain(std::iter::once(&lp.common.pl.offhand))
-            .flatten()
-            .map(item_view)
-            .collect();
         // InventoryChangeTrigger slots: occupied, full and empty counts.
         let all: Vec<&Option<ItemStack>> = lp
             .common
@@ -1645,12 +1638,21 @@ impl crate::game::ServerGame<'_> {
         self.load_advancements(lp);
         let tree = self.common.adv.tree.clone();
         let index = self.inventory_index();
-        let list = index.candidates(stacks.iter().map(|s| s.id.as_str()));
+        let pl = &lp.common.pl;
+        let held = || {
+            pl.inventory
+                .iter()
+                .chain(pl.armor.iter())
+                .chain(std::iter::once(&pl.offhand))
+                .flatten()
+        };
+        let list = index.candidates(held().map(|s| &*s.item));
         if list.is_empty() {
             return;
         }
         let me = self.player_entity_for(lp, "minecraft:inventory_changed");
-        self.trigger_criteria(lp, &tree, &list, move |c, w| {
+        self.trigger_criteria_reading(lp, &tree, &list, move |c, w, lp| {
+            let c = &c.conditions;
             let slots = &c["slots"];
             let range = |k: &str, v: f64| {
                 let r = &slots[k];
@@ -1667,8 +1669,14 @@ impl crate::game::ServerGame<'_> {
                 .as_array()
                 .map(|a| a.iter().collect())
                 .unwrap_or_default();
-            for s in &stacks {
-                wanted.retain(|p| !adv::item(p, s, w));
+            let pl = &lp.common.pl;
+            let held = pl.inventory.iter().chain(pl.armor.iter());
+            for s in held.chain(std::iter::once(&pl.offhand)).flatten() {
+                let view = std::cell::OnceCell::new();
+                wanted.retain(|p| {
+                    let view = || view.get_or_init(|| item_view(s));
+                    !adv::item_deferred(p, &s.item, s.count, view, w)
+                });
             }
             // `InventoryChangeTrigger.TriggerInstance`'s `player`
             // (`ContextAwarePredicate`), tested by `SimpleCriterionTrigger.trigger`.

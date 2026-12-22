@@ -981,6 +981,11 @@ pub trait World {
     fn predicate(&self, _id: &str) -> Option<&Value> {
         None
     }
+    /// `ItemStack.getComponents`; a world without item prototypes answers the patch alone.
+    fn item_components(&self, stack: &crate::items::ItemStack) -> sunrise_core::nbt::Compound {
+        let patch = crate::item_data::component_snapshot(stack);
+        sunrise_world::loot::copy::components_with_patch(None, patch.as_ref())
+    }
 }
 /// An item stack as predicates see it.
 #[derive(Clone, Debug, Default)]
@@ -991,9 +996,8 @@ pub struct ItemView {
     pub enchantments: Vec<(String, u32)>,
     pub potion: Option<String>,
     pub custom_name: bool,
-    /// Typed snapshot for supported mob equipment views. `None` leaves this
-    /// family unprojected and unsupported; an empty compound is actual absence.
-    pub custom_data: Option<sunrise_core::nbt::Tag>,
+    /// The stack itself, whose components component tests read.
+    pub stack: Option<crate::items::ItemStack>,
 }
 /// Query snapshot of supported known movement, in blocks/tick, and actual fall distance.
 #[derive(Clone, Copy, Debug)]
@@ -1247,6 +1251,24 @@ pub fn potions(v: &Value, potion: Option<&str>, w: &dyn World) -> bool {
         })
         && range_i(&c["size"], effects.len() as i64)
 }
+fn reads_components(v: &Value) -> bool {
+    ["components", "predicates"]
+        .iter()
+        .any(|key| v[*key].as_object().is_some_and(|map| !map.is_empty()))
+}
+/// `item` over a stack whose view is built only if the predicate reads past id and count.
+pub fn item_deferred<'a>(
+    v: &Value,
+    id: &str,
+    count: u32,
+    view: impl FnOnce() -> &'a ItemView,
+    w: &dyn World,
+) -> bool {
+    v.is_null()
+        || id_matches(&v["items"], "item", id, w)
+            && range_i(&v["count"], i64::from(count))
+            && (!reads_components(v) || item(v, view(), w))
+}
 /// `ItemPredicate`.
 pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
     if v.is_null() {
@@ -1258,22 +1280,33 @@ pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
     if !range_i(&v["count"], i64::from(it.count)) {
         return false;
     }
-    // Data components: exact matches on the few the data uses.
-    let comps = &v["components"];
-    if let Some(p) = keyed(comps, "minecraft:potion_contents").and_then(Value::as_str)
-        && !it.potion.as_deref().is_some_and(|h| full(h) == full(p))
-    {
+    if !reads_components(v) {
+        return true;
+    }
+    let (comps, preds) = (&v["components"], &v["predicates"]);
+    // `ItemStack.EMPTY` has no components.
+    let have = if it.count == 0 || it.id == "minecraft:air" {
+        Some(Default::default())
+    } else {
+        it.stack.as_ref().map(|stack| w.item_components(stack))
+    };
+    let none = Default::default();
+    if !sunrise_world::loot::exact_components_match(comps, have.as_ref().unwrap_or(&none)) {
         return false;
     }
-    if let Some(d) = keyed(comps, "minecraft:damage").and_then(Value::as_u64)
-        && u64::from(it.damage) != d
-    {
-        return false;
-    }
-    let preds = &v["predicates"];
     if let Some(list) = keyed(preds, "minecraft:enchantments").and_then(Value::as_array) {
+        let enchantments: Vec<(String, u32)> = have.as_ref().map_or_else(
+            || it.enchantments.clone(),
+            |c| {
+                let levels = c.get_str("minecraft:enchantments");
+                sunrise_world::loot::item_predicates::enchantment_levels(levels)
+                    .into_iter()
+                    .map(|(id, level)| (id, level.max(0) as u32))
+                    .collect()
+            },
+        );
         for e in list {
-            let ok = it.enchantments.iter().any(|(id, lvl)| {
+            let ok = enchantments.iter().any(|(id, lvl)| {
                 id_matches(&e["enchantments"], "enchantment", id, w)
                     && range_i(&e["levels"], i64::from(*lvl))
             });
@@ -1282,23 +1315,31 @@ pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
             }
         }
     }
-    if let Some(d) = keyed(preds, "minecraft:damage").and_then(Value::as_object) {
-        let damage = Value::Object(d.clone());
-        if !range_i(&damage["damage"], i64::from(it.damage)) {
+    if let Some(bounds) = keyed(preds, "minecraft:damage").filter(|d| d.is_object()) {
+        // `DamagePredicate`: DAMAGE is required; durability is MAX_DAMAGE less it.
+        let int = |id: &str| {
+            let tag = have.as_ref().and_then(|c| c.get_str(id));
+            tag.and_then(sunrise_core::nbt::numeric_int).map(i64::from)
+        };
+        let damage = match have {
+            Some(_) => int("minecraft:damage"),
+            None => Some(i64::from(it.damage)),
+        };
+        let Some(damage) = damage else { return false };
+        let durability = int("minecraft:max_damage").unwrap_or(0) - damage;
+        if !range_i(&bounds["durability"], durability) || !range_i(&bounds["damage"], damage) {
             return false;
         }
     }
-    // `CustomDataPredicate.matches`: typed subset matching of a projected
-    // stack snapshot. Unprojected consumers keep their unsupported behavior.
-    if let Some(pattern) = keyed(preds, "minecraft:custom_data").and_then(Value::as_str)
-        && let Some(actual) = it.custom_data.as_ref()
+    // `CustomDataPredicate.matches`: typed subset matching of the stack's data.
+    if let Some(pattern) = keyed(preds, "minecraft:custom_data")
+        && let Some(components) = &have
     {
-        let Ok(pattern @ sunrise_core::nbt::Tag::Compound(_)) =
-            crate::command::snbt::parse_fully(pattern)
-        else {
-            return false;
+        let data = match components.get_str("minecraft:custom_data") {
+            Some(sunrise_core::nbt::Tag::Compound(data)) => Some(data),
+            _ => None,
         };
-        if !crate::nbt_path::compare_nbt(&pattern, Some(actual)) {
+        if !sunrise_world::loot::custom_data_matches(pattern, data) {
             return false;
         }
     }
@@ -1350,7 +1391,11 @@ pub fn block(v: &Value, pos: [i32; 3], w: &dyn World) -> bool {
                     .map(crate::block_entity_item::collected_components)
             };
             let tags = |registry: &str, tag: &str, id: &str| w.in_tag(registry, tag, id);
-            sunrise_world::loot::block_entity_matches(v, nbt.as_ref(), components, &tags)
+            let stored = |id: &str, patch: &[(String, Option<sunrise_core::nbt::Tag>)]| {
+                let prototype = w.item_components(&crate::items::ItemStack::new(id, 1));
+                sunrise_world::loot::copy::stack_components(Some(&prototype), patch)
+            };
+            sunrise_world::loot::block_entity_matches(v, nbt.as_ref(), components, &stored, &tags)
         })
 }
 
@@ -2939,6 +2984,94 @@ mod tests {
         let none = serde_json::json!({});
         assert!(can_unlock(&none, false, None, &Flat));
     }
+    /// `custom_data` is written as SNBT or as a JSON object.
+    #[test]
+    fn custom_data_predicate_reads_an_object_pattern() {
+        let view = |snbt: &str| {
+            let patch = sunrise_core::nbt::parse_snbt(snbt).unwrap().0;
+            let mut stack = crate::items::ItemStack::new("minecraft:stick", 1);
+            (stack.damage, stack.extra) = crate::item_data::decode_components(Some(&patch));
+            ItemView {
+                id: "minecraft:stick".into(),
+                count: 1,
+                stack: Some(stack),
+                ..Default::default()
+            }
+        };
+        let predicate = serde_json::json!({"predicates": {"custom_data": {"marked": 1}}});
+        assert!(!item(&predicate, &view("{}"), &Flat));
+        assert!(!item(
+            &predicate,
+            &view(r#"{"minecraft:custom_data":{marked:2b}}"#),
+            &Flat
+        ));
+        assert!(item(
+            &predicate,
+            &view(r#"{"minecraft:custom_data":{marked:1b}}"#),
+            &Flat
+        ));
+    }
+    /// A stack's view is built only for a predicate that reads its components.
+    #[test]
+    fn a_deferred_view_is_built_only_to_read_components() {
+        let held = ItemView {
+            id: "minecraft:stick".into(),
+            count: 2,
+            stack: Some(crate::items::ItemStack::new("minecraft:stick", 2)),
+            ..Default::default()
+        };
+        let built = std::cell::Cell::new(0);
+        let test = |predicate: serde_json::Value| {
+            let view = || {
+                built.set(built.get() + 1);
+                &held
+            };
+            item_deferred(&predicate, "minecraft:stick", 2, view, &Flat)
+        };
+        let reading = serde_json::json!({"components": {"damage": 1}});
+        assert!(test(
+            serde_json::json!({"items": "minecraft:stick", "count": 2})
+        ));
+        assert!(!test(
+            serde_json::json!({"items": "minecraft:apple", "components": {"damage": 1}})
+        ));
+        assert!(!test(
+            serde_json::json!({"count": 3, "components": {"damage": 1}})
+        ));
+        assert_eq!(built.get(), 0);
+        assert!(!test(reading));
+        assert_eq!(built.get(), 1);
+    }
+    /// `DamagePredicate`: `durability` is `max_damage` less `damage`.
+    #[test]
+    fn damage_predicate_reads_both_bounds() {
+        let snbt = r#"{"minecraft:damage":3,"minecraft:max_damage":10}"#;
+        let patch = sunrise_core::nbt::parse_snbt(snbt).unwrap().0;
+        let mut held = crate::items::ItemStack::new("minecraft:iron_sword", 1);
+        (held.damage, held.extra) = crate::item_data::decode_components(Some(&patch));
+        let sword = ItemView {
+            id: "minecraft:iron_sword".into(),
+            count: 1,
+            damage: 3,
+            stack: Some(held),
+            ..Default::default()
+        };
+        let patch = sunrise_core::nbt::parse_snbt(r#"{"minecraft:max_damage":10L}"#);
+        let mut wide = sword.clone();
+        let held = wide.stack.as_mut().unwrap();
+        (held.damage, held.extra) = crate::item_data::decode_components(Some(&patch.unwrap().0));
+        held.damage = 3;
+        let seven = serde_json::json!({"predicates": {"damage": {"durability": 7}}});
+        assert!(item(&seven, &wide, &Flat), "a long max_damage is a number");
+        for (bounds, expected) in [
+            (serde_json::json!({"durability": 7, "damage": 3}), true),
+            (serde_json::json!({"durability": 10}), false),
+            (serde_json::json!({"durability": {"max": 6}}), false),
+        ] {
+            let predicate = serde_json::json!({"predicates": {"damage": bounds}});
+            assert_eq!(item(&predicate, &sword, &Flat), expected, "{predicate}");
+        }
+    }
     /// `ItemPredicate`'s `components` and `predicates` are keyed by registry
     /// ids, so a key without a namespace is a `minecraft:` one. An unread key
     /// used to be skipped, which let every stack pass.
@@ -2948,13 +3081,21 @@ mod tests {
             id: "minecraft:potion".into(),
             count: 1,
             potion: Some("minecraft:swiftness".into()),
+            stack: Some(
+                crate::items::ItemStack::new("minecraft:potion", 1)
+                    .with_potion("minecraft:swiftness"),
+            ),
             ..Default::default()
         };
+        let mut held = crate::items::ItemStack::new("minecraft:iron_sword", 1);
+        held.damage = 3;
+        held.enchant("minecraft:sharpness", 2);
         let sword = ItemView {
             id: "minecraft:iron_sword".into(),
             count: 1,
             damage: 3,
             enchantments: vec![("minecraft:sharpness".into(), 2)],
+            stack: Some(held),
             ..Default::default()
         };
         let cases = [
