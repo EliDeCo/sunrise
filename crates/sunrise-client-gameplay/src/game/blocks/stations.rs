@@ -2027,10 +2027,10 @@ impl crate::game::ClientGame<'_> {
             }
         }
         let atlas = &self.client.gui.atlas;
-        const DEFAULT_COLORS: (u32, u32, u32) = (0xf0100010, 0x505000ff, 0x5028007f);
         // Java draws the default colours through the `tooltip/background` and `tooltip/frame` sprites.
+        let colors = [background, border_top, border_bottom];
         if texture.is_none()
-            && (background, border_top, border_bottom) == DEFAULT_COLORS
+            && colors == sunrise_client::ui::DEFAULT_TOOLTIP_ARGB
             && sunrise_client::ui::tooltip_sprites(
                 batch,
                 atlas,
@@ -2040,20 +2040,7 @@ impl crate::game::ClientGame<'_> {
         {
             return;
         }
-        let convert = |color: u32| {
-            let [a, r, g, b] = color.to_be_bytes();
-            rgba(r, g, b, a)
-        };
-        sunrise_client::ui::tooltip_fills(
-            batch,
-            atlas,
-            [x, y, w, h],
-            [
-                convert(background),
-                convert(border_top),
-                convert(border_bottom),
-            ],
-        );
+        sunrise_client::ui::tooltip_fills_argb(batch, atlas, [x, y, w, h], colors);
     }
     /// `ClientBundleTooltip.extractSelectedItemTooltip`: the selected item's
     /// name in a box of its own, centred over the grid (less 12) and 15 above

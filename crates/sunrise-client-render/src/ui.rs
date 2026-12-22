@@ -2073,6 +2073,25 @@ pub fn tooltip_sprites(
     }
     true
 }
+/// The vanilla tooltip's background and the top and bottom border colours, as `0xAARRGGBB`.
+pub const DEFAULT_TOOLTIP_ARGB: [u32; 3] = [0xf0100010, 0x505000ff, 0x5028007f];
+/// [`tooltip_fills`] for `0xAARRGGBB` colours.
+pub fn tooltip_fills_argb(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    rect: [f32; 4],
+    colors: [u32; 3],
+) {
+    tooltip_fills(
+        batch,
+        atlas,
+        rect,
+        colors.map(|color| {
+            let [a, r, g, b] = color.to_be_bytes();
+            rgba(r, g, b, a)
+        }),
+    );
+}
 /// The legacy solid-colour tooltip box around contents `[x, y, w, h]`: the frame's four corner pixels stay background.
 pub fn tooltip_fills(
     batch: &mut HudBatch,
@@ -2126,13 +2145,15 @@ fn tooltip_box_styled(
             [x, y, w, h],
         )
     });
-    if !drew {
-        tooltip_sprites(
+    if !drew
+        && !tooltip_sprites(
             batch,
             atlas,
             ["tooltip/background", "tooltip/frame"],
             [x, y, w, h],
-        );
+        )
+    {
+        tooltip_fills_argb(batch, atlas, [x, y, w, h], DEFAULT_TOOLTIP_ARGB);
     }
     let mut ly = y;
     for (i, line) in lines.iter().enumerate() {
@@ -4456,6 +4477,14 @@ mod tests {
             ));
             assert!(batch.vertices.is_empty());
         }
+    }
+    #[test]
+    fn a_tooltip_box_draws_its_fills_when_the_default_frame_is_removed() {
+        let mut atlas = atlas();
+        atlas.gui.insert("tooltip/frame".into(), GuiSprite::Missing);
+        let mut batch = HudBatch::scratch([640, 480]);
+        tooltip_box_styled(&mut batch, &atlas, &[], None, [20.0, 20.0, 50.0, 8.0]);
+        assert_eq!(batch.vertices.len(), 7 * 6);
     }
     #[test]
     fn a_tooltip_fill_box_leaves_its_four_inner_corner_pixels_background() {

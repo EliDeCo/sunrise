@@ -8,7 +8,7 @@ pub(crate) mod render_tooltip_texture_tests {
     #[cfg(feature = "client")]
     use mod_platform::testing::with_mods;
     #[cfg(feature = "client")]
-    use sunrise_client::hud::{HudBatch, Rect};
+    use sunrise_client::hud::{GuiSprite, HudBatch, Rect};
     #[cfg(feature = "client")]
     use sunrise_items::items::ItemStack;
 
@@ -218,25 +218,30 @@ pub(crate) mod render_tooltip_texture_tests {
         // Keep baseline and modded draws on one atlas so `atlas.white`'s UV matches (#4437).
         crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
             game.with_here(|game, lp| {
+                // Both default sprites are set here, so the baseline is the sprites whatever the atlas held.
+                let defaults = ["tooltip/background", "tooltip/frame"];
+                let default_rects = [sprite(0.0), sprite(0.5)];
+                let held = defaults.map(|name| game.client.gui.atlas.gui.get(name).copied());
+                for (name, rect) in defaults.iter().zip(default_rects) {
+                    game.client.gui.atlas.gui.insert(
+                        (*name).to_owned(),
+                        GuiSprite::Present {
+                            rect,
+                            scaling: None,
+                        },
+                    );
+                }
                 let unheard = [None, Some(&stick)].map(|stack| drawn(game, lp, stack));
-                // The default sprites when the atlas has both, else the solid fills: the background's
+                // Two stretched sprites, six vertices each, white; the fills are the background's
                 // three, the two borders' and their gradient sides.
-                let mut default_sprites = HudBatch::scratch([320, 240]);
-                let has_sprites = sunrise_client::ui::tooltip_sprites(
-                    &mut default_sprites,
-                    &game.client.gui.atlas,
-                    ["tooltip/background", "tooltip/frame"],
-                    [40.0, 30.0, 60.0, 8.0],
-                );
                 let fills = 7 * 6;
-                assert_eq!(
-                    unheard[0].len(),
-                    if has_sprites {
-                        default_sprites.vertices.len()
-                    } else {
-                        fills
-                    }
-                );
+                assert_eq!(unheard[0].len(), 12);
+                for (quad, rect) in unheard[0].chunks(6).zip(default_rects) {
+                    assert!(
+                        quad.iter()
+                            .all(|&(uv, color)| color == u32::MAX && in_sprite(uv, rect))
+                    );
+                }
                 assert_eq!(unheard[0], unheard[1]);
                 with_mods(mods, || {
                     let names =
@@ -244,9 +249,6 @@ pub(crate) mod render_tooltip_texture_tests {
                     // No pack has the style: the stick draws the fills, not the default sprites.
                     let styled = drawn(game, lp, Some(&stick));
                     assert_eq!(styled.len(), fills);
-                    if !has_sprites {
-                        assert_eq!(styled, unheard[1]);
-                    }
                     for (first, then) in [(0.0, 0.5), (0.25, 0.75)] {
                         let rects = [sprite(first), sprite(then)];
                         for (name, rect) in names.iter().zip(rects) {
@@ -266,6 +268,14 @@ pub(crate) mod render_tooltip_texture_tests {
                     assert_eq!(red.len(), fills);
                     assert_ne!(red, unheard[0]);
                 });
+                for (name, held) in defaults.iter().zip(held) {
+                    match held {
+                        Some(sprite) => {
+                            game.client.gui.atlas.gui.insert((*name).to_owned(), sprite)
+                        }
+                        None => game.client.gui.atlas.gui.remove(*name),
+                    };
+                }
             });
         });
     }
