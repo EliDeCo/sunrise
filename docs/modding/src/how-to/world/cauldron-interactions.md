@@ -217,7 +217,8 @@ For a client mod's own block-use callback, `ClientHost::predict_set_block` can
 predict a block-state write. `ClientHost::predict_set_block_entity_data(pos,
 &data)` replaces the mod-owned NBT payload of the locally loaded block
 entity at `pos`. It returns `false` outside a block-use prediction, when the
-target is not a loaded mod block entity, or when the data cannot be applied.
+target is not a loaded mod block entity, when the data cannot be applied, or
+when nothing changes (just like `predict_set_block`).
 The change is immediately visible to client reads and rendering. As long as
 the same block entity stays in place, a block acknowledgement leaves its
 data alone, even if the server refused the use. Server block entity updates
@@ -225,8 +226,11 @@ merge into the current payload as soon as they arrive, including during a
 prediction. A later acknowledgement cannot undo those updates.
 
 If a predicted block-state change displaces the entity, the ordinary block
-prediction rules still apply. A correction that restores the original block
-can also restore its retained entity and the server updates it received.
+prediction rules still apply: even if a later predicted block write in the
+same use writes the original block back (`A -> B -> A`), a correction or ack
+that settles back to the original block restores the retained original entity
+and any server updates it received rather than keeping data written to the
+temporary replacement.
 
 The original swing policy applies. Changing the selected slot, held stacks,
 eye position, aim direction or reach before the result supersedes the pending

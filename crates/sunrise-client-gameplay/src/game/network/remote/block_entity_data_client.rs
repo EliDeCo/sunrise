@@ -3,21 +3,6 @@ use mod_api::BlockEntityDataSource;
 
 #[cfg(feature = "client")]
 impl crate::game::ClientGame<'_> {
-    pub(in crate::game) fn invalidate_mod_entity_render(
-        &mut self,
-        lp: &mut crate::game::ClientTurn,
-        pos: [i32; 3],
-    ) {
-        let [x, y, z] = pos;
-        if let Some(chunk) = lp.common.lv.world.chunks.get(&(x >> 4, z >> 4)) {
-            let (min_y, sections) = (chunk.min_y(), chunk.sections.len() as i32);
-            lp.common
-                .lv
-                .world
-                .mark_remesh_at(x, y, z, min_y, sections, true);
-        }
-    }
-
     /// `handleBlockEntityData`: the block entity at `pos`, when it is of the
     /// packet's type, loads the tag (`loadWithComponents`). An empty compound
     /// leaves stored fields unchanged; update packets still send a notice.
@@ -90,11 +75,7 @@ impl crate::game::ClientGame<'_> {
                     name,
                 ) == Some(true)
             {
-                let revision = m.revision();
                 m.merge_update_tag(fields);
-                if m.revision() != revision {
-                    self.invalidate_mod_entity_render(lp, pos);
-                }
                 if source == BlockEntityDataSource::UpdatePacket || !fields.is_empty() {
                     self.notify_block_entity_data_received(lp, pos, source, fields);
                 }

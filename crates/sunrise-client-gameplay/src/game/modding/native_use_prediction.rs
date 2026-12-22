@@ -154,7 +154,6 @@ impl ClientGame<'_> {
             return false;
         }
         entity.nbt = data;
-        self.invalidate_mod_entity_render(lp, pos);
         true
     }
 
