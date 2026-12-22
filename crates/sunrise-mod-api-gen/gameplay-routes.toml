@@ -802,6 +802,12 @@ kind = "shared_trait"
 lp = "shared"
 owner = "::sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1<'_>"
 
+[host.client."LevelCollisionBackend::level_visit_state_collision"]
+borrow = "shared"
+kind = "shared_trait"
+lp = "shared"
+owner = "::sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1<'_>"
+
 [host.client."LevelDatapacksBackend::level_datapack_read"]
 borrow = "shared"
 kind = "shared_trait"
@@ -2185,6 +2191,12 @@ borrow = "shared"
 kind = "shared_trait"
 lp = "shared"
 owner = "::sunrise_gameplay_common::game::native_level_refs_common::NativeLevelRefsCommonGameExt1<'_>"
+
+[host.server."LevelCollisionBackend::level_visit_state_collision"]
+borrow = "shared"
+kind = "shared_trait"
+lp = "shared"
+owner = "::sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1<'_>"
 
 [host.server."LevelDatapacksBackend::level_datapack_read"]
 borrow = "shared"
@@ -3921,6 +3933,8 @@ server = [
     "LevelBlocksBackendMut::level_dispense_with_remainder",
     "LevelBlocksBackendMut::level_drop_resources",
     "LevelBlocksBackendMut::level_place_block",
+    "LevelBlocksBackendMut::level_press_button",
+    "LevelBlocksBackendMut::level_pull_lever",
     "LevelBlocksBackendMut::level_remove_block",
     "LevelBlocksBackendMut::level_set_appearance",
     "LevelBlocksBackendMut::level_set_block",
@@ -4009,6 +4023,7 @@ server = [
     "LevelSignalsBackend::level_has_neighbor_signal",
     "LevelSignalsBackend::level_is_redstone_conductor",
     "LevelSignalsBackend::level_signal",
+    "LevelSignalsBackend::level_switch_would_power",
     "LevelSpawningBackend::level_can_spawn_entities_in_chunk",
     "LevelSpawningBackend::level_check_spawn_rules",
     "LevelSpawningBackend::level_spawn_flags",

@@ -201,11 +201,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     if table.bool(state, p.powered) {
                         return Consume;
                     }
-                    self.button_press(pos, state);
+                    self.button_press(pos, state, None);
                     Success
                 }
                 Class::Lever => {
-                    self.lever_pull(pos, state);
+                    self.lever_pull(pos, state, None);
                     Success
                 }
                 Class::Repeater => {
