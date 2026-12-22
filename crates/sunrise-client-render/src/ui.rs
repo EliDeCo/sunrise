@@ -2030,6 +2030,17 @@ pub fn tooltip_style_sprites(namespace: &str, path: &str) -> [String; 2] {
     };
     ["background", "frame"].map(|part| format!("{prefix}tooltip/{path}_{part}"))
 }
+/// One warning per tooltip sprite a pack removed or the atlas lacks; the box draws its solid fills instead.
+fn warn_tooltip_sprites_absent(sprites: &[&str]) {
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    for sprite in sprites {
+        if warned.insert((*sprite).to_owned()) {
+            log::warn!("tooltip sprite {sprite:?} is unavailable; drawing the solid-colour box");
+        }
+    }
+}
 /// `TooltipRenderUtil.renderTooltipBackground`: the background sprite, then the frame sprite,
 /// each drawn by `blitSprite` (nine-sliced as its `gui.scaling` says, stretched without it)
 /// 12 pixels out from the tooltip's contents `[x, y, w, h]` (`PADDING` 3 and `MARGIN` 9 on
@@ -2040,10 +2051,12 @@ pub fn tooltip_sprites(
     [background, frame]: [&str; 2],
     [x, y, w, h]: [f32; 4],
 ) -> bool {
-    if ![background, frame]
-        .iter()
-        .all(|sprite| atlas.gui_rect(sprite).is_some())
-    {
+    let absent: Vec<&str> = [background, frame]
+        .into_iter()
+        .filter(|sprite| !matches!(atlas.gui_lookup(sprite), Some(GuiSprite::Present { .. })))
+        .collect();
+    if !absent.is_empty() {
+        warn_tooltip_sprites_absent(&absent);
         return false;
     }
     for sprite in [background, frame] {
@@ -4410,6 +4423,39 @@ mod tests {
             panic!("no nine slice");
         };
         assert_eq!((frame.width, frame.border), (40, [6; 4]));
+    }
+    #[test]
+    fn a_removed_tooltip_sprite_draws_nothing_so_the_fills_take_over() {
+        let mut atlas = atlas();
+        let rect = sprite(16, 16);
+        for (background, frame) in [
+            (GuiSprite::Missing, GuiSprite::Missing),
+            (
+                GuiSprite::Missing,
+                GuiSprite::Present {
+                    rect,
+                    scaling: None,
+                },
+            ),
+            (
+                GuiSprite::Present {
+                    rect,
+                    scaling: None,
+                },
+                GuiSprite::Missing,
+            ),
+        ] {
+            atlas.gui.insert("tooltip/background".into(), background);
+            atlas.gui.insert("tooltip/frame".into(), frame);
+            let mut batch = HudBatch::scratch([640, 480]);
+            assert!(!tooltip_sprites(
+                &mut batch,
+                &atlas,
+                ["tooltip/background", "tooltip/frame"],
+                [20.0, 20.0, 50.0, 8.0]
+            ));
+            assert!(batch.vertices.is_empty());
+        }
     }
     #[test]
     fn a_tooltip_fill_box_leaves_its_four_inner_corner_pixels_background() {

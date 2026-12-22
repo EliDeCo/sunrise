@@ -2029,7 +2029,8 @@ impl crate::game::ClientGame<'_> {
         let atlas = &self.client.gui.atlas;
         const DEFAULT_COLORS: (u32, u32, u32) = (0xf0100010, 0x505000ff, 0x5028007f);
         // Java draws the default colours through the `tooltip/background` and `tooltip/frame` sprites.
-        if (background, border_top, border_bottom) == DEFAULT_COLORS
+        if texture.is_none()
+            && (background, border_top, border_bottom) == DEFAULT_COLORS
             && sunrise_client::ui::tooltip_sprites(
                 batch,
                 atlas,

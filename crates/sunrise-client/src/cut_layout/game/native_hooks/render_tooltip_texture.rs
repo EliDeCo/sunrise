@@ -219,21 +219,41 @@ pub(crate) mod render_tooltip_texture_tests {
         crate::game::server_side::native_entity_refs::tests::with_client_game(|game| {
             game.with_here(|game, lp| {
                 let unheard = [None, Some(&stick)].map(|stack| drawn(game, lp, stack));
-                // The solid fills: the background's three, the two borders' and their gradient sides.
-                assert_eq!(unheard[0].len(), 7 * 6);
+                // The default sprites when the atlas has both, else the solid fills: the background's
+                // three, the two borders' and their gradient sides.
+                let mut default_sprites = HudBatch::scratch([320, 240]);
+                let has_sprites = sunrise_client::ui::tooltip_sprites(
+                    &mut default_sprites,
+                    &game.client.gui.atlas,
+                    ["tooltip/background", "tooltip/frame"],
+                    [40.0, 30.0, 60.0, 8.0],
+                );
+                let fills = 7 * 6;
+                assert_eq!(
+                    unheard[0].len(),
+                    if has_sprites {
+                        default_sprites.vertices.len()
+                    } else {
+                        fills
+                    }
+                );
                 assert_eq!(unheard[0], unheard[1]);
                 with_mods(mods, || {
                     let names =
                         ["background", "frame"].map(|part| format!("lobby:tooltip/gold_{part}"));
-                    // No pack has the style: the stick keeps the fills.
-                    assert_eq!(drawn(game, lp, Some(&stick)), unheard[1]);
+                    // No pack has the style: the stick draws the fills, not the default sprites.
+                    let styled = drawn(game, lp, Some(&stick));
+                    assert_eq!(styled.len(), fills);
+                    if !has_sprites {
+                        assert_eq!(styled, unheard[1]);
+                    }
                     for (first, then) in [(0.0, 0.5), (0.25, 0.75)] {
                         let rects = [sprite(first), sprite(then)];
                         for (name, rect) in names.iter().zip(rects) {
                             game.client.gui.atlas.sprites.insert(name.clone(), rect);
                         }
                         let quads = drawn(game, lp, Some(&stick));
-                        assert_ne!(quads, unheard[1]);
+                        assert_ne!(quads, styled);
                         assert!(quads.iter().all(|&(uv, color)| color == u32::MAX
                             && rects.iter().any(|&r| in_sprite(uv, r))));
                         for rect in rects {
@@ -243,7 +263,7 @@ pub(crate) mod render_tooltip_texture_tests {
                     // Another item's tooltip is unchanged; the text tooltip's background is red.
                     assert_eq!(drawn(game, lp, Some(&stone)), unheard[1]);
                     let red = drawn(game, lp, None);
-                    assert_eq!(red.len(), unheard[0].len());
+                    assert_eq!(red.len(), fills);
                     assert_ne!(red, unheard[0]);
                 });
             });
