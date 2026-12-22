@@ -2301,6 +2301,11 @@ impl Mob {
         stack
     }
 
+    /// How many writes the hands and armour have taken: unequal across a hook means it wrote them.
+    pub fn equipment_writes(&self) -> u64 {
+        self.extra.equipment.writes()
+    }
+
     /// Set the complete equipment stack by the protocol slot ordinal.
     pub fn set_equipment_stack(
         &mut self,

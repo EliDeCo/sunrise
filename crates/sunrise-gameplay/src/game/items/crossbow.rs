@@ -42,6 +42,27 @@ pub(in crate::game::server_side) fn charge_sounds(
     (played, play[0], play[1])
 }
 
+/// `ProjectileWeaponItem.shoot`'s fan: the degrees projectile `index` of `count` leaves at.
+pub(in crate::game) fn fan_angle(count: usize, spread: f32, index: usize) -> f32 {
+    let step = if count <= 1 {
+        0.0
+    } else {
+        2.0 * spread / (count - 1) as f32
+    };
+    let offset = (count.saturating_sub(1) % 2) as f32 * step / 2.0;
+    let direction = if index.is_multiple_of(2) { 1.0 } else { -1.0 };
+    offset + direction * index.div_ceil(2) as f32 * step
+}
+
+/// `CrossbowItem.getShotPitch`; `next_float` is drawn for every projectile but the first.
+pub(in crate::game) fn shot_pitch(index: usize, next_float: impl FnOnce() -> f32) -> f32 {
+    if index == 0 {
+        return 1.0;
+    }
+    let high = if index & 1 == 1 { 0.63 } else { 0.43 };
+    1.0 / (next_float() * 0.5 + 1.8) + high
+}
+
 impl crate::game::ServerGame<'_> {
     pub(in crate::game) fn server_projectile_player_uuid(
         &mut self,
@@ -340,18 +361,10 @@ impl crate::game::ServerGame<'_> {
             0.0,
         );
         let spread = if spread < 0.0 { 0.0 } else { spread };
-        let step = if count == 1 {
-            0.0
-        } else {
-            2.0 * spread / (count - 1) as f32
-        };
-        let offset = ((count - 1) % 2) as f32 * step / 2.0;
         let view = glam::DVec3::from_array(view_vector(lp.common.pl.yaw, lp.common.pl.pitch));
         let up = glam::DVec3::from_array(view_vector(lp.common.pl.yaw, lp.common.pl.pitch - 90.0));
-        let mut direction = 1.0;
         for (index, ammo) in charged.iter().enumerate() {
-            let angle = offset + direction * index.div_ceil(2) as f32 * step;
-            direction = -direction;
+            let angle = fan_angle(count, spread, index);
             // `angle * (float) (Math.PI / 180.0)` in floats.
             let radians = angle * sunrise_core::jmath::to_radians(1.0) as f32;
             let dir =
@@ -402,13 +415,7 @@ impl crate::game::ServerGame<'_> {
                 }
             }
             // Ordinary arrows post from ArrowState on their first tick.
-            let pitch = if index == 0 {
-                1.0
-            } else {
-                let high = index & 1 == 1;
-                1.0 / (lp.common.lv.world.random.get_mut().next_float() * 0.5 + 1.8)
-                    + if high { 0.63 } else { 0.43 }
-            };
+            let pitch = shot_pitch(index, || lp.common.lv.world.random.get_mut().next_float());
             // CrossbowItem.performShooting: at the shooter's getX/Y/Z (feet).
             let feet = lp
                 .common
