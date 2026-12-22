@@ -1,0 +1,3 @@
+# MobRef::load_crossbow and shoot_crossbow (FoundrySettlements #530): prepared resources, each in a fresh child process.
+sunrise-gameplay game::server_side::native_mob_crossbow::tests::a_mod_loads_a_mobs_crossbow_without_losing_or_taking_extra_ammo lib daily child-process
+sunrise-gameplay game::server_side::native_mob_crossbow::tests::a_mod_fires_a_mobs_crossbow_as_the_mob_with_multishot_and_wear lib daily child-process

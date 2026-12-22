@@ -430,6 +430,48 @@ pub trait MobsBackendMut {
     fn mob_do_hurt_target(&mut self, mob: MobRef, target: EntityRef)
     -> Result<bool, AttackRefused>;
     /// Side: server.
+    /// `CrossbowItem.tryLoadProjectiles` for the `minecraft:crossbow` in the mob's `hand`,
+    /// drawing from `ammo`, a stack the mod holds: an arrow (`#minecraft:arrows`) or a firework
+    /// rocket. The crossbow's `charged_projectiles` takes what
+    /// `ProjectileWeaponItem.draw` makes of it: one projectile, and more by its enchantments
+    /// (Multishot), the extra ones intangible.
+    ///
+    /// `Ok(taken)` once loaded: the mod takes `taken` items off its own stack (1 from vanilla's
+    /// crossbow; 0 when an enchantment's `ammo_use` says so). The host never changes `ammo`.
+    /// The crossbow is written at once, so take the items in the same call. Every refusal
+    /// ([`MobCrossbowError`]) changes nothing.
+    ///
+    /// The mod chose the ammunition, so `living_get_projectile` is not asked. No sound plays and
+    /// no use starts or ends: those are `CrossbowItem.onUseTick`'s, which a mod runs itself.
+    fn mob_load_crossbow(
+        &mut self,
+        mob: MobRef,
+        hand: Hand,
+        ammo: &ItemStack,
+    ) -> Result<u32, MobCrossbowError>;
+    /// Side: server.
+    /// `CrossbowItem.performShooting` for the loaded crossbow in the mob's `hand`, along `aim`
+    /// (any length) at `power` with `inaccuracy`. Vanilla's mobs shoot at power 1.6 with
+    /// inaccuracy `14 - 4 * difficulty`, aiming a third of the way up the target and lifting the
+    /// aim by a fifth of the horizontal distance.
+    ///
+    /// The crossbow is emptied, then each projectile leaves from below the mob's eyes with the
+    /// mob as owner, so hits and kills are its own: arrows are not critical and take piercing,
+    /// Multishot fans them by `projectile_spread`, and rockets fly as rockets. Each plays
+    /// `item.crossbow.shoot` and wears the crossbow (1, a rocket 3); a crossbow that breaks
+    /// stops the rest. Unlike a goal's shot, the mob does not turn to the aim.
+    ///
+    /// `Ok` lists the projectiles that joined the level; one a mod's `entity_join_level` kept out
+    /// is spent, as in vanilla. Every refusal ([`MobCrossbowError`]) changes nothing.
+    fn mob_shoot_crossbow(
+        &mut self,
+        mob: MobRef,
+        hand: Hand,
+        aim: [f64; 3],
+        power: f32,
+        inaccuracy: f32,
+    ) -> Result<Vec<ProjectileRef>, MobCrossbowError>;
+    /// Side: server.
     /// `Mob.restrictTo(pos, radius)`: the home area the mob keeps to — its
     /// own stroll and wander goals pick their positions inside it, as a
     /// lead's and a guardian's home do. Radius `-1` clears the restriction

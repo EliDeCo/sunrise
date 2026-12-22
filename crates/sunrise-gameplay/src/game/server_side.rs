@@ -43,6 +43,8 @@ mod native_entity_previous_tests_server;
 mod native_heal_motion_view_tests;
 #[path = "modding/native_mob_attack.rs"]
 pub(in crate::game) mod native_mob_attack;
+#[path = "modding/native_mob_crossbow.rs"]
+pub(in crate::game) mod native_mob_crossbow;
 #[path = "modding/native_player_post_effects.rs"]
 pub(in crate::game) mod native_player_post_effects;
 #[path = "modding/native_saved_chunks.rs"]

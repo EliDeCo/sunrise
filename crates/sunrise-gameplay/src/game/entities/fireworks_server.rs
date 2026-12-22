@@ -603,7 +603,7 @@ impl crate::game::ServerGame<'_> {
         stack: &ItemStack,
         owner: Option<Who>,
         shoot: impl FnOnce(&mut sunrise_core::random::LegacyRandom) -> Vec3,
-    ) {
+    ) -> Option<sunrise_sim::store::key::EntityKey> {
         let mut own = random_source::entity();
         let (mut base, mut rocket) = self.new_rocket(at, stack, false, &mut own);
         base.velocity = shoot(&mut own);
@@ -615,9 +615,9 @@ impl crate::game::ServerGame<'_> {
             .players
             .actor_conn()
             .filter(|_| owner == Some(Who::Player));
-        if let Some(key) = self.spawn_rocket(lp, base, rocket, own) {
-            self.lan_add_joined(lp, key);
-        }
+        let key = self.spawn_rocket(lp, base, rocket, own)?;
+        self.lan_add_joined(lp, key);
+        Some(key)
     }
     /// `FireworkRocketItem.useOn`: launch from the clicked point.
     pub fn launch_firework(
