@@ -92,6 +92,33 @@ pub fn block_entity_implicit_components(id: &str) -> &'static [(String, String)]
         .map_or(&[], Vec::as_slice)
 }
 
+#[derive(Clone, Default)]
+/// Callbacks and component keys installed for one block entity type.
+pub struct BlockEntityImplicitHooks {
+    /// Converts selected item components into block entity data during placement.
+    pub apply: Option<Arc<dyn crate::ApplyImplicitComponents>>,
+    /// Converts block entity data into item components during collection.
+    pub collect: Option<Arc<dyn crate::CollectImplicitComponents>>,
+    /// Extra top-level NBT keys stripped from the saved tag on Ctrl+pick.
+    pub remove_keys: Vec<String>,
+}
+
+/// Implicit component hooks paired with the mod that registered them.
+pub struct RegisteredBlockEntityImplicitHooks {
+    /// Owner used to contain callback panics and report callback failures.
+    pub owner: crate::callback_owner::CallbackOwner,
+    /// Installed apply, collect, and removal configuration.
+    pub hooks: BlockEntityImplicitHooks,
+}
+
+/// Return the implicit component hooks registered for a block entity type ID.
+#[doc(hidden)]
+pub fn block_entity_implicit_hooks(
+    id: &str,
+) -> Option<&'static RegisteredBlockEntityImplicitHooks> {
+    installed()?.block_entity_implicit_hooks.get(id)
+}
+
 /// Owned declarations of the block entity types mods registered.
 /// The game converts these snapshots to its content model when registration freezes.
 pub fn block_entity_types() -> &'static [(&'static str, BlockEntityTypeDecl)] {
@@ -298,6 +325,7 @@ impl dyn Registrar + '_ {
             ticker: None,
             blocks: Vec::new(),
             implicit_components: Vec::new(),
+            implicit_hooks: Default::default(),
         }
     }
     /// Attach a Part to a registered native type, including one another mod declares later.
@@ -414,6 +442,12 @@ pub trait BlockEntitiesRegistrar {
         &mut self,
         key: crate::BlockEntityTypeKey,
         parts: Vec<(String, String)>,
+    );
+    /// Set implicit component callbacks for a type declared by this mod.
+    fn set_block_entity_implicit_hooks(
+        &mut self,
+        key: crate::BlockEntityTypeKey,
+        hooks: BlockEntityImplicitHooks,
     );
     // hidden: the type builder calls it; mods select tickers on the builder.
     #[doc(hidden)]

@@ -1140,7 +1140,80 @@ pub mod tests {
             );
         }
     }
+
+    #[test]
+    pub(crate) fn block_entity_implicit_hooks_publish_and_enforce_ownership() {
+        struct Declares;
+        #[mod_api::__subscriptions]
+        impl Hooks for Declares {
+            fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+                r.block_entity_type("press")
+                    .apply_implicit_components(
+                        |_: &dyn crate::LevelHost,
+                         _: &mut crate::ApplyImplicitComponentsEvent<'_, '_>| {},
+                    )
+                    .collect_implicit_components(
+                        |_: &crate::CollectImplicitComponentsEvent<'_>,
+                         _: &mut crate::ImplicitComponentOutput| {},
+                    )
+                    .remove_components_from_tag(&["Energy"])
+                    .build();
+                r.block_entity_type("plain").build();
+            }
+        }
+        crate::__private::install_parts(
+            &[ModEntry::new("test", Box::new(Declares))],
+            &crate::parts::tests::rule_schema(),
+            |_| false,
+        )
+        .unwrap();
+        let registered = crate::__private::block_entity_implicit_hooks("test:press").unwrap();
+        assert!(registered.hooks.apply.is_some());
+        assert!(registered.hooks.collect.is_some());
+        assert_eq!(registered.hooks.remove_keys, ["Energy"]);
+        assert!(crate::__private::block_entity_implicit_hooks("test:plain").is_none());
+
+        let mut r = PartRegistrar::new("declarer");
+        let key = (&mut r as &mut dyn Registrar)
+            .block_entity_type("other:press")
+            .build();
+        r.mod_id = "other";
+        r.set_block_entity_implicit_hooks(
+            key,
+            mod_vocab::__private::BlockEntityImplicitHooks {
+                remove_keys: vec!["Energy".to_owned()],
+                ..Default::default()
+            },
+        );
+        assert!(r.refused.iter().any(|msg| msg.contains("owned")));
+        assert!(r.block_entity_implicit_hooks.is_empty());
+    }
+
+    #[test]
+    pub(crate) fn block_entity_implicit_hooks_refuse_invalid_removed_keys() {
+        let cases: &[(&[&str], &str)] = &[
+            (&[" "], "blank NBT key"),
+            (&["id"], "reserved metadata"),
+            (&["components"], "reserved metadata"),
+            (&["Energy", "Energy"], "duplicate NBT key"),
+        ];
+        for (keys, expected) in cases {
+            let mut r = PartRegistrar::new("test");
+            (&mut r as &mut dyn Registrar)
+                .block_entity_type("press")
+                .remove_components_from_tag(keys)
+                .build();
+            assert!(
+                r.refused.iter().any(|msg| msg.contains(expected)),
+                "{keys:?}: {:?}",
+                r.refused
+            );
+            assert!(r.block_entity_implicit_hooks.is_empty(), "{keys:?}");
+        }
+    }
 }
+
+const METADATA_KEYS: [&str; 6] = ["id", "x", "y", "z", "keepPacked", "components"];
 
 impl BlockEntitiesRegistrar for PartRegistrar {
     fn set_block_entity_transform(
@@ -1177,7 +1250,6 @@ impl BlockEntitiesRegistrar for PartRegistrar {
         key: crate::BlockEntityTypeKey,
         parts: Vec<(String, String)>,
     ) {
-        const METADATA_KEYS: [&str; 6] = ["id", "x", "y", "z", "keepPacked", "components"];
         const RESERVED_COMPONENTS: [&str; 2] =
             ["minecraft:block_entity_data", "minecraft:block_state"];
         let id = self
@@ -1244,6 +1316,58 @@ impl BlockEntitiesRegistrar for PartRegistrar {
             } else {
                 self.block_entity_implicit_components.insert(id, parts);
             }
+        }
+    }
+
+    fn set_block_entity_implicit_hooks(
+        &mut self,
+        key: crate::BlockEntityTypeKey,
+        hooks: mod_vocab::__private::BlockEntityImplicitHooks,
+    ) {
+        if hooks.apply.is_none() && hooks.collect.is_none() && hooks.remove_keys.is_empty() {
+            return;
+        }
+        let id = self
+            .registry_keys
+            .borrow()
+            .block_entity_types
+            .id(mod_vocab::__private::parts_installation::block_entity_type_key_slot(key))
+            .map(str::to_owned);
+        let Some(id) = id.filter(|id| {
+            self.block_entity_types
+                .iter()
+                .any(|(owner, decl)| *owner == self.mod_id && decl.id == *id)
+        }) else {
+            self.refused
+                .push("implicit component hooks require an owned block entity declaration".into());
+            return;
+        };
+        let mut seen = std::collections::HashSet::with_capacity(hooks.remove_keys.len());
+        let mut ok = true;
+        for nbt_key in &hooks.remove_keys {
+            let problem = if nbt_key.trim().is_empty() {
+                "blank"
+            } else if METADATA_KEYS.contains(&nbt_key.as_str()) {
+                "reserved metadata"
+            } else if !seen.insert(nbt_key.as_str()) {
+                "duplicate"
+            } else {
+                continue;
+            };
+            self.refused.push(format!(
+                "mod {} removed tag key on {id}: {problem} NBT key {nbt_key:?}",
+                self.mod_id
+            ));
+            ok = false;
+        }
+        if ok {
+            self.block_entity_implicit_hooks.insert(
+                id,
+                mod_vocab::__private::RegisteredBlockEntityImplicitHooks {
+                    owner: mod_vocab::__private::game::CallbackOwner::for_mod(self.mod_id),
+                    hooks,
+                },
+            );
         }
     }
 

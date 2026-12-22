@@ -299,6 +299,45 @@ Each entry carries the same NBT value in both directions, matching vanilla's
 - Declared mappings apply only to mod block entity types; vanilla types keep their built-in
   implicit components.
 
+### Implicit component callbacks
+
+Where a one-to-one key mapping is not enough, the builder takes callbacks. The simple mappings keep
+working beside them.
+
+```rust,ignore
+use mod_api::{ApplyImplicitComponentsEvent, CollectImplicitComponentsEvent, ImplicitComponentOutput, LevelHost, Tag};
+
+let cell = r.block_entity_type("cell")
+    .blocks(&["cell"])
+    .apply_implicit_components(|_host: &dyn LevelHost, event: &mut ApplyImplicitComponentsEvent<'_, '_>| {
+        if let Some(value) = event.components.get("mymod:energy") {
+            event.data.insert("Energy".into(), value.clone());
+        }
+    })
+    .collect_implicit_components(|event: &CollectImplicitComponentsEvent<'_>, output: &mut ImplicitComponentOutput| {
+        if let Some(value) = event.data.get(&"Energy".into()) {
+            output.set("mymod:energy", value.clone());
+        }
+    })
+    .remove_components_from_tag(&["Energy"])
+    .build();
+```
+
+- **Apply** runs only on the server, when an item is placed, after its
+  `minecraft:block_entity_data` is merged and the simple mappings are written, and before
+  `on_placed`. A predicting client applies only the simple mappings.
+  `event.components.get(id)` reads the item's component patch, falling back to the item
+  prototype's default unless the patch removes it (`!<id>`). Every queried ID counts as consumed,
+  found or not, and is left out of the block entity's `components` patch. `event.data` is the mod
+  payload to edit; the engine's `id`, `x`, `y` and `z` cannot be changed. A panic discards that
+  call's edits and queries.
+- **Collect** runs on every path that collects a block entity's components, and reads only its
+  saved data. `output.set(id, value)` overrides a collected component and `output.remove(id)`
+  drops it. On a picked item, a value equal to the prototype default is omitted, and removing a
+  component that has a default adds `!<id>`. A panic discards that call's output.
+- **`remove_components_from_tag`** lists extra NBT keys that Ctrl + Pick Block strips from
+  `minecraft:block_entity_data`. It is empty by default; mapped keys are stripped either way.
+
 ### Reading data loaded by the server
 
 Implement `BlockEntityPart::block_entity_load_additional` to refresh mod-owned state after the server

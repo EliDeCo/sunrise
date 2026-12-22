@@ -154,6 +154,158 @@ impl fmt::Display for BlockEntityPartError {
 
 impl std::error::Error for BlockEntityPartError {}
 
+/// Component patch and defaults supplied to an implicit component callback.
+#[derive(Clone)]
+pub struct ImplicitComponentInput<'a> {
+    patch: &'a crate::Compound,
+    defaults: Option<&'a crate::Compound>,
+    consumed: Vec<String>,
+}
+impl<'a> ImplicitComponentInput<'a> {
+    /// Create an input from the item patch and optional default components.
+    pub fn new(patch: &'a crate::Compound, defaults: Option<&'a crate::Compound>) -> Self {
+        Self {
+            patch,
+            defaults,
+            consumed: Vec::new(),
+        }
+    }
+    /// Record a query and resolve its value, honoring explicit removals.
+    pub fn get(&mut self, id: &str) -> Option<&'a crate::Tag> {
+        self.consumed.push(id.to_owned());
+        if self.patch.get_str(&format!("!{id}")).is_some() {
+            return None;
+        }
+        self.patch
+            .get_str(id)
+            .or_else(|| self.defaults.and_then(|defaults| defaults.get_str(id)))
+    }
+    /// Return queried component IDs in query order.
+    pub fn into_consumed(self) -> Vec<String> {
+        self.consumed
+    }
+}
+
+/// Context for applying item components to block entity data.
+pub struct ApplyImplicitComponentsEvent<'e, 'a> {
+    /// Item identifier being placed.
+    pub item: &'e str,
+    /// Block position.
+    pub pos: [i32; 3],
+    /// Block state at the position.
+    pub state: crate::BlockState,
+    /// Type of the block entity.
+    pub block_entity_type: BlockEntityTypeKey,
+    /// Item components available to the callback.
+    pub components: &'e mut ImplicitComponentInput<'a>,
+    /// Saved block entity data to update.
+    pub data: &'e mut crate::Compound,
+}
+impl<'e, 'a> ApplyImplicitComponentsEvent<'e, 'a> {
+    /// Construct an application context.
+    pub fn new(
+        item: &'e str,
+        pos: [i32; 3],
+        state: crate::BlockState,
+        block_entity_type: BlockEntityTypeKey,
+        components: &'e mut ImplicitComponentInput<'a>,
+        data: &'e mut crate::Compound,
+    ) -> Self {
+        Self {
+            item,
+            pos,
+            state,
+            block_entity_type,
+            components,
+            data,
+        }
+    }
+}
+/// Context for collecting item components from block entity data.
+pub struct CollectImplicitComponentsEvent<'e> {
+    /// Block position.
+    pub pos: [i32; 3],
+    /// Block state at the position.
+    pub state: crate::BlockState,
+    /// Type of the block entity.
+    pub block_entity_type: BlockEntityTypeKey,
+    /// Saved block entity data to inspect.
+    pub data: &'e crate::Compound,
+}
+impl<'e> CollectImplicitComponentsEvent<'e> {
+    /// Construct a collection context.
+    pub fn new(
+        pos: [i32; 3],
+        state: crate::BlockState,
+        block_entity_type: BlockEntityTypeKey,
+        data: &'e crate::Compound,
+    ) -> Self {
+        Self {
+            pos,
+            state,
+            block_entity_type,
+            data,
+        }
+    }
+}
+/// Ordered component changes produced by a collection callback.
+#[derive(Default)]
+pub struct ImplicitComponentOutput {
+    entries: Vec<(String, Option<crate::Tag>)>,
+}
+impl ImplicitComponentOutput {
+    /// Add a component value to the output.
+    pub fn set(&mut self, id: &str, value: crate::Tag) {
+        self.entries.push((id.to_owned(), Some(value)));
+    }
+    /// Add a component removal to the output.
+    pub fn remove(&mut self, id: &str) {
+        self.entries.push((id.to_owned(), None));
+    }
+    /// Return the ordered component changes.
+    pub fn entries(&self) -> &[(String, Option<crate::Tag>)] {
+        &self.entries
+    }
+}
+/// Callback that applies item components to block entity data.
+pub trait ApplyImplicitComponents: Send + Sync + 'static {
+    /// Apply components using the level host and placement context.
+    fn apply(&self, host: &dyn crate::LevelHost, event: &mut ApplyImplicitComponentsEvent<'_, '_>);
+}
+impl<F> ApplyImplicitComponents for F
+where
+    F: Fn(&dyn crate::LevelHost, &mut ApplyImplicitComponentsEvent<'_, '_>) + Send + Sync + 'static,
+{
+    fn apply(&self, host: &dyn crate::LevelHost, event: &mut ApplyImplicitComponentsEvent<'_, '_>) {
+        self(host, event);
+    }
+}
+/// Callback that collects item components from block entity data.
+pub trait CollectImplicitComponents: Send + Sync + 'static {
+    /// Append component changes for the block entity.
+    fn collect(
+        &self,
+        event: &CollectImplicitComponentsEvent<'_>,
+        output: &mut ImplicitComponentOutput,
+    );
+}
+impl<F> CollectImplicitComponents for F
+where
+    F: Fn(&CollectImplicitComponentsEvent<'_>, &mut ImplicitComponentOutput)
+        + Send
+        + Sync
+        + 'static,
+{
+    /// Append component changes for the block entity.
+    fn collect(
+        &self,
+        event: &CollectImplicitComponentsEvent<'_>,
+        output: &mut ImplicitComponentOutput,
+    ) {
+        self(event, output);
+    }
+}
+
 // no wire: borrowed host or registrar backend; access stays scoped to the owning call.
 /// Builds one mod block entity type during registration.
 // exhaustive: its fields are private, so mods cannot build or destructure it
@@ -164,6 +316,7 @@ pub struct BlockEntityTypeBuilder<'a> {
     pub(crate) transform: Option<Arc<dyn BlockEntityTransform>>,
     pub(crate) ticker: Option<Arc<crate::parts::BlockEntityTickerSelector>>,
     pub(crate) implicit_components: Vec<(String, String)>,
+    pub(crate) implicit_hooks: crate::parts::BlockEntityImplicitHooks,
 }
 
 impl BlockEntityTypeBuilder<'_> {
@@ -201,6 +354,22 @@ impl BlockEntityTypeBuilder<'_> {
         self
     }
 
+    /// Set the callback that applies item components on placement.
+    pub fn apply_implicit_components(mut self, callback: impl ApplyImplicitComponents) -> Self {
+        self.implicit_hooks.apply = Some(Arc::new(callback));
+        self
+    }
+    /// Set the callback that collects item components.
+    pub fn collect_implicit_components(mut self, callback: impl CollectImplicitComponents) -> Self {
+        self.implicit_hooks.collect = Some(Arc::new(callback));
+        self
+    }
+    /// Specify saved data keys removed after component extraction.
+    pub fn remove_components_from_tag(mut self, keys: &[&str]) -> Self {
+        self.implicit_hooks.remove_keys = keys.iter().map(|key| (*key).to_owned()).collect();
+        self
+    }
+
     /// Register the type and return its typed key.
     pub fn build(self) -> BlockEntityTypeKey {
         let key = self
@@ -216,6 +385,8 @@ impl BlockEntityTypeBuilder<'_> {
             self.registrar
                 .set_block_entity_implicit_components(key, self.implicit_components);
         }
+        self.registrar
+            .set_block_entity_implicit_hooks(key, self.implicit_hooks);
         key
     }
 }
@@ -241,5 +412,28 @@ impl crate::BlockEntityTypeAddBlocksEvent<'_> {
                     .extend(blocks.iter().map(|&block| (kind, block)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod implicit_component_tests {
+    use super::*;
+
+    #[test]
+    fn lookup_tracks_queries_and_respects_removals() {
+        let mut defaults = crate::Compound::new();
+        defaults.insert("example:a".into(), crate::Tag::Int(1));
+        defaults.insert("example:b".into(), crate::Tag::Int(2));
+        let mut patch = crate::Compound::new();
+        patch.insert("!example:a".into(), crate::Tag::Int(0));
+        patch.insert("example:b".into(), crate::Tag::Int(3));
+        let mut input = ImplicitComponentInput::new(&patch, Some(&defaults));
+        assert_eq!(input.get("example:a"), None);
+        assert_eq!(input.get("example:b"), Some(&crate::Tag::Int(3)));
+        assert_eq!(input.get("missing"), None);
+        assert_eq!(
+            input.into_consumed(),
+            vec!["example:a", "example:b", "missing"]
+        );
     }
 }

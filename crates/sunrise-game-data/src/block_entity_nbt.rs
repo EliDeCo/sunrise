@@ -460,14 +460,13 @@ fn saved_fields(
         out: Compound::new(),
         stack,
     };
-    // A mod's type: its own fields as loaded (`saveAdditional`), the
-    // position, and its component patch only when it has one, as a mod block
-    // entity is saved in a chunk.
+    // Mod types keep an empty `components` only when they have implicit hooks.
     if crate::block_entity_types::declared(&id) {
         f.custom(tag);
         let mut out = f.out;
         if let Some(c @ Tag::Compound(patch)) = tag.get("components")
-            && !patch.is_empty()
+            && (!patch.is_empty()
+                || mod_vocab::__private::block_entity_implicit_hooks(&id).is_some())
         {
             out.insert("components".into(), c.clone());
         }

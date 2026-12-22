@@ -31,6 +31,7 @@ impl GameLevel<'_> {
                         &self.facts.get(state).name,
                         self.items,
                         |key, entity, block| self.encode_live_block_entity(key, entity, block),
+                        state,
                     )
                 })
             })

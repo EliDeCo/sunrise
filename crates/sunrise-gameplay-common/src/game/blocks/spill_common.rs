@@ -29,6 +29,7 @@ pub fn source_snapshot(
     mut saved: Tag,
     name: Option<Tag>,
     lock: Option<&Tag>,
+    state: BlockStateId,
 ) -> sunrise_world::loot::copy::BlockSource {
     if let Tag::Compound(fields) = &mut saved {
         if let Some(name) = name {
@@ -43,7 +44,8 @@ pub fn source_snapshot(
     if let Tag::Compound(fields) = &mut nbt {
         fields.remove_str("keepPacked");
     }
-    let components = block_entity_item::collected_components(&nbt);
+    let collected = crate::game::block_items::mod_collected(&nbt, state);
+    let components = block_entity_item::collected_components_with_hooks(&nbt, collected.as_ref());
     sunrise_world::loot::copy::BlockSource { nbt, components }
 }
 
@@ -54,6 +56,7 @@ pub fn world_source(
     block: &str,
     items: &Items,
     encode: impl FnOnce((i32, i32, i32), &BlockEntity, &str) -> Tag,
+    state: BlockStateId,
 ) -> Option<std::sync::Arc<sunrise_world::loot::copy::BlockSource>> {
     let key = (pos[0], pos[1], pos[2]);
     let saved = match world.block_entities.get(&key) {
@@ -80,6 +83,7 @@ pub fn world_source(
         saved,
         world.block_names.get(&key).cloned(),
         world.block_lock(key),
+        state,
     )))
 }
 
@@ -113,13 +117,27 @@ impl Pending {
     ) -> Option<std::sync::Arc<sunrise_world::loot::copy::BlockSource>> {
         self.sources.get(&pos).cloned()
     }
-    pub fn record_from(&mut self, world: &sunrise_level::world::World, pos: [i32; 3], saved: Tag) {
+    pub fn record_from(
+        &mut self,
+        world: &sunrise_level::world::World,
+        pos: [i32; 3],
+        saved: Tag,
+        state: BlockStateId,
+    ) {
         let key = (pos[0], pos[1], pos[2]);
         let name = world.block_names.get(&key).cloned();
-        self.record_source(pos, source_snapshot(saved, name, world.block_lock(key)));
+        self.record_source(
+            pos,
+            source_snapshot(saved, name, world.block_lock(key), state),
+        );
     }
-    pub fn record_saved(&mut self, pos: [i32; 3], tag: &sunrise_core::nbt::Tag) {
-        self.record_source(pos, source_snapshot(tag.clone(), None, None));
+    pub fn record_saved(
+        &mut self,
+        pos: [i32; 3],
+        tag: &sunrise_core::nbt::Tag,
+        state: BlockStateId,
+    ) {
+        self.record_source(pos, source_snapshot(tag.clone(), None, None, state));
     }
     pub fn record_source(&mut self, pos: [i32; 3], source: sunrise_world::loot::copy::BlockSource) {
         let source = std::sync::Arc::new(source);
@@ -964,6 +982,7 @@ impl GameLevel<'_> {
             &self.facts.get(state).name,
             self.items,
             |key, entity, block| self.encode_live_block_entity(key, entity, block),
+            state,
         );
         let tool = self.interacting_tool.clone();
         let drops = self.roll_block_table(BlockTableRoll {
@@ -1005,10 +1024,10 @@ impl GameLevel<'_> {
             let name = &self.facts.get(state).name;
             let current = self.encode_live_block_entity(key, entity, name);
             let saved = live_full_metadata(self.world, key, entity, name, self.items, current);
-            self.pending.record_from(self.world, at, saved);
+            self.pending.record_from(self.world, at, saved, state);
             None
         } else if let Some(tag) = saved_entity(self.world, at) {
-            self.pending.record_saved(at, &tag);
+            self.pending.record_saved(at, &tag, state);
             if self.native_authoritative
                 && mod_api::__private::listened(mod_api::HookId::BlockDrops)
             {
