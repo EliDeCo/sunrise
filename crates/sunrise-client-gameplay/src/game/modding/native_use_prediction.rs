@@ -49,8 +49,8 @@ impl ClientGame<'_> {
     }
 
     /// Runs `run` with `predict_set_inventory_slot` open for a client item use
-    /// (`Item.use` in the air, `Item.releaseUsing`, `Item.finishUsingItem`, `on_stop_using`),
-    /// keeping creative sync quiet for predicted slot writes.
+    /// (`Item.use` in the air, `Item.onUseTick`, `Item.releaseUsing`, `Item.finishUsingItem`,
+    /// `on_stop_using`), keeping creative sync quiet for predicted slot writes.
     pub fn with_item_slot_prediction<T>(
         &mut self,
         lp: &mut crate::game::ClientTurn,
@@ -189,7 +189,8 @@ impl ClientGame<'_> {
     }
 
     /// `Inventory.setItem` while predicting a block use or client item use (`use`,
-    /// `release_using`, `finish`): the slot keeps the write until the server's slot sync.
+    /// `on_use_tick`, `release_using`, `finish`): the slot keeps the write until the server's
+    /// slot sync.
     pub fn predict_set_inventory_slot(
         &mut self,
         lp: &mut crate::game::ClientTurn,

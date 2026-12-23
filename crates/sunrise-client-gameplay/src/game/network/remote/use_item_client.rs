@@ -78,7 +78,9 @@ impl crate::game::ClientGame<'_> {
         // the button lets go.
         if self.held_until_released(lp, &stack) {
             if self.mod_use(lp, &stack) || self.blocks_attacks(lp, &stack).is_some() {
-                self.item_on_use_tick(lp, &stack, ticks);
+                self.with_item_slot_prediction(lp, |g, lp| {
+                    g.item_on_use_tick(lp, &stack, ticks);
+                });
             }
             lp.common.pl.using = Some((hand_slot, ticks + 1));
             return;
@@ -109,7 +111,9 @@ impl crate::game::ClientGame<'_> {
             // player's own server.
             self.emit_consume(lp, &consumable, &stack, 5);
         }
-        self.item_on_use_tick(lp, &stack, ticks);
+        self.with_item_slot_prediction(lp, |g, lp| {
+            g.item_on_use_tick(lp, &stack, ticks);
+        });
         lp.common.pl.using = Some((hand_slot, ticks + 1));
     }
     /// MultiPlayerGameMode.useItem for `hand`, if it holds something: whether
