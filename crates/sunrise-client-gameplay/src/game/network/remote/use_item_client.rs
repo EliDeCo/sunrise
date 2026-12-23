@@ -35,10 +35,10 @@ impl crate::game::ClientGame<'_> {
         let Some(stack) = held.filter(|_| goes_on) else {
             lp.common.pl.using = None;
             lp.common.pl.use_start = Default::default();
-            // Another item stops the use (`stopUsingItem`); an emptied hand is used up.
-            if let Some(began) =
-                began.filter(|_| self.common.stack_in(&lp.common, hand_slot).is_some())
-            {
+            // Another item or switching hotbar slots stops the use (`stopUsingItem`); an emptied
+            // active hand is used up.
+            let present = self.common.stack_in(&lp.common, hand_slot).is_some();
+            if let Some(began) = began.filter(|_| slot != hand_slot || present) {
                 let time_left = ticks_left(lp.common.pl.use_duration, ticks);
                 self.with_item_slot_prediction(lp, |g, lp| {
                     g.stopped_using(lp, &began, Some(g.own_entity_id(lp)), hand, time_left);

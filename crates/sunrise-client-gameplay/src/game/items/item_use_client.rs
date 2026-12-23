@@ -49,18 +49,20 @@ impl crate::game::ClientGame<'_> {
         let mut result = initial_result.clone();
         let hand = hand_of(Some((slot, 0))).unwrap_or(self.common.hand);
         let before = self.creative_stacks(lp);
-        let mut install_initial = true;
-        if !lp.common.pl.creative && stack.count == 1 && self.consumable(stack).is_some() {
-            *self.common.stack_in_mut(&mut lp.common, slot) = None;
-            self.player_item_destroyed(lp, stack, Some(hand));
-            // A `player_item_destroyed` listener replaced the emptied slot: keep its stack.
-            if self.common.stack_in(&lp.common, slot).is_some() {
-                install_initial = false;
+        if self.common.stack_in(&lp.common, slot) == Some(stack) {
+            let mut install_initial = true;
+            if !lp.common.pl.creative && stack.count == 1 && self.consumable(stack).is_some() {
+                *self.common.stack_in_mut(&mut lp.common, slot) = None;
+                self.player_item_destroyed(lp, stack, Some(hand));
+                // A `player_item_destroyed` listener replaced the emptied slot: keep its stack.
+                if self.common.stack_in(&lp.common, slot).is_some() {
+                    install_initial = false;
+                }
             }
-        }
-        if install_initial {
-            *self.common.stack_in_mut(&mut lp.common, slot) =
-                initial_result.clone().filter(|s| s.count > 0);
+            if install_initial {
+                *self.common.stack_in_mut(&mut lp.common, slot) =
+                    initial_result.clone().filter(|s| s.count > 0);
+            }
         }
         self.with_item_slot_prediction(lp, |g, lp| {
             g.native_living_entity_use_item_finish(
