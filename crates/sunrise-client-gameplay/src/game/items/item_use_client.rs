@@ -45,31 +45,40 @@ impl crate::game::ClientGame<'_> {
         info: &ItemInfo,
     ) {
         self.client_apply_use_cooldown(lp, stack);
-        let mut result = self.finish_result(lp, stack, info);
+        let initial_result = self.finish_result(lp, stack, info);
+        let mut result = initial_result.clone();
         let hand = hand_of(Some((slot, 0))).unwrap_or(self.common.hand);
-        self.native_living_entity_use_item_finish(
-            lp,
-            stack,
-            Some(self.own_entity_id(lp)),
-            hand,
-            0,
-            &mut result,
-        );
         let before = self.creative_stacks(lp);
-        'write: {
+        if self.common.stack_in(&lp.common, slot) == Some(stack) {
+            let mut install_initial = true;
             if !lp.common.pl.creative && stack.count == 1 && self.consumable(stack).is_some() {
-                // A listener replaced the used-up stack: its stack stays, and only the
-                // hand write is skipped. `stopUsingItem` still ends the use below.
-                if self.common.stack_in(&lp.common, slot) != Some(stack) {
-                    break 'write;
-                }
                 *self.common.stack_in_mut(&mut lp.common, slot) = None;
                 self.player_item_destroyed(lp, stack, Some(hand));
+                // A `player_item_destroyed` listener replaced the emptied slot: keep its stack.
+                if self.common.stack_in(&lp.common, slot).is_some() {
+                    install_initial = false;
+                }
             }
-            *self.common.stack_in_mut(&mut lp.common, slot) = result.filter(|s| s.count > 0);
-            self.remote_synced_since(lp, &before);
+            if install_initial {
+                *self.common.stack_in_mut(&mut lp.common, slot) =
+                    initial_result.clone().filter(|s| s.count > 0);
+            }
         }
-        self.stopped_using(lp, stack, Some(self.own_entity_id(lp)), hand, 0);
+        self.with_item_slot_prediction(lp, |g, lp| {
+            g.native_living_entity_use_item_finish(
+                lp,
+                stack,
+                Some(g.own_entity_id(lp)),
+                hand,
+                0,
+                &mut result,
+            );
+            if result != initial_result {
+                *g.common.stack_in_mut(&mut lp.common, slot) = result.filter(|s| s.count > 0);
+            }
+            g.stopped_using(lp, stack, Some(g.own_entity_id(lp)), hand, 0);
+        });
+        self.remote_synced_since(lp, &before);
     }
     /// Client-side `UseCooldown.apply`: updates local cooldowns until server sync confirms or clears.
     pub(in crate::game) fn client_apply_use_cooldown(

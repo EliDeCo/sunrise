@@ -48,6 +48,37 @@ impl ClientGame<'_> {
         self.client.remote.as_ref()?.use_prediction
     }
 
+    /// Runs `run` with `predict_set_inventory_slot` open for a client item use
+    /// (`Item.use` in the air, `Item.releaseUsing`, `Item.finishUsingItem`, `on_stop_using`),
+    /// keeping creative sync quiet for predicted slot writes.
+    pub fn with_item_slot_prediction<T>(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        run: impl FnOnce(&mut Self, &mut crate::game::ClientTurn) -> T,
+    ) -> T {
+        let outer = self
+            .client
+            .remote
+            .as_mut()
+            .is_some_and(|r| std::mem::replace(&mut r.item_slot_prediction, true));
+        let before = self.creative_stacks(lp);
+        let result = run(self, lp);
+        self.remote_synced_since(lp, &before);
+        if let Some(remote) = self.client.remote.as_mut() {
+            remote.item_slot_prediction = outer;
+        }
+        result
+    }
+
+    fn slot_prediction_open(&self) -> bool {
+        self.use_prediction().is_some()
+            || self
+                .client
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.item_slot_prediction)
+    }
+
     /// The open use's request will get no ack: a mod canceled its send.
     pub(in crate::game) fn mark_use_dropped(&mut self) {
         if let Some(open) = self
@@ -157,14 +188,15 @@ impl ClientGame<'_> {
         true
     }
 
-    /// `Inventory.setItem` while predicting: the slot keeps the write until the server's slot sync.
+    /// `Inventory.setItem` while predicting a block use or client item use (`use`,
+    /// `release_using`, `finish`): the slot keeps the write until the server's slot sync.
     pub fn predict_set_inventory_slot(
         &mut self,
         lp: &mut crate::game::ClientTurn,
         slot: u32,
         stack: Option<ItemStack>,
     ) -> bool {
-        if self.use_prediction().is_none() || client_slot_stack(lp, slot).is_none() {
+        if !self.slot_prediction_open() || client_slot_stack(lp, slot).is_none() {
             return false;
         }
         let stack = stack.filter(|s| s.count > 0);

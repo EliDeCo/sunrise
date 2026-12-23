@@ -696,31 +696,59 @@ impl crate::game::ClientGame<'_> {
     /// in the same tick, when a keybind opens a screen.
     pub fn release_remote_use(&mut self, lp: &mut crate::game::ClientTurn) {
         self.send_action(lp, 6);
-        // a mod's Stop may skip the item's release; a mod's release, then on_stop_using, follow.
+        // `LivingEntity.releaseUsingItem`: reads the active hand and runs
+        // `releaseUsing` only when that hand still holds the same item (a
+        // hotbar switch stops the use without calling `releaseUsing`).
+        // A mod's Stop may skip the item's release; a mod's release, then on_stop_using, follow.
         let hand = self.common.used_hand(&lp.common);
+        let began = lp.common.pl.use_start.item.clone();
         if let Some((slot, ticks)) = lp.common.pl.using.take()
             && let Some(hand) = hand
-            && let Some(stack) = self.common.stack_in(&lp.common, slot).cloned()
         {
-            self.with_hand(lp, hand, |g, lp| {
-                if g.use_item_stopped(lp, &stack, ticks) {
-                    if &*stack.item == "minecraft:trident" {
-                        let held_ticks = g.ticks_held(lp, &stack, ticks);
-                        g.client_release_trident(lp, held_ticks);
-                    }
-                    g.mod_release_using(lp, &stack, ticks);
-                }
-                g.stopped_using(
-                    lp,
-                    &stack,
-                    Some(g.own_entity_id(lp)),
-                    hand,
-                    sunrise_gameplay_common::game::item_use_common::ticks_left(
-                        lp.common.pl.use_duration,
-                        ticks,
-                    ),
-                );
+            lp.common.pl.use_start = Default::default();
+            let active_slot = if hand == Hand::Off {
+                sunrise_gameplay_common::game::held_items::OFFHAND_SLOT
+            } else {
+                lp.common.pl.selected
+            };
+            let held = self.common.stack_in(&lp.common, active_slot).cloned();
+            let held_present = held.is_some();
+            let same_item = held.as_ref().is_some_and(|held| {
+                began
+                    .as_ref()
+                    .map_or(active_slot == slot, |began| began.item == held.item)
             });
+            if let Some(stack) = held.filter(|_| same_item) {
+                self.with_item_slot_prediction(lp, |g, lp| {
+                    g.with_hand(lp, hand, |g, lp| {
+                        if g.use_item_stopped(lp, &stack, ticks) {
+                            if &*stack.item == "minecraft:trident" {
+                                let held_ticks = g.ticks_held(lp, &stack, ticks);
+                                g.client_release_trident(lp, held_ticks);
+                            }
+                            g.mod_release_using(lp, &stack, ticks);
+                        }
+                        g.stopped_using(
+                            lp,
+                            &stack,
+                            Some(g.own_entity_id(lp)),
+                            hand,
+                            sunrise_gameplay_common::game::item_use_common::ticks_left(
+                                lp.common.pl.use_duration,
+                                ticks,
+                            ),
+                        );
+                    });
+                });
+            } else if let Some(began) = began.filter(|_| active_slot != slot || held_present) {
+                let time_left = sunrise_gameplay_common::game::item_use_common::ticks_left(
+                    lp.common.pl.use_duration,
+                    ticks,
+                );
+                self.with_item_slot_prediction(lp, |g, lp| {
+                    g.stopped_using(lp, &began, Some(g.own_entity_id(lp)), hand, time_left);
+                });
+            }
         }
     }
 }
