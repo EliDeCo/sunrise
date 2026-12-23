@@ -1,4 +1,7 @@
 {
   "template": "minecraft:oak_sign",
-  "sign_text_color": "blue"
+  "sign_text_color": "blue",
+  "properties": {
+    "weathering_stage": "weathered"
+  }
 }

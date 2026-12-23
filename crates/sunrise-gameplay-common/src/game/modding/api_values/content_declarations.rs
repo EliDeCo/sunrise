@@ -110,8 +110,21 @@ impl TryIntoEngine<()> for mod_api::BlockProperties {
             outline_offset: self.outline_offset,
             shape_for_light: self.shape_for_light,
             vegetation: self.vegetation,
+            weathering_stage: self.weathering_stage.map(weathering_age).transpose()?,
         })
     }
+}
+
+/// The content loader's weathering stage for a code declaration's.
+fn weathering_age(age: mod_api::WeatheringAge) -> Result<engine::WeatheringAge, String> {
+    use mod_api::WeatheringAge as Api;
+    Ok(match age {
+        Api::Unaffected => engine::WeatheringAge::Unaffected,
+        Api::Exposed => engine::WeatheringAge::Exposed,
+        Api::Weathered => engine::WeatheringAge::Weathered,
+        Api::Oxidized => engine::WeatheringAge::Oxidized,
+        _ => return Err(format!("unsupported weathering stage {age:?}")),
+    })
 }
 impl TryIntoEngine<()> for mod_api::BlockShapes {
     type Engine = engine::BlockShapes;

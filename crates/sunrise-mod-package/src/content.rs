@@ -245,6 +245,10 @@ pub struct BlockProperties {
     /// Opt into `VegetationBlock` survival independently of the template.
     #[serde(default)]
     pub vegetation: bool,
+    /// Weathering copper oxidation stage (`WeatheringCopper.WeatherState`).
+    /// Marks the block as `WeatheringCopper` at that stage and enables random
+    /// ticks for stages before `oxidized` unless `random_ticks` overrides it.
+    pub weathering_stage: Option<WeatheringAge>,
 }
 
 /// A block's mob spawn rule (`BlockBehaviour.Properties.isValidSpawn`), the answer of
@@ -271,6 +275,28 @@ pub enum SpawnRule {
 pub enum ForceSolid {
     On,
     Off,
+}
+
+/// Vanilla's `WeatheringCopper.WeatherState` oxidation stage.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WeatheringAge {
+    Unaffected,
+    Exposed,
+    Weathered,
+    Oxidized,
+}
+
+impl WeatheringAge {
+    /// Vanilla's `WeatheringCopper.WeatherState` constant name.
+    pub fn java_name(self) -> &'static str {
+        match self {
+            Self::Unaffected => "UNAFFECTED",
+            Self::Exposed => "EXPOSED",
+            Self::Weathered => "WEATHERED",
+            Self::Oxidized => "OXIDIZED",
+        }
+    }
 }
 
 /// Vanilla's per-column offset mode (`BlockBehaviour.OffsetType`).
@@ -3413,6 +3439,31 @@ capabilities = ["registries"]
         let files: &[(&str, &[u8])] = &[("data/ruby/sunrise/block/cable.json", cable)];
         let e = smod("bare-tag", MANIFEST_TEXT, files).unwrap_err();
         assert!(e.contains("#namespace:path"), "{e}");
+    }
+
+    #[test]
+    fn weathering_stage_parses_all_four_stages_and_rejects_unknown() {
+        let block = |stage: &str| {
+            let json = format!(
+                r#"{{"template":"minecraft:hopper","properties":{{"weathering_stage":"{stage}"}}}}"#
+            );
+            let files: &[(&str, &[u8])] =
+                &[("data/ruby/sunrise/block/patina.json", json.as_bytes())];
+            smod("weather", MANIFEST_TEXT, files)
+        };
+        for (name, expected) in [
+            ("unaffected", WeatheringAge::Unaffected),
+            ("exposed", WeatheringAge::Exposed),
+            ("weathered", WeatheringAge::Weathered),
+            ("oxidized", WeatheringAge::Oxidized),
+        ] {
+            let content = block(name).unwrap();
+            assert_eq!(
+                content.blocks[0].properties.weathering_stage,
+                Some(expected)
+            );
+        }
+        assert!(block("waxed").is_err());
     }
 
     #[test]

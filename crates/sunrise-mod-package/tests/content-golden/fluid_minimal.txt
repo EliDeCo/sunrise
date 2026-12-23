@@ -82,6 +82,7 @@ Content {
                 outline_offset: None,
                 shape_for_light: None,
                 vegetation: false,
+                weathering_stage: None,
             },
             shapes: None,
             collision_shapes: None,

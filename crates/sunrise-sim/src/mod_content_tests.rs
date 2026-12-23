@@ -8438,3 +8438,365 @@ fn redstone_conductor_reaches_the_bits_of_every_declared_state() {
         fs::remove_dir_all(base.parent().unwrap()).unwrap();
     }
 }
+
+/// Content blocks declaring `weathering_stage` count as `WeatheringCopper` in both
+/// directions (content <-> vanilla) with identical random draws to Java's
+/// `ChangeOverTimeBlock.changeOverTime`, and lightning strikes clean every unwaxed
+/// stage. A waxed `WeatheringCopper` content block (in `neoforge:waxables`, not in
+/// `neoforge:oxidizables`, `random_ticks: false`) counts as a neighbor, never ages,
+/// and starts the cleaning walks when struck while staying as it is.
+#[test]
+#[ignore = "daily"]
+fn content_weathering_copper_matches_vanilla_random_draws_and_lightning_walks() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use sunrise_core::position::BlockPos;
+    use sunrise_core::random::{LegacyRandom, LevelRandom, RandomSource};
+    use sunrise_world::level::{
+        Behaviours, BlockEntityNeighbors, BlockMapValue, BlockMaps, LevelAccess, Ticks,
+    };
+
+    let base = crate::prepared_test_root::prepared_root(&[
+        sunrise_core::prepared_test_support::SERVER_INPUTS,
+        sunrise_core::prepared_test_support::WORLDGEN_INPUTS,
+        &["gameplay-facts.json"],
+    ]);
+    let scratch = std::env::temp_dir().join(format!(
+        "sunrise-mod-weathering-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = fs::remove_dir_all(&scratch);
+    let dir = scratch.join("patina");
+    let files: &[(&str, &str)] = &[
+        (
+            "sunrise-mod.toml",
+            "id = \"patina\"\nname = \"Patina\"\nversion = \"0.1.0\"\napi = \"0.2\"\nside = \"both\"\ncapabilities = [\"registries\"]\n",
+        ),
+        (
+            "data/patina/sunrise/block/box_0.json",
+            r#"{"template":"minecraft:hopper","properties":{"weathering_stage":"unaffected"}}"#,
+        ),
+        (
+            "data/patina/sunrise/block/box_1.json",
+            r#"{"template":"minecraft:hopper","properties":{"weathering_stage":"exposed"}}"#,
+        ),
+        (
+            "data/patina/sunrise/block/box_2.json",
+            r#"{"template":"minecraft:hopper","properties":{"weathering_stage":"weathered"}}"#,
+        ),
+        (
+            "data/patina/sunrise/block/box_3.json",
+            r#"{"template":"minecraft:hopper","properties":{"weathering_stage":"oxidized"}}"#,
+        ),
+        (
+            "data/patina/sunrise/block/waxed_box_1.json",
+            r#"{"template":"minecraft:hopper","properties":{"weathering_stage":"exposed","random_ticks":false}}"#,
+        ),
+        (
+            "data/patina/sunrise/block/plain.json",
+            r#"{"template":"minecraft:hopper"}"#,
+        ),
+    ];
+    for (name, text) in files {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let package = sunrise_mod_package::Package::read(&dir).unwrap();
+    let mods = [ContentMod {
+        id: "patina".into(),
+        content: sunrise_mod_package::content::Content::read(&dir, &package.manifest).unwrap(),
+        jars: Vec::new(),
+    }];
+    let out = scratch.join("out");
+    let root = test_fixtures::resource_root_fixture(&base, &scratch, &mods, &out).unwrap();
+    let (registry, _) = sunrise_world::registry::BlockRegistry::from_facts_json_with_flags(
+        fs::File::open(root.join("facts.json")).unwrap(),
+    )
+    .unwrap();
+    let b = Behaviours::load(&registry, &root).unwrap();
+
+    let state = |name: &str| registry.default_state(name).unwrap();
+    let box_stages = [
+        state("patina:box_0"),
+        state("patina:box_1"),
+        state("patina:box_2"),
+        state("patina:box_3"),
+    ];
+    let waxed_box = state("patina:waxed_box_1");
+    let plain = state("patina:plain");
+    let air = state("minecraft:air");
+    let vanilla = [
+        state("minecraft:copper_block"),
+        state("minecraft:exposed_copper"),
+        state("minecraft:weathered_copper"),
+        state("minecraft:oxidized_copper"),
+    ];
+
+    // Weathering ages and default random_ticks match WeatheringCopperFullBlock.
+    for (stage, &s) in box_stages.iter().enumerate() {
+        assert_eq!(b.weathering_age(s), Some(stage as u8));
+        assert_eq!(
+            b.is_randomly_ticking(s),
+            stage < 3,
+            "stage {stage} random_ticks"
+        );
+    }
+    // The waxed block is exposed weathering copper that does not tick.
+    assert_eq!(b.weathering_age(waxed_box), Some(1));
+    assert!(!b.is_randomly_ticking(waxed_box));
+    assert_eq!(b.weathering_age(plain), None);
+
+    let rank = |name: &str| {
+        b.table
+            .block_by_name(name)
+            .map_or(u32::MAX, |id| u32::from(id.0))
+    };
+    b.set_block_maps(Some(Arc::new(BlockMaps::from_values(
+        [
+            (
+                "patina:box_0",
+                BlockMapValue::Oxidizable {
+                    next_oxidation_stage: "patina:box_1".into(),
+                    generate_block_transform: true,
+                },
+            ),
+            (
+                "patina:box_1",
+                BlockMapValue::Oxidizable {
+                    next_oxidation_stage: "patina:box_2".into(),
+                    generate_block_transform: true,
+                },
+            ),
+            (
+                "patina:box_2",
+                BlockMapValue::Oxidizable {
+                    next_oxidation_stage: "patina:box_3".into(),
+                    generate_block_transform: true,
+                },
+            ),
+            (
+                "patina:box_1",
+                BlockMapValue::Waxable {
+                    waxed: "patina:waxed_box_1".into(),
+                    generate_block_transform: true,
+                },
+            ),
+        ],
+        rank,
+    ))));
+
+    struct MiniLevel {
+        air: BlockStateId,
+        blocks: HashMap<BlockPos, BlockStateId>,
+        rng: LevelRandom,
+    }
+    impl BlockEntityNeighbors for MiniLevel {}
+    impl LevelAccess for MiniLevel {
+        fn block_state(&self, pos: BlockPos) -> BlockStateId {
+            self.blocks.get(&pos).copied().unwrap_or(self.air)
+        }
+        fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
+            Some(self.blocks.insert(pos, state).unwrap_or(self.air))
+        }
+        fn is_loaded(&self, _: BlockPos) -> bool {
+            true
+        }
+        fn random(&mut self) -> &mut LevelRandom {
+            &mut self.rng
+        }
+        fn game_time(&self) -> i64 {
+            0
+        }
+    }
+
+    let center = BlockPos::new(8, 64, 8);
+    let neighbor = BlockPos::new(9, 64, 8);
+
+    // Identical random draws and ageing outcomes with vanilla and content copper mixed in
+    // both directions (content next to vanilla, and vanilla next to content).
+    let other_neighbor = BlockPos::new(7, 64, 8);
+    let run_tick_between =
+        |target: BlockStateId, beside: BlockStateId, other: BlockStateId, seed: i64| {
+            let mut level = MiniLevel {
+                air,
+                blocks: HashMap::from([
+                    (center, target),
+                    (neighbor, beside),
+                    (other_neighbor, other),
+                ]),
+                rng: LevelRandom::for_level(LegacyRandom::new(seed)),
+            };
+            let mut ticks = Ticks::new(0);
+            b.random_tick_state(&mut level, &mut ticks, center, target);
+            let aged = level.block_state(center) != target;
+            let next_draw = level.rng.next_long();
+            (aged, level.block_state(center), next_draw)
+        };
+    let run_tick = |target: BlockStateId, beside: BlockStateId, seed: i64| {
+        run_tick_between(target, beside, air, seed)
+    };
+
+    let mut content_aged_count = 0usize;
+    let mut vanilla_aged_count = 0usize;
+    for i in 1..=200u64 {
+        let seed = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) as i64;
+        // Older neighbor accelerates both directions with identical RNG draws.
+        let (v_aged, _, v_rng) = run_tick(vanilla[1], vanilla[3], seed);
+        let (c_aged, c_after, c_rng) = run_tick(box_stages[1], vanilla[3], seed);
+        let (vc_aged, vc_after, vc_rng) = run_tick(vanilla[1], box_stages[3], seed);
+        assert_eq!(
+            (c_aged, c_rng),
+            (v_aged, v_rng),
+            "content->vanilla seed {seed}"
+        );
+        assert_eq!(
+            (vc_aged, vc_rng),
+            (v_aged, v_rng),
+            "vanilla->content seed {seed}"
+        );
+        if c_aged {
+            assert_eq!(c_after, box_stages[2]);
+            content_aged_count += 1;
+        }
+        if vc_aged {
+            assert_eq!(vc_after, vanilla[2]);
+            vanilla_aged_count += 1;
+        }
+
+        // Younger neighbor aborts ageing in both directions after the first RNG draw.
+        let (v_y_aged, _, v_y_rng) = run_tick(vanilla[1], vanilla[0], seed);
+        let (c_y_aged, _, c_y_rng) = run_tick(box_stages[1], vanilla[0], seed);
+        let (vc_y_aged, _, vc_y_rng) = run_tick(vanilla[1], box_stages[0], seed);
+        assert!(!v_y_aged && !c_y_aged && !vc_y_aged);
+        assert_eq!(
+            c_y_rng, v_y_rng,
+            "younger abort content->vanilla seed {seed}"
+        );
+        assert_eq!(
+            vc_y_rng, v_y_rng,
+            "younger abort vanilla->content seed {seed}"
+        );
+    }
+    assert!(content_aged_count > 0 && vanilla_aged_count > 0);
+
+    // The waxed block counts as an exposed neighbor, as vanilla's exposed copper does: it
+    // blocks an older block, and beside a same-stage block it speeds up a younger one.
+    // It never ages itself.
+    let (mut alone_old, mut beside_waxed_young, mut without_waxed_young) = (0, 0, 0);
+    for i in 1..=4000u64 {
+        let seed = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) as i64;
+        let (blocked, _, blocked_rng) = run_tick(vanilla[2], waxed_box, seed);
+        let (v_blocked, _, v_blocked_rng) = run_tick(vanilla[2], vanilla[1], seed);
+        assert!(!blocked && !v_blocked, "younger waxed neighbor seed {seed}");
+        assert_eq!(blocked_rng, v_blocked_rng, "blocked draws seed {seed}");
+        alone_old += usize::from(run_tick(vanilla[2], air, seed).0);
+
+        let (fast, _, fast_rng) = run_tick_between(vanilla[0], vanilla[0], waxed_box, seed);
+        let (v_fast, _, v_fast_rng) = run_tick_between(vanilla[0], vanilla[0], vanilla[1], seed);
+        assert_eq!(
+            (fast, fast_rng),
+            (v_fast, v_fast_rng),
+            "older waxed neighbor seed {seed}"
+        );
+        beside_waxed_young += usize::from(fast);
+        without_waxed_young += usize::from(run_tick(vanilla[0], vanilla[0], seed).0);
+
+        let (waxed_aged, _, _) = run_tick(waxed_box, vanilla[3], seed);
+        assert!(!waxed_aged, "waxed block ages seed {seed}");
+    }
+    assert!(alone_old > 0, "the blocked block ages on its own");
+    assert!(beside_waxed_young > without_waxed_young);
+
+    // Lightning strike on every unwaxed stage resets struck block to box_0 and walks neighbors.
+    for (stage, &struck_state) in box_stages.iter().enumerate() {
+        let mut level = MiniLevel {
+            air,
+            blocks: HashMap::new(),
+            rng: LevelRandom::for_level(LegacyRandom::new(42 + stage as i64)),
+        };
+        level.blocks.insert(center, struck_state);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        continue;
+                    }
+                    let pos = center.offset(dx, dy, dz);
+                    level.blocks.insert(
+                        pos,
+                        if (dx + dy + dz) % 2 == 0 {
+                            box_stages[3]
+                        } else {
+                            vanilla[3]
+                        },
+                    );
+                }
+            }
+        }
+        let mut ticks = Ticks::new(0);
+        b.lightning_clear_copper(&mut level, &mut ticks, center);
+        assert_eq!(
+            level.block_state(center),
+            box_stages[0],
+            "unwaxed stage {stage} struck block goes to stage 0"
+        );
+        let cleaned = level
+            .blocks
+            .iter()
+            .filter(|&(&pos, &s)| pos != center && s != box_stages[3] && s != vanilla[3])
+            .count();
+        assert!(cleaned > 0, "unwaxed stage {stage} starts cleaning walks");
+    }
+
+    // Lightning strike on the waxed block leaves it as it is and starts the walks.
+    let mut level = MiniLevel {
+        air,
+        blocks: HashMap::new(),
+        rng: LevelRandom::for_level(LegacyRandom::new(99)),
+    };
+    level.blocks.insert(center, waxed_box);
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            for dz in -1..=1 {
+                if dx == 0 && dy == 0 && dz == 0 {
+                    continue;
+                }
+                let pos = center.offset(dx, dy, dz);
+                level.blocks.insert(
+                    pos,
+                    if (dx + dy + dz) % 2 == 0 {
+                        box_stages[3]
+                    } else {
+                        vanilla[3]
+                    },
+                );
+            }
+        }
+    }
+    let mut ticks = Ticks::new(0);
+    b.lightning_clear_copper(&mut level, &mut ticks, center);
+    assert_eq!(level.block_state(center), waxed_box);
+    let cleaned = level
+        .blocks
+        .iter()
+        .filter(|&(&pos, &s)| pos != center && s != box_stages[3] && s != vanilla[3])
+        .count();
+    assert!(cleaned > 0, "the waxed block starts cleaning walks");
+
+    // Striking a non-weathering, non-waxed content block cleans nothing and draws no RNG.
+    let mut level = MiniLevel {
+        air,
+        blocks: HashMap::from([(center, plain), (neighbor, box_stages[3])]),
+        rng: LevelRandom::for_level(LegacyRandom::new(7)),
+    };
+    let expected_rng = LevelRandom::for_level(LegacyRandom::new(7)).next_long();
+    let mut ticks = Ticks::new(0);
+    b.lightning_clear_copper(&mut level, &mut ticks, center);
+    assert_eq!(level.block_state(center), plain);
+    assert_eq!(level.block_state(neighbor), box_stages[3]);
+    assert_eq!(level.rng.next_long(), expected_rng);
+
+    let _ = fs::remove_dir_all(&scratch);
+}

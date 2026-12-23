@@ -193,7 +193,9 @@ files on every server data load, merged as your own maps are, and each load repl
   map, then vanilla's table. Burn odds are clamped to 300, as a hook's answer is.
 - `neoforge:oxidizables` (`next_oxidation_stage`): the stage a random tick weathers a block to, its
   properties kept. A mapped block weathers only where the game's weathering already ticks it
-  (vanilla's copper blocks), so naming another block does not make it age by itself.
+  (vanilla's copper blocks, and content blocks that declare
+  [`weathering_stage`](../content-mods.md#blocks)), so naming another block does not make it age by
+  itself.
 - `neoforge:waxables` (`waxed`): the twin honeycomb waxes a block to, for the player's honeycomb
   and the dispenser's, its properties kept.
 

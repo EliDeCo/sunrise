@@ -1,7 +1,7 @@
 //! Load-time content declarations. These are drafts: the game admits a namespace atomically
 //! using the same checks as content JSON files. Registry-dependent validity is not promised
 //! by these records; no engine state is written by constructing or editing them.
-use crate::ArmPose;
+use crate::{ArmPose, WeatheringAge};
 use std::collections::BTreeMap;
 
 /// A fence gate's sound override, resolved once when content loads.
@@ -125,6 +125,11 @@ pub struct BlockProperties {
     /// template. Templates that already inherit `VegetationBlock` keep their rules.
     /// Otherwise the default support is `minecraft:supports_vegetation`.
     pub vegetation: bool,
+    /// Weathering copper oxidation stage (`WeatheringCopper.WeatherState`): marks the
+    /// block as `WeatheringCopper` at that stage so it participates in copper oxidation
+    /// walks and lightning cleaning, and enables random ticks for stages before
+    /// `Oxidized` unless `random_ticks` is set explicitly.
+    pub weathering_stage: Option<WeatheringAge>,
 }
 
 /// A data rule describing when a block's culled face is skipped (`skip_rendering`) or hides an
