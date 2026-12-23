@@ -49,7 +49,7 @@ impl ClientGame<'_> {
     }
 
     /// Runs `run` with `predict_set_inventory_slot` open for a client item use
-    /// (`Item.use` in the air, `Item.releaseUsing`, `Item.finishUsingItem`),
+    /// (`Item.use` in the air, `Item.releaseUsing`, `Item.finishUsingItem`, `on_stop_using`),
     /// keeping creative sync quiet for predicted slot writes.
     pub fn with_item_slot_prediction<T>(
         &mut self,
@@ -60,7 +60,7 @@ impl ClientGame<'_> {
             .client
             .remote
             .as_mut()
-            .and_then(|r| r.item_slot_prediction.replace(0));
+            .is_some_and(|r| std::mem::replace(&mut r.item_slot_prediction, true));
         let before = self.creative_stacks(lp);
         let result = run(self, lp);
         self.remote_synced_since(lp, &before);
@@ -70,23 +70,13 @@ impl ClientGame<'_> {
         result
     }
 
-    pub(in crate::game) fn item_slot_prediction_wrote(&self, slot: usize) -> bool {
-        slot < 64
-            && self
-                .client
-                .remote
-                .as_ref()
-                .and_then(|r| r.item_slot_prediction)
-                .is_some_and(|mask| (mask & (1u64 << slot)) != 0)
-    }
-
     fn slot_prediction_open(&self) -> bool {
         self.use_prediction().is_some()
             || self
                 .client
                 .remote
                 .as_ref()
-                .is_some_and(|r| r.item_slot_prediction.is_some())
+                .is_some_and(|r| r.item_slot_prediction)
     }
 
     /// The open use's request will get no ack: a mod canceled its send.
@@ -214,16 +204,14 @@ impl ClientGame<'_> {
         if !self.client_set_inventory_slot(lp, slot, stack) {
             return false;
         }
-        if let Some(remote) = self.client.remote.as_mut() {
-            if let Some(open) = remote.use_prediction.as_mut() {
-                open.wrote_main |= main;
-                open.wrote_off |= inventory_slot(slot) == Some(Slot::Offhand);
-            }
-            if let Some(mask) = remote.item_slot_prediction.as_mut()
-                && slot < 64
-            {
-                *mask |= 1u64 << slot;
-            }
+        if let Some(open) = self
+            .client
+            .remote
+            .as_mut()
+            .and_then(|r| r.use_prediction.as_mut())
+        {
+            open.wrote_main |= main;
+            open.wrote_off |= inventory_slot(slot) == Some(Slot::Offhand);
         }
         true
     }

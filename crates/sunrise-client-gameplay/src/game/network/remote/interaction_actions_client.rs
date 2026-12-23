@@ -712,6 +712,7 @@ impl crate::game::ClientGame<'_> {
                 lp.common.pl.selected
             };
             let held = self.common.stack_in(&lp.common, active_slot).cloned();
+            let held_present = held.is_some();
             let same_item = held.as_ref().is_some_and(|held| {
                 began
                     .as_ref()
@@ -739,12 +740,14 @@ impl crate::game::ClientGame<'_> {
                         );
                     });
                 });
-            } else if let Some(began) = began {
+            } else if let Some(began) = began.filter(|_| active_slot != slot || held_present) {
                 let time_left = sunrise_gameplay_common::game::item_use_common::ticks_left(
                     lp.common.pl.use_duration,
                     ticks,
                 );
-                self.stopped_using(lp, &began, Some(self.own_entity_id(lp)), hand, time_left);
+                self.with_item_slot_prediction(lp, |g, lp| {
+                    g.stopped_using(lp, &began, Some(g.own_entity_id(lp)), hand, time_left);
+                });
             }
         }
     }

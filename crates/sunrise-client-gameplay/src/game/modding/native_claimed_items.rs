@@ -304,13 +304,15 @@ impl crate::game::ClientGame<'_> {
             });
         }
         if mod_index_on(active.mod_index) {
-            self.call_client_item_use(lp, active.mod_id, "on_stop_using", |host| {
-                active.behavior.on_stop_using(
-                    host,
-                    &active.stack,
-                    active.slot as u32,
-                    active.ticks,
-                );
+            self.with_item_slot_prediction(lp, |g, lp| {
+                g.call_client_item_use(lp, active.mod_id, "on_stop_using", |host| {
+                    active.behavior.on_stop_using(
+                        host,
+                        &active.stack,
+                        active.slot as u32,
+                        active.ticks,
+                    );
+                });
             });
         }
         true

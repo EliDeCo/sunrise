@@ -40,7 +40,9 @@ impl crate::game::ClientGame<'_> {
                 began.filter(|_| self.common.stack_in(&lp.common, hand_slot).is_some())
             {
                 let time_left = ticks_left(lp.common.pl.use_duration, ticks);
-                self.stopped_using(lp, &began, Some(self.own_entity_id(lp)), hand, time_left);
+                self.with_item_slot_prediction(lp, |g, lp| {
+                    g.stopped_using(lp, &began, Some(g.own_entity_id(lp)), hand, time_left);
+                });
             }
             return;
         };
@@ -144,8 +146,11 @@ impl crate::game::ClientGame<'_> {
             if let Some(handled) = g.client_item_interaction(lp, hand, &held) {
                 return Some(handled);
             }
-            // Refresh `held` if a mod predicted a component or stack edit on the hand.
-            if let Some(updated) = g.with_hand(lp, hand, |g, lp| g.held(&lp.common).cloned()) {
+            // Refresh `held` if a mod predicted a component or stack edit on the same item kind.
+            if let Some(updated) = g
+                .with_hand(lp, hand, |g, lp| g.held(&lp.common).cloned())
+                .filter(|updated| updated.item == held.item)
+            {
                 held = updated;
             }
             // a mod's item used over time starts here too, as the server starts it.

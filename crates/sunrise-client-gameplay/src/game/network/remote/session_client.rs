@@ -1257,7 +1257,7 @@ impl crate::game::ClientGame<'_> {
             group_count: init.group_count,
             predictions: HashMap::new(),
             use_prediction: None,
-            item_slot_prediction: None,
+            item_slot_prediction: false,
             abandoned_uses: Vec::new(),
             menu: ClientMenu::default(),
             ticked_before_player: std::collections::HashSet::new(),

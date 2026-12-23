@@ -90,6 +90,7 @@ mod item_use_slot_prediction_tests {
     struct ToolPredictMod {
         releases: Arc<AtomicU32>,
         finishes: Arc<AtomicU32>,
+        stops: Arc<AtomicU32>,
     }
 
     #[mod_api::__subscriptions]
@@ -119,6 +120,17 @@ mod item_use_slot_prediction_tests {
             };
             self.finishes.fetch_add(1, Ordering::SeqCst);
             let slot = if event.hand == Hand::Off { 40 } else { 0 };
+            // Survival count-1 consumable cases:
+            if mod_api::__private::item_key_id(event.stack.item()) == Some("minecraft:apple") {
+                // Case 1: write the exact same used-up stack back while leaving event.result alone.
+                assert!(host.predict_set_inventory_slot(slot, Some(event.stack.clone())));
+                // Case 2: if tagged with override_result=1, also replace event.result.
+                if custom_int_api(event.stack, "override_result") == Some(1) {
+                    *event.result =
+                        Some(ItemStack::new("minecraft:stick", 1).try_into_api().unwrap());
+                }
+                return;
+            }
             let done = tagged_stack(TOOL_ITEM, 1, "finished", 1)
                 .try_into_api()
                 .unwrap();
@@ -213,6 +225,19 @@ mod item_use_slot_prediction_tests {
                 assert!(host.predict_set_inventory_slot(6, Some(returned)));
             }
             event.used = true;
+        }
+
+        fn on_stop_using(&self, host: HostSide<'_>, event: &mut mod_api::OnStopUsingEvent<'_>) {
+            let HostSide::Client(host) = host else {
+                return;
+            };
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            if custom_int_api(event.stack, "clear_on_stop") == Some(1) {
+                let cleared = tagged_stack(TOOL_ITEM, 1, "working", 0)
+                    .try_into_api()
+                    .unwrap();
+                assert!(host.predict_set_inventory_slot(0, Some(cleared)));
+            }
         }
     }
 
@@ -398,6 +423,28 @@ mod item_use_slot_prediction_tests {
                 }
                 assert_eq!(plugin.finishes.load(Ordering::SeqCst), 2);
 
+                // 1b. Survival count-1 consumable: hook writing back the exact used-up stack
+                // survives without being cleared, while changing event.result overrides it.
+                lp.common.pl.creative = false;
+                lp.common.pl.inventory = vec![None; 36];
+                lp.common.pl.offhand = None;
+                lp.common.pl.selected = 0;
+                let apple = ItemStack::new("minecraft:apple", 1);
+                lp.common.pl.inventory[0] = Some(apple.clone());
+                lp.common.pl.using = Some((0, 32));
+                game.remote_complete_using(lp);
+                assert_eq!(lp.common.pl.inventory[0].as_ref(), Some(&apple));
+
+                let override_apple = tagged_stack("minecraft:apple", 1, "override_result", 1);
+                lp.common.pl.inventory[0] = Some(override_apple);
+                lp.common.pl.using = Some((0, 32));
+                game.remote_complete_using(lp);
+                assert_eq!(
+                    lp.common.pl.inventory[0].as_ref().map(|s| &*s.item),
+                    Some("minecraft:stick")
+                );
+                lp.common.pl.creative = true;
+
                 // 2. Release while inventory is full updates held stack without corrupting other slots.
                 lp.common.pl.inventory = (0..36)
                     .map(|_| Some(ItemStack::new("minecraft:cobblestone", 64)))
@@ -438,34 +485,64 @@ mod item_use_slot_prediction_tests {
             "cut_layout::game::remote::interaction_event_tests::use_item_hand_tests::item_use_slot_prediction_tests::hotbar_switch_while_using_stops_without_running_release_using",
             &plugin,
             |game, lp| {
-                // Case A: hotbar switch followed by remote_tick_using clears use without release_using.
+                // Case A: hotbar switch followed by remote_tick_using clears use without
+                // release_using, while on_stop_using can still predict-clear slot 0.
                 lp.common.pl.inventory = vec![None; 36];
                 lp.common.pl.offhand = None;
                 lp.common.pl.selected = 0;
                 lp.common.pl.using = None;
-                lp.common.pl.inventory[0] = Some(ItemStack::new(TOOL_ITEM, 1));
+                lp.common.pl.inventory[0] = Some(tagged_stack(TOOL_ITEM, 1, "clear_on_stop", 1));
                 lp.common.pl.inventory[1] = Some(ItemStack::new("minecraft:apple", 1));
 
                 assert!(game.remote_use_item(lp, Hand::Main));
                 assert!(lp.common.pl.using.is_some());
+                assert_eq!(
+                    custom_int(lp.common.pl.inventory[0].as_ref(), "working"),
+                    Some(1)
+                );
                 lp.common.pl.selected = 1;
                 game.remote_tick_using(lp);
                 assert!(lp.common.pl.using.is_none());
+                assert_eq!(
+                    custom_int(lp.common.pl.inventory[0].as_ref(), "working"),
+                    Some(0)
+                );
+                assert_eq!(plugin.stops.load(Ordering::SeqCst), 1);
                 game.release_remote_use(lp);
                 assert_eq!(plugin.releases.load(Ordering::SeqCst), 0);
                 assert!(lp.common.pl.inventory[6].is_none());
 
                 // Case B: hotbar switch followed immediately by release_remote_use on the same tick
-                // still does NOT run release_using (matching Java LivingEntity.releaseUsingItem).
+                // still does NOT run release_using (matching Java LivingEntity.releaseUsingItem),
+                // and runs on_stop_using with slot prediction open.
                 lp.common.pl.selected = 0;
-                lp.common.pl.inventory[0] = Some(ItemStack::new(TOOL_ITEM, 1));
+                lp.common.pl.inventory[0] = Some(tagged_stack(TOOL_ITEM, 1, "clear_on_stop", 1));
                 assert!(game.remote_use_item(lp, Hand::Main));
                 assert!(lp.common.pl.using.is_some());
+                assert_eq!(
+                    custom_int(lp.common.pl.inventory[0].as_ref(), "working"),
+                    Some(1)
+                );
                 lp.common.pl.selected = 1;
                 game.release_remote_use(lp);
                 assert!(lp.common.pl.using.is_none());
+                assert_eq!(
+                    custom_int(lp.common.pl.inventory[0].as_ref(), "working"),
+                    Some(0)
+                );
+                assert_eq!(plugin.stops.load(Ordering::SeqCst), 2);
                 assert_eq!(plugin.releases.load(Ordering::SeqCst), 0);
                 assert!(lp.common.pl.inventory[6].is_none());
+
+                // Case C: emptied active hand is not a stop (no release_using and no on_stop_using).
+                lp.common.pl.selected = 0;
+                lp.common.pl.inventory[0] = Some(tagged_stack(TOOL_ITEM, 1, "clear_on_stop", 1));
+                assert!(game.remote_use_item(lp, Hand::Main));
+                lp.common.pl.inventory[0] = None;
+                game.release_remote_use(lp);
+                assert!(lp.common.pl.using.is_none());
+                assert_eq!(plugin.stops.load(Ordering::SeqCst), 2);
+                assert_eq!(plugin.releases.load(Ordering::SeqCst), 0);
             },
         );
     }
