@@ -2779,6 +2779,30 @@ fn end_gateway_exit_requires_spawnable_bounds() {
     );
 }
 
+/// `BlockPos.CODEC`: three numbers in any list or array (`NbtOps.getIntStream`), each `intValue`.
+#[test]
+fn end_gateway_exit_reads_any_list_of_three_numbers() {
+    for (exit, read) in [
+        ("[I;0,64,0]", Some([0, 64, 0])),
+        ("[0,64,0]", Some([0, 64, 0])),
+        ("[B;-1b,64b,0b]", Some([-1, 64, 0])),
+        ("[L;4294967296L,64L,-1L]", Some([0, 64, -1])),
+        ("[0.9d,64.5d,-0.9d]", Some([0, 64, 0])),
+        ("[3.0e10f,64f,-3.0e10f]", None),
+        ("[0,64]", None),
+        ("[0,64,0,1]", Some([0, 64, 0])),
+        ("[I;0,64,0,1]", Some([0, 64, 0])),
+        (r#"["0","64","0"]"#, None),
+    ] {
+        let text = format!(r#"{{id:"minecraft:end_gateway",x:702,y:100,z:0,exit_portal:{exit}}}"#);
+        let tag = sunrise_core::nbt::parse_snbt(&text).unwrap().0;
+        assert_eq!(decode_end_gateway(&tag).exit_portal, read, "{exit}");
+        let saved = crate::block_entity_nbt::canonical(&tag).expect("gateway NBT");
+        let int_array = read.map(|p| Tag::IntArray(p.to_vec()));
+        assert_eq!(saved.get("exit_portal"), int_array.as_ref(), "{exit}");
+    }
+}
+
 #[test]
 fn skull_block_entity_keeps_its_profile() {
     // A placed `player_head` as vanilla saves it: the owning player's

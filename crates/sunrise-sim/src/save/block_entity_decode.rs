@@ -98,6 +98,54 @@ pub fn overlay_block_entity_source(
         block_entity_encode::mod_items_path(block),
     )
 }
+/// The chunk save over an overlaid block entity: only the fields vanilla saves, as it saves them.
+pub fn admit_saved_fields(saved: &mut Tag, items: &crate::items::Items, live_items: Option<Tag>) {
+    let stack = |tag: &Tag| {
+        crate::block_entity_nbt::stack(tag)
+            .and_then(|tag| item_from_nbt(&tag))
+            .map(|stack| item_to_nbt(&stack, items))
+    };
+    let Some(mut canonical) =
+        crate::block_entity_nbt::canonical_with_stack(saved, &stack, live_items)
+    else {
+        return;
+    };
+    if let Tag::Compound(map) = &mut *saved
+        && canonical.keys().all(|key| map.contains_key(key))
+    {
+        map.retain(|key, value| {
+            if let Some(admitted) = canonical.remove(key) {
+                *value = admitted;
+                true
+            } else {
+                false
+            }
+        });
+    } else {
+        *saved = Tag::Compound(canonical);
+    }
+}
+/// An overlaid block entity's view: a vanilla type keeps what vanilla saves in a fresh
+/// `Compound` without chunk-only `keepPacked` (preserving Java `HashMap` bucket order),
+/// while a declared mod type keeps its own payload.
+pub fn admit_viewed_fields(view: &mut Tag, items: &crate::items::Items) {
+    let id = crate::block_entity_nbt::id(view);
+    if !id.is_some_and(|id| crate::block_entity_types::declared(&id)) {
+        let stack = |tag: &Tag| {
+            crate::block_entity_nbt::stack(tag)
+                .and_then(|tag| item_from_nbt(&tag))
+                .map(|stack| item_to_nbt(&stack, items))
+        };
+        if let Some(canonical) = crate::block_entity_nbt::viewed_with_stack(view, &stack) {
+            *view = Tag::Compound(canonical);
+            return;
+        }
+    }
+    // `keepPacked` is chunk-only, for mod types and any unrecognized fallback.
+    if let Tag::Compound(fields) = view {
+        fields.remove(&"keepPacked".into());
+    }
+}
 /// `block_entity_nbt::overlay`, then a container that now holds items loses its
 /// loot table (vanilla clears it when the loot is generated into the container).
 pub(super) fn merge_block_entity(

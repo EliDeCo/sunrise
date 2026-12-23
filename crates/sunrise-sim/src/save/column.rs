@@ -474,30 +474,7 @@ pub(super) fn encode_full(
             // fresh field order, including the common metadata tail.
             let live_items = (chest && pending.is_some() && e.slots().iter().any(Option::is_some))
                 .then(|| encode_items(e.slots(), items));
-            if let Some(mut canonical) = crate::block_entity_nbt::canonical_with_stack(
-                &saved,
-                &|tag| {
-                    crate::block_entity_nbt::stack(tag)
-                        .and_then(|tag| item_from_nbt(&tag))
-                        .map(|stack| item_to_nbt(&stack, items))
-                },
-                live_items,
-            ) {
-                if let Tag::Compound(map) = &mut saved
-                    && canonical.keys().all(|key| map.contains_key(key))
-                {
-                    map.retain(|key, value| {
-                        if let Some(admitted) = canonical.remove(key) {
-                            *value = admitted;
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                } else {
-                    saved = Tag::Compound(canonical);
-                }
-            }
+            admit_saved_fields(&mut saved, items, live_items);
             if let Some(limit) = stored.and_then(|tag| tag.get("sunrise:stack_limit"))
                 && let Tag::Compound(map) = &mut saved
             {
