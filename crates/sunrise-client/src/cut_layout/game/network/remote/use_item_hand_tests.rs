@@ -671,8 +671,7 @@ mod item_use_slot_prediction_tests {
                         }),
                     )
                     .unwrap();
-                    let net_mid =
-                        game.to_network(&Some(ItemStack::new("minecraft:redstone", 5)));
+                    let net_mid = game.to_network(&Some(ItemStack::new("minecraft:redstone", 5)));
                     game.handle_packet(
                         lp,
                         Clientbound::ContainerSetSlot(ContainerSetSlot {
