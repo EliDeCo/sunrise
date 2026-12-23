@@ -1,6 +1,7 @@
 //! The known packs of configuration: which of the server's packs the client names, and the
 //! registry entries it then fills from its own copy of them.
 use std::path::Path;
+use sunrise_game_data::identifier::valid_resource_segment;
 use sunrise_protocol::packets::configuration as cfg;
 
 /// `KnownPacksManager.trySelectingPacks`: the packs of the server's list the
@@ -13,21 +14,6 @@ pub(super) fn select_known_packs(offered: Vec<cfg::KnownPack>) -> Vec<cfg::Known
         .into_iter()
         .filter(|p| p.namespace == namespace && p.id == id && p.version == version)
         .collect()
-}
-
-fn valid_resource_segment(s: &str, allow_slash: bool) -> bool {
-    !s.is_empty()
-        && !s.starts_with('/')
-        && !s.ends_with('/')
-        && !s.contains("//")
-        && s.split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
-        && s.bytes().all(|b| {
-            b.is_ascii_lowercase()
-                || b.is_ascii_digit()
-                || matches!(b, b'_' | b'-' | b'.')
-                || (allow_slash && b == b'/')
-        })
 }
 
 /// `RegistryDataCollector`: an entry of a pack both sides know comes without

@@ -7,6 +7,7 @@ use mod_api::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use sunrise_game_data::identifier::valid_resource_segment;
 use sunrise_gameplay_common::game::native_datapack_values::{
     DatapackValuesSide, DatapackVanillaValues, GameDatapackValues, VanillaValueTableBuilder,
     datapack_active_world_entities_unobstructed, datapack_cell_and_blocker,
@@ -15,21 +16,6 @@ use sunrise_gameplay_common::game::tables::GameItems as _;
 use sunrise_level::world::World;
 use sunrise_world::worldgen::placement::PlacementQueryError;
 use sunrise_world::worldgen::state_provider::StateProviderCatalog;
-
-fn valid_resource_segment(s: &str, allow_slash: bool) -> bool {
-    !s.is_empty()
-        && !s.starts_with('/')
-        && !s.ends_with('/')
-        && !s.contains("//")
-        && s.split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
-        && s.bytes().all(|b| {
-            b.is_ascii_lowercase()
-                || b.is_ascii_digit()
-                || matches!(b, b'_' | b'-' | b'.')
-                || (allow_slash && b == b'/')
-        })
-}
 
 fn read_builtin_state_provider(
     resources: &std::path::Path,

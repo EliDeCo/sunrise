@@ -23,6 +23,22 @@ pub fn parse_identifier_parts(raw: &str) -> Option<(&str, &str)> {
     (ns_ok && path_ok).then_some((ns, path))
 }
 
+/// A namespace or path (`allow_slash`) safe to join onto a directory.
+pub fn valid_resource_segment(s: &str, allow_slash: bool) -> bool {
+    !s.is_empty()
+        && !s.starts_with('/')
+        && !s.ends_with('/')
+        && !s.contains("//")
+        && s.split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'_' | b'-' | b'.')
+                || (allow_slash && b == b'/')
+        })
+}
+
 /// `Identifier.CODEC` parsing an entity id: lowercase namespace and path
 /// characters, `minecraft` when the namespace is left out.
 pub fn normalize_id(s: &str) -> Option<String> {
