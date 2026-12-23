@@ -932,11 +932,23 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         entity: &mut BlockEntity,
         tag: &Tag,
     ) {
-        if let BlockEntity::Sign(sign) = entity {
-            self.with_level(lp, |_, level, _| {
-                level.apply_sign_defaults_for_missing_sides(state, sign, tag);
-            });
+        if !matches!(entity, BlockEntity::Sign(_)) {
+            return;
         }
+        if self
+            .pack
+            .assets
+            .registry
+            .state(state)
+            .is_none_or(|placed| placed.name.starts_with("minecraft:"))
+        {
+            return;
+        }
+        let front_missing =
+            !sunrise_game_data::block_entity_nbt::sign_side_readable(tag.get("front_text"));
+        let back_missing =
+            !sunrise_game_data::block_entity_nbt::sign_side_readable(tag.get("back_text"));
+        self.apply_sign_default_sides(lp, state, entity, front_missing, back_missing);
     }
     /// Fill the requested missing/unreadable sides of a content sign from its declared
     /// `sign_text_color`/`sign_text_glow` and `sign_default_text` hook.
@@ -948,6 +960,26 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         front_missing: bool,
         back_missing: bool,
     ) {
+        if !front_missing && !back_missing {
+            return;
+        }
+        if !matches!(entity, BlockEntity::Sign(_)) {
+            return;
+        }
+        let Some(placed) = self.pack.assets.registry.state(state) else {
+            return;
+        };
+        if placed.name.starts_with("minecraft:") {
+            return;
+        }
+        if self.res.facts().sign_text(&placed.name).is_none()
+            && !crate::game::api_values::block_state::block_listens(
+                mod_api::HookId::SignDefaultText,
+                state,
+            )
+        {
+            return;
+        }
         if let BlockEntity::Sign(sign) = entity {
             self.with_level(lp, |_, level, _| {
                 level.apply_sign_default_sides(state, sign, front_missing, back_missing);

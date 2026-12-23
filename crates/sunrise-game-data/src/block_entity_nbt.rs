@@ -460,8 +460,8 @@ fn empty_sign_side() -> Tag {
         ("has_glowing_text", boolean(false)),
     ])
 }
-/// Whether `tag` decodes as a `SignText` under `SignText.DIRECT_CODEC`: `messages` is a list
-/// with at least four valid text components (`ListCodec` partial + `Util.fixedSize(4)`).
+/// Whether `tag` decodes as a `SignText` under `SignText.CODEC` (`listOf(4, 4)`): `messages`
+/// is a list with at least four valid text components.
 pub fn sign_side_readable(tag: Option<&Tag>) -> bool {
     match tag.and_then(|t| t.get("messages")) {
         Some(Tag::List(list)) => list.iter().filter_map(component).take(4).count() == 4,

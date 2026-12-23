@@ -542,14 +542,17 @@ fn apply_sign_side_default(
         .iter()
         .position(|(name, _)| *name == answer.color)
     else {
+        const MAX_WARNED: usize = 64;
         static WARNED: std::sync::OnceLock<
-            std::sync::Mutex<sunrise_core::fast_hash::FxHashSet<(String, &'static str, String)>>,
+            std::sync::Mutex<sunrise_core::fast_hash::FxHashSet<(String, &'static str)>>,
         > = std::sync::OnceLock::new();
-        let should_warn = WARNED
-            .get_or_init(|| std::sync::Mutex::new(Default::default()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((block.to_owned(), side_name, answer.color.clone()));
+        let should_warn = {
+            let mut warned = WARNED
+                .get_or_init(|| std::sync::Mutex::new(Default::default()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            warned.len() < MAX_WARNED && warned.insert((block.to_owned(), side_name))
+        };
         if should_warn {
             log::warn!(
                 "sign_default_text on {block} ({side_name}): unknown dye colour {:?}, keeping declared side",

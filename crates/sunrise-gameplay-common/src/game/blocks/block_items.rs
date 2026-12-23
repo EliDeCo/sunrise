@@ -523,7 +523,17 @@ pub trait BlockItemsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                     return !sunrise_game_data::block_entity_nbt::sign_side_readable(Some(comp));
                 }
                 bed.and_then(|d| d.get(nbt_key)).is_some_and(|side| {
-                    !sunrise_game_data::block_entity_nbt::sign_side_readable(Some(side))
+                    let merged = match (saved.get(nbt_key), side) {
+                        (Some(Tag::Compound(base)), Tag::Compound(patch)) => {
+                            let mut merged = base.clone();
+                            sunrise_game_data::nbt_path::merge_compound(&mut merged, patch);
+                            Some(Tag::Compound(merged))
+                        }
+                        _ => None,
+                    };
+                    !sunrise_game_data::block_entity_nbt::sign_side_readable(
+                        merged.as_ref().or(Some(side)),
+                    )
                 })
             };
             let front_missing = side_missing("front_text", "minecraft:sign_text_front");

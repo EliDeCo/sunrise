@@ -268,7 +268,7 @@ fn a_mod_chooses_a_new_content_signs_text() {
                     std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
                 );
                 assert!(game.run_command(lp, "forceload add 0 0 15 15"));
-                assert!(game.run_command(lp, "fill 2 63 2 10 63 2 stone"));
+                assert!(game.run_command(lp, "fill 2 63 2 13 63 2 stone"));
                 assert!(game.run_command(
                     lp,
                     r#"setblock 2 64 2 sign_text:plain{front_text:{messages:["Cmd","","",""]}}"#,
@@ -411,6 +411,191 @@ fn a_mod_chooses_a_new_content_signs_text() {
                     )),
                     ((15, false, line(&[])), (13, false, line(&["Kept"])))
                 );
+
+                // Partial `block_entity_data` (e.g. `front_text:{color:"red"}` without `messages`)
+                // merges over the placed sign's existing side into a readable side and must NOT be
+                // discarded as unreadable.
+                let mut partial_red_bed = sunrise_items::items::ItemStack::new(PLAIN, 1);
+                partial_red_bed.data_mut().set_other(
+                    "minecraft:block_entity_data",
+                    Some(sunrise_core::nbt::Tag::compound([
+                        (
+                            "id",
+                            sunrise_core::nbt::Tag::String("minecraft:sign".into()),
+                        ),
+                        (
+                            "front_text",
+                            sunrise_core::nbt::Tag::compound([(
+                                "color",
+                                sunrise_core::nbt::Tag::String("red".into()),
+                            )]),
+                        ),
+                    ])),
+                );
+                assert!(game.run_command(lp, "setblock 11 64 2 sign_text:plain"));
+                assert_eq!(
+                    game.apply_placed_item_common(lp, [11, 64, 2], &partial_red_bed, true),
+                    Some(true)
+                );
+                assert_eq!(
+                    text(&sign_of(
+                        lp.common.lv.world.block_entities.get(&(11, 64, 2)).cloned()
+                    )),
+                    ((14, true, line(&[])), (3, true, line(&[])))
+                );
+
+                let mut partial_blue_board = sunrise_items::items::ItemStack::new(BOARD, 1);
+                partial_blue_board.data_mut().set_other(
+                    "minecraft:block_entity_data",
+                    Some(sunrise_core::nbt::Tag::compound([
+                        (
+                            "id",
+                            sunrise_core::nbt::Tag::String("minecraft:sign".into()),
+                        ),
+                        (
+                            "front_text",
+                            sunrise_core::nbt::Tag::compound([(
+                                "color",
+                                sunrise_core::nbt::Tag::String("blue".into()),
+                            )]),
+                        ),
+                    ])),
+                );
+                assert!(game.run_command(lp, "setblock 12 64 2 sign_text:board"));
+                assert_eq!(
+                    game.apply_placed_item_common(lp, [12, 64, 2], &partial_blue_board, true),
+                    Some(true)
+                );
+                assert_eq!(
+                    text(&sign_of(
+                        lp.common.lv.world.block_entities.get(&(12, 64, 2)).cloned()
+                    )),
+                    (
+                        (11, true, line(&["Welcome", "to", "Ruby"])),
+                        (0, false, line(&["Back"]))
+                    )
+                );
+
+                let mut vanilla_partial_red =
+                    sunrise_items::items::ItemStack::new("minecraft:oak_sign", 1);
+                vanilla_partial_red.data_mut().set_other(
+                    "minecraft:block_entity_data",
+                    Some(sunrise_core::nbt::Tag::compound([
+                        (
+                            "id",
+                            sunrise_core::nbt::Tag::String("minecraft:sign".into()),
+                        ),
+                        (
+                            "front_text",
+                            sunrise_core::nbt::Tag::compound([(
+                                "color",
+                                sunrise_core::nbt::Tag::String("red".into()),
+                            )]),
+                        ),
+                    ])),
+                );
+                assert!(game.run_command(lp, "setblock 13 64 2 minecraft:oak_sign"));
+                assert_eq!(
+                    game.apply_placed_item_common(lp, [13, 64, 2], &vanilla_partial_red, true),
+                    Some(true)
+                );
+                assert_eq!(
+                    text(&sign_of(
+                        lp.common.lv.world.block_entities.get(&(13, 64, 2)).cloned()
+                    )),
+                    ((14, false, line(&[])), (15, false, line(&[])))
+                );
+
+                // Chunk decode -> encode -> decode round-trip with unreadable sides:
+                // an opting-in content sign must keep its declared default across re-save instead
+                // of reverting to black/unlit from a stale unreadable source, while vanilla signs
+                // stay untouched on SignText.EMPTY.
+                let mut raw_chunk = sunrise_level::chunk::Chunk::empty(1, 0);
+                raw_chunk.set(1, 64, 1, plain.0);
+                raw_chunk.set(2, 64, 1, vanilla.0);
+                let mut chunk_tag = sunrise_sim::save::encode(
+                    &raw_chunk,
+                    registry,
+                    game.res.biomes(),
+                    &Default::default(),
+                );
+                let unreadable_sign = |x: i32| {
+                    sunrise_core::nbt::Tag::compound([
+                        (
+                            "id",
+                            sunrise_core::nbt::Tag::String("minecraft:sign".into()),
+                        ),
+                        ("x", sunrise_core::nbt::Tag::Int(x)),
+                        ("y", sunrise_core::nbt::Tag::Int(64)),
+                        ("z", sunrise_core::nbt::Tag::Int(1)),
+                        (
+                            "front_text",
+                            sunrise_core::nbt::Tag::compound([(
+                                "messages",
+                                sunrise_core::nbt::Tag::List(vec![
+                                    sunrise_core::nbt::Tag::String("a".into()),
+                                    sunrise_core::nbt::Tag::String("b".into()),
+                                ]),
+                            )]),
+                        ),
+                        (
+                            "back_text",
+                            sunrise_core::nbt::Tag::compound([(
+                                "color",
+                                sunrise_core::nbt::Tag::String("red".into()),
+                            )]),
+                        ),
+                    ])
+                };
+                if let sunrise_core::nbt::Tag::Compound(root) = &mut chunk_tag.tag {
+                    root.insert(
+                        "block_entities".into(),
+                        sunrise_core::nbt::Tag::List(vec![
+                            unreadable_sign(17),
+                            unreadable_sign(18),
+                        ]),
+                    );
+                }
+                let loaded_once =
+                    sunrise_sim::save::decode(&chunk_tag, registry, game.res.biomes()).unwrap();
+                let find_sign = |chunk: &sunrise_level::chunk::Chunk, pos: (i32, i32, i32)| {
+                    chunk
+                        .block_entities
+                        .iter()
+                        .find(|(p, _)| *p == pos)
+                        .map(|(_, e)| sign_of(Some(e.clone())))
+                        .unwrap()
+                };
+                assert_eq!(text(&find_sign(&loaded_once, (17, 64, 1))), declared);
+                assert_eq!(
+                    text(&find_sign(&loaded_once, (18, 64, 1))),
+                    ((15, false, line(&["a", "b"])), (14, false, line(&[])))
+                );
+                let sources = &loaded_once.saved.as_ref().unwrap().block_entity_sources;
+                let plain_source = sources
+                    .iter()
+                    .find(|(p, _)| *p == (17, 64, 1))
+                    .map(|(_, t)| t)
+                    .unwrap();
+                assert!(plain_source.get("front_text").is_none());
+                assert!(plain_source.get("back_text").is_none());
+                let vanilla_source = sources
+                    .iter()
+                    .find(|(p, _)| *p == (18, 64, 1))
+                    .map(|(_, t)| t)
+                    .unwrap();
+                assert!(vanilla_source.get("front_text").is_some());
+                assert!(vanilla_source.get("back_text").is_some());
+                let resaved = sunrise_sim::save::encode(
+                    &loaded_once,
+                    registry,
+                    game.res.biomes(),
+                    &Default::default(),
+                );
+                let loaded_twice =
+                    sunrise_sim::save::decode(&resaved, registry, game.res.biomes()).unwrap();
+                assert_eq!(text(&find_sign(&loaded_twice, (17, 64, 1))), declared);
+                assert_eq!(text(&find_sign(&loaded_twice, (18, 64, 1))), black);
             });
         });
     });

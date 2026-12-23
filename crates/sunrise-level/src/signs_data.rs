@@ -248,8 +248,8 @@ impl SignData {
     }
 
     /// Decode a content sign that declares custom default text: any side that is missing or fails
-    /// `SignText.DIRECT_CODEC` (`block_entity_nbt::sign_side_readable`) takes `default` instead
-    /// of black unlit text, while readable sides keep their loaded text untouched.
+    /// `SignText.CODEC` (`listOf(4, 4)`, checked by `block_entity_nbt::sign_side_readable`) takes
+    /// `default` instead of black unlit text, while readable sides keep their loaded text untouched.
     pub fn decode_with_default(&mut self, tag: &Tag, default: SignText) {
         let side = |t: Option<&Tag>| -> SignText {
             if !sunrise_game_data::block_entity_nbt::sign_side_readable(t) {
