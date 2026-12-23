@@ -544,8 +544,8 @@ signs `template_hanging_sign_rot_0` to `_rot_3`, `template_attached_hanging_sign
 wall form a loot table of its own, or name it `<x>_wall_sign` so that it drops what `<x>_sign`'s table does.
 
 `sign_text_color` (a `DyeColor` name such as `"white"` or `"light_blue"`, black when unset) and `sign_text_glow`
-(`true` or `false`) are the text a new sign starts with, as `SignBlockEntity.createDefaultSignText` gives it, for a
-dark board whose black text would not read. They apply to the front and back text of a sign when it is placed, and
+(`true` or `false`) are the text a new sign starts with (replacing vanilla `SignBlockEntity`'s default `SignText.EMPTY`)
+for a dark board whose black text would not read. They apply to the front and back text of a sign when it is placed, and
 dye and glow ink work on it as usual; a saved sign keeps any readable loaded side, while missing or unreadable sides
 fall back to the declared text. A sign and its `wall_block` declare the same values, so a sign does not change colour
 when it is hung on a wall.

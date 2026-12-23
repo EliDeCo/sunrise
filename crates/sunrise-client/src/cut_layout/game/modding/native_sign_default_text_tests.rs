@@ -509,7 +509,8 @@ fn a_mod_chooses_a_new_content_signs_text() {
                 // Chunk decode -> encode -> decode round-trip with unreadable sides:
                 // an opting-in content sign must keep its declared default across re-save instead
                 // of reverting to black/unlit from a stale unreadable source, while vanilla signs
-                // stay untouched on SignText.EMPTY.
+                // keep their untouched `SignData::decode` on first load and canonicalize to
+                // `SignText.EMPTY` on re-save.
                 let mut raw_chunk = sunrise_level::chunk::Chunk::empty(1, 0);
                 raw_chunk.set(1, 64, 1, plain.0);
                 raw_chunk.set(2, 64, 1, vanilla.0);

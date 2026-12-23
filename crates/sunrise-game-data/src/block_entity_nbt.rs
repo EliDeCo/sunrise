@@ -470,11 +470,10 @@ pub fn sign_side_readable(tag: Option<&Tag>) -> bool {
 }
 /// The loaded `SignText` of one side, or the empty text.
 pub fn sign_side(tag: Option<&Tag>) -> Tag {
-    // `SignText.DIRECT_CODEC`: `messages` is a component list (an entry that
-    // fails is dropped, `ListCodec`'s partial result) cut to 4 lines by
-    // `Util.fixedSize`. Fewer than 4 valid lines fail the side, and
-    // `SignBlockEntity.loadAdditional` then loads an empty one; more keep the
-    // first 4 with the side's colour and glow.
+    // `SignText.CODEC` (`listOf(4, 4)`): `messages` is a component list (an entry
+    // that fails is dropped, `ListCodec`'s partial result) of 4 lines. Fewer than
+    // 4 valid lines fail the side, and `SignBlockEntity.loadAdditional` then loads
+    // an empty one; more keep the first 4 with the side's colour and glow.
     let lines: Option<Vec<Tag>> = match tag.and_then(|t| t.get("messages")) {
         Some(Tag::List(list)) => {
             let lines: Vec<Tag> = list.iter().filter_map(component).take(4).collect();
