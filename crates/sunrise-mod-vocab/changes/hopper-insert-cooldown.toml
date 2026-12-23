@@ -1,0 +1,8 @@
+ids = [
+    "method:ResourceHandler::insert_at_from_hopper",
+    "method:ResourceHandler::insert_at_in_range_from_hopper",
+    "method:ResourceHandler::insert_from_hopper",
+    "method:ItemStorage::insert_from_hopper",
+]
+why = "A mod hopper pushing into an empty vanilla hopper could not pass its last `tickedGameTime`, so the target always got an 8-tick transfer cooldown instead of vanilla's 7-or-8-tick rule (`HopperBlockEntity.tryMoveInItem`). Adding defaulted hopper-source insert methods on `ResourceHandler` and `ItemStorage` lets a mod hopper pass its last tick time while preserving existing handlers unchanged."
+migrate = "Nothing to change; a mod hopper pushing into `ITEMS` or `STORAGE` can call `insert_from_hopper` / `insert_at_from_hopper` with its last ticked game time. A `ResourceHandler` that wraps another one should forward `insert_from_hopper`, `insert_at_from_hopper` and `insert_at_in_range_from_hopper` the way it forwards `insert`, `insert_at` and `insert_at_in_range`; until it does, a vanilla hopper behind it gets the ordinary 8-tick cooldown."

@@ -806,6 +806,7 @@ pub mod tests {
             slot: usize,
             resource: &ItemResource,
             amount: u32,
+            _: Option<i64>,
             tx: &TransactionContext,
         ) -> Result<Option<ItemStack>, crate::StackWriteError> {
             self.journal.assert_current(tx);
@@ -1634,7 +1635,7 @@ pub mod tests {
         let inspected = shelf_.transaction(|host, tx| {
             let remainder = backend_mut_of(host)
                 .unwrap()
-                .container_insert(on(SHELF, None), 1, &resource, 128, tx)
+                .container_insert(on(SHELF, None), 1, &resource, 128, None, tx)
                 .unwrap()
                 .unwrap();
             assert_eq!(remainder.count(), 127);

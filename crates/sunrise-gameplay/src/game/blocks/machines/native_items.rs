@@ -345,6 +345,7 @@ impl crate::game::ServerGame<'_> {
         slot: usize,
         resource: &ItemStack,
         amount: u32,
+        hopper_ticked: Option<i64>,
         tx: &TransactionContext,
     ) -> Option<ItemStack> {
         let refused = || {
@@ -357,7 +358,7 @@ impl crate::game::ServerGame<'_> {
             return refused();
         }
         self.in_handle_level(lp, at.level, (), (), |game, lp| {
-            Ok(game.insert_entered(lp, at, slot, resource, amount))
+            Ok(game.insert_entered(lp, at, slot, resource, amount, hopper_ticked))
         })
         .unwrap_or_else(|()| refused())
     }
@@ -369,6 +370,7 @@ impl crate::game::ServerGame<'_> {
         slot: usize,
         resource: &ItemStack,
         amount: u32,
+        hopper_ticked: Option<i64>,
     ) -> Option<ItemStack> {
         let stack = ItemStack {
             count: amount,
@@ -394,7 +396,7 @@ impl crate::game::ServerGame<'_> {
         }
         let (rest, result) = self.move_in_item(
             lp,
-            Insertion::Capability,
+            Insertion::Capability(hopper_ticked),
             &view,
             stack,
             slot,
@@ -483,13 +485,14 @@ impl crate::game::ServerGame<'_> {
         at: BlockSide,
         resource: &ItemStack,
         amount: u64,
+        hopper_ticked: Option<i64>,
         tx: &TransactionContext,
     ) -> u64 {
         if !self.transaction_context_is_current(tx) || amount == 0 {
             return 0;
         }
         self.in_handle_level(lp, at.level, (), (), |game, lp| {
-            Ok(game.insert_kind_entered(lp, at, resource, amount))
+            Ok(game.insert_kind_entered(lp, at, resource, amount, hopper_ticked))
         })
         .unwrap_or(0)
     }
@@ -500,6 +503,7 @@ impl crate::game::ServerGame<'_> {
         at: BlockSide,
         resource: &ItemStack,
         amount: u64,
+        hopper_ticked: Option<i64>,
     ) -> u64 {
         let Some(view) = self.capability_view(lp, at) else {
             return 0;
@@ -529,8 +533,14 @@ impl crate::game::ServerGame<'_> {
                     ..resource.clone()
                 };
                 let offered = stack.count;
-                let (rest, result) =
-                    self.move_in_item(lp, Insertion::Capability, &view, stack, slot, &mut attempt);
+                let (rest, result) = self.move_in_item(
+                    lp,
+                    Insertion::Capability(hopper_ticked),
+                    &view,
+                    stack,
+                    slot,
+                    &mut attempt,
+                );
                 if result == MoveIn::Moved {
                     left -= u64::from(offered - rest.map_or(0, |stack| stack.count));
                     told = true;
@@ -863,3 +873,7 @@ mod tests {
 #[cfg(test)]
 #[path = "storage_slot_backing_tests.rs"]
 mod storage_slot_backing_tests;
+
+#[cfg(test)]
+#[path = "hopper_cooldown_tests.rs"]
+mod hopper_cooldown_tests;

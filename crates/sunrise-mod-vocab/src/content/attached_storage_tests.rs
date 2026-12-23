@@ -492,6 +492,10 @@ fn bulk_insert_skips_a_refused_attachment_and_still_visits_the_next_handler() {
         .unwrap();
     let memory = install_memory();
     let bad = AttachedStacks::new(&memory, CHUNK, usize::MAX - 1, 4, |_| true);
+    assert_eq!(
+        host.transaction(|host, tx| bad.insert_from_hopper(host, tx, &Pebble::Slate, 1, 9)),
+        Ok(0)
+    );
     let combined = resource_util::CombinedResourceHandler::new(
         &mut host,
         vec![
@@ -504,6 +508,10 @@ fn bulk_insert_skips_a_refused_attachment_and_still_visits_the_next_handler() {
             .unwrap();
     assert_eq!(
         host.transaction(|host, tx| view.insert(host, tx, &Pebble::Slate, 1)),
+        Ok(1)
+    );
+    assert_eq!(
+        host.transaction(|host, tx| view.insert_from_hopper(host, tx, &Pebble::Slate, 1, 9)),
         Ok(1)
     );
     let wrong_type = crate::parts::install_attachment_fixture(

@@ -1179,6 +1179,7 @@ impl crate::prelude::ItemsBackendMut for FakeHost {
         slot: usize,
         resource: &crate::ItemResource,
         amount: u32,
+        _hopper_ticked: Option<i64>,
         tx: &TransactionContext,
     ) -> Result<Option<ItemStack>, crate::StackWriteError> {
         if !self.journal.matches(Some(tx)) {
@@ -1213,6 +1214,7 @@ impl crate::prelude::ItemsBackendMut for FakeHost {
         at: BlockSide,
         resource: &crate::ItemResource,
         amount: u64,
+        hopper_ticked: Option<i64>,
         tx: &TransactionContext,
     ) -> u64 {
         use crate::prelude::ItemsBackend;
@@ -1235,7 +1237,7 @@ impl crate::prelude::ItemsBackendMut for FakeHost {
                 }
                 let ask = left.min(u32::MAX as u64) as u32;
                 let rest = self
-                    .container_insert(at, slot, resource, ask, tx)
+                    .container_insert(at, slot, resource, ask, hopper_ticked, tx)
                     .ok()
                     .flatten()
                     .map_or(0, |rest| rest.count());
