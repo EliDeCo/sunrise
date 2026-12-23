@@ -295,7 +295,7 @@ impl crate::game::ServerGame<'_> {
                     }
                 }
                 if placed {
-                    // `LootCommand.dropInInventory` calls `container.setChanged()`
+                    // `LootCommand.blockDistribute` calls `container.setChanged()`
                     // after `distributeToContainer` places a stack, so containers
                     // whose `setItem` omits `setChanged()` (hopper, furnace) still
                     // notify adjacent comparators on `/loot insert`.

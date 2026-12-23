@@ -279,6 +279,54 @@ fn loot_replace_kill_fills_an_accepting_slot_and_leaves_a_refusing_one() {
     });
 }
 
+fn with_prepared_game(check: impl FnOnce(&mut sunrise_gameplay::game::ServerGame<'_>)) {
+    let root = crate::prepared_test_root::prepared_root(&[]);
+    let scratch = tempfile::tempdir().unwrap();
+    let settings = Settings::default();
+    let loaded = load_resources(
+        sunrise_assets::resource_source::ResourceRoot::directory(root.clone()),
+        Vec::new(),
+        None,
+        &root,
+        &settings,
+        std::time::Instant::now(),
+        false,
+        sunrise_gameplay_common::game::execution_role::ExecutionRole::IntegratedServer,
+        &Progress::new(),
+        &mut |_, _| unreachable!(),
+    )
+    .unwrap();
+    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+    options.resources = root.clone();
+    options.game_dir = Some(scratch.path().to_path_buf());
+    options.execution_role =
+        sunrise_gameplay_common::game::execution_role::ExecutionRole::IntegratedServer;
+    let mut game = sunrise_gameplay::game::ServerGame::new(
+        &loaded.resources,
+        loaded.pack,
+        options,
+        settings.sim_settings(),
+        None,
+        crate::game::profile_resolver,
+    )
+    .unwrap();
+    game.with_turn(|game, lp| {
+        game.build_registries();
+        game.set_allow_commands(true);
+        lp.common.lv.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
+        );
+        lp.common
+            .lv
+            .block_ticks
+            .add_empty_chunk(sunrise_core::position::ChunkPos::new(0, 0))
+            .unwrap();
+        assert!(game.run_command(lp, "forceload add 0 0"));
+    });
+    check(&mut game);
+}
+
 /// `HopperBlockEntity.setItem` and `AbstractFurnaceBlockEntity.setItem` (when overwriting
 /// slot 0 with the same item & components) omit `setChanged()`, so `/item replace block`
 /// does not schedule an adjacent comparator until a later neighbor update arrives, while
@@ -292,7 +340,7 @@ fn hopper_and_furnace_item_replace_comparator_notifications_match_vanilla() {
     };
     use sunrise_gameplay_common::game::GameGameExt1 as _;
     let _publication = sunrise_sim::datapack_net::isolate_server_publication();
-    with_game(|game| {
+    with_prepared_game(|game| {
         game.with_turn(|game, lp| {
             game.reload_datapacks(lp, true, &[]).unwrap();
             let output = |lp: &sunrise_gameplay::game::server_side::ServerTurn, pos: BlockPos| {
@@ -326,7 +374,8 @@ fn hopper_and_furnace_item_replace_comparator_notifications_match_vanilla() {
 
             assert!(game.run_command(lp, "fill 2 199 3 14 199 7 minecraft:stone"));
 
-            // 1. Hopper + /item replace block: no comparator tick until a neighbor update.
+            // 1. Hopper + /item replace block: no comparator tick until a neighbor update,
+            // while still marking the chunk modified for save persistence.
             let hopper_comp = BlockPos::new(4, 200, 5);
             assert!(game.run_command(lp, "setblock 4 200 4 minecraft:hopper"));
             assert!(game.run_command(lp, "setblock 4 200 5 minecraft:comparator[facing=north]"));
@@ -334,10 +383,12 @@ fn hopper_and_furnace_item_replace_comparator_notifications_match_vanilla() {
             assert_eq!(output(lp, hopper_comp), 0);
             assert!(!scheduled(game, lp, hopper_comp));
 
+            lp.common.lv.world.modified.clear();
             assert!(game.run_command(
                 lp,
                 "item replace block 4 200 4 container.0 with minecraft:stone 64"
             ));
+            assert!(lp.common.lv.world.modified.contains(&(0, 0)));
             assert!(!scheduled(game, lp, hopper_comp));
             assert_eq!(output(lp, hopper_comp), 0);
             assert!(game.run_command(lp, "setblock 4 200 6 minecraft:stone"));
@@ -372,7 +423,8 @@ fn hopper_and_furnace_item_replace_comparator_notifications_match_vanilla() {
             tick(game, lp, chest_comp);
             assert_eq!(output(lp, chest_comp), 1);
 
-            // 4. Furnace slot 0: new item triggers comparator; same item & components does not.
+            // 4. Furnace slot 0: new item triggers comparator; same item & components does not,
+            // while still marking the chunk modified for save persistence.
             let furnace_comp = BlockPos::new(12, 200, 5);
             assert!(game.run_command(lp, "setblock 12 200 4 minecraft:furnace"));
             assert!(game.run_command(lp, "setblock 12 200 5 minecraft:comparator[facing=north]"));
@@ -387,10 +439,12 @@ fn hopper_and_furnace_item_replace_comparator_notifications_match_vanilla() {
             tick(game, lp, furnace_comp);
             assert_eq!(output(lp, furnace_comp), 1);
 
+            lp.common.lv.world.modified.clear();
             assert!(game.run_command(
                 lp,
                 "item replace block 12 200 4 container.0 with minecraft:iron_ore 64"
             ));
+            assert!(lp.common.lv.world.modified.contains(&(0, 0)));
             assert!(!scheduled(game, lp, furnace_comp));
             assert_eq!(output(lp, furnace_comp), 1);
 
