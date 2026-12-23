@@ -125,13 +125,23 @@ pub fn admit_saved_fields(saved: &mut Tag, items: &crate::items::Items, live_ite
         *saved = Tag::Compound(canonical);
     }
 }
-/// An overlaid block entity's view: a vanilla type keeps what vanilla saves, a mod's is its own.
+/// An overlaid block entity's view: a vanilla type keeps what vanilla saves in a fresh
+/// `Compound` without chunk-only `keepPacked` (preserving Java `HashMap` bucket order),
+/// while a declared mod type keeps its own payload.
 pub fn admit_viewed_fields(view: &mut Tag, items: &crate::items::Items) {
     let id = crate::block_entity_nbt::id(view);
     if !id.is_some_and(|id| crate::block_entity_types::declared(&id)) {
-        admit_saved_fields(view, items, None);
+        let stack = |tag: &Tag| {
+            crate::block_entity_nbt::stack(tag)
+                .and_then(|tag| item_from_nbt(&tag))
+                .map(|stack| item_to_nbt(&stack, items))
+        };
+        if let Some(canonical) = crate::block_entity_nbt::viewed_with_stack(view, &stack) {
+            *view = Tag::Compound(canonical);
+            return;
+        }
     }
-    // `keepPacked` is chunk-only, for either kind.
+    // `keepPacked` is chunk-only, for mod types and any unrecognized fallback.
     if let Tag::Compound(fields) = view {
         fields.remove(&"keepPacked".into());
     }

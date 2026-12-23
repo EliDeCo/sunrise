@@ -1745,6 +1745,47 @@ mod tests {
         }
     }
 
+    /// A loaded 12-key furnace's `data get` view must not insert+remove `keepPacked` (which would
+    /// grow Java's `HashMap` from 16 to 32 buckets and scramble `snbt::pretty` key order).
+    #[test]
+    fn the_full_metadata_of_a_loaded_furnace_keeps_vanillas_key_order() {
+        let items = Items::empty();
+        let disk = sunrise_core::nbt::parse_snbt(
+            r#"{id:"minecraft:furnace",x:20,y:-60,z:0,keepPacked:0b,sunrise_probe:1b,cooking_time_spent:0,cooking_total_time:0,lit_time_remaining:0,lit_total_time:0,speed_multiplier:1.0f,Items:[],RecipesUsed:{},components:{}}"#,
+        )
+        .unwrap()
+        .0;
+        let extras = ChunkExtras {
+            block_entity_sources: vec![((20, -60, 0), disk)],
+            ..Default::default()
+        };
+        let mut chunk = Chunk::empty(1, 0);
+        chunk.saved = Some(Arc::new(extras));
+        let mut world = sunrise_level::world::World::new(BlockStateId(0), 0);
+        world.chunks.insert((1, 0), Arc::new(chunk));
+        let furnace = BlockEntity::for_block("minecraft:furnace").unwrap();
+        let current = sunrise_sim::save::block_entity_encode::data_with(
+            (20, -60, 0),
+            &furnace,
+            "minecraft:furnace",
+            sunrise_sim::save::block_entity_encode::DataFields::default(),
+            &items,
+            |_| None,
+        );
+        let view = live_full_metadata(
+            &world,
+            (20, -60, 0),
+            &furnace,
+            "minecraft:furnace",
+            &items,
+            current,
+        );
+        assert_eq!(
+            sunrise_game_data::snbt::pretty(&view).plain(),
+            r#"{lit_total_time: 0, components: {}, cooking_time_spent: 0, speed_multiplier: 1.0f, x: 20, y: -60, cooking_total_time: 0, Items: [], z: 0, id: "minecraft:furnace", lit_time_remaining: 0, RecipesUsed: {}}"#,
+        );
+    }
+
     /// A mod type's view is its payload, from disk or not; a vanilla type's is filtered.
     #[test]
     #[ignore = "daily"]

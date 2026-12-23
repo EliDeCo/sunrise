@@ -55,7 +55,7 @@ CASES = [
     ('minecraft:oak_sign', 'allow_op_features', ['2b', '"x"']),
     ('minecraft:barrel', 'sunrise_probe', ['1b', '"x"']),
     ('minecraft:end_gateway', 'exit_portal', ['[0,64,0]', '[B;-1b,64b,0b]', '[L;4294967296L,64L,-1L]',
-                                              '[0.9d,64.5d,-0.9d]', '[0,64]']),
+                                              '[0.9d,64.5d,-0.9d]', '[0,64,0,1]', '[I;0,64,0,1]', '[0,64]']),
 ]
 # The other fields a block is placed with: a lectern's two-page book.
 PLACED = {

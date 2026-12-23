@@ -2790,7 +2790,8 @@ fn end_gateway_exit_reads_any_list_of_three_numbers() {
         ("[0.9d,64.5d,-0.9d]", Some([0, 64, 0])),
         ("[3.0e10f,64f,-3.0e10f]", None),
         ("[0,64]", None),
-        ("[0,64,0,1]", None),
+        ("[0,64,0,1]", Some([0, 64, 0])),
+        ("[I;0,64,0,1]", Some([0, 64, 0])),
         (r#"["0","64","0"]"#, None),
     ] {
         let text = format!(r#"{{id:"minecraft:end_gateway",x:702,y:100,z:0,exit_portal:{exit}}}"#);

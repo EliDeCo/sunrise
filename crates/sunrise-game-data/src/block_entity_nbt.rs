@@ -216,29 +216,21 @@ fn f32_tag(v: f32) -> Tag {
     Tag::Float(v.to_bits())
 }
 
-/// `Number.intValue` of a numeric tag's boxed value: a long keeps its low bits, a float truncates.
-fn int_value(tag: &Tag) -> Option<i32> {
-    Some(match tag {
-        Tag::Byte(v) => i32::from(*v),
-        Tag::Short(v) => i32::from(*v),
-        Tag::Int(v) => *v,
-        Tag::Long(v) => *v as i32,
-        Tag::Float(b) => f32::from_bits(*b) as i32,
-        Tag::Double(b) => f64::from_bits(*b) as i32,
-        _ => return None,
-    })
-}
-
-/// `TheEndGatewayBlockEntity.loadAdditional`: BlockPos.CODEC (3 numbers) and isInSpawnableBounds.
+/// `TheEndGatewayBlockEntity.loadAdditional`: `BlockPos.CODEC` (`Util.fixedSize(3)` keeps
+/// the first three numbers of a longer list/array under `TagValueInput.read`) and
+/// `Level.isInSpawnableBounds`.
 pub fn gateway_exit(tag: &Tag) -> Option<[i32; 3]> {
     let v: Vec<i32> = match tag {
         Tag::IntArray(v) => v.clone(),
         Tag::ByteArray(v) => v.iter().map(|b| i32::from(*b as i8)).collect(),
         Tag::LongArray(v) => v.iter().map(|l| *l as i32).collect(),
-        Tag::List(v) => v.iter().map(int_value).collect::<Option<_>>()?,
+        Tag::List(v) => v
+            .iter()
+            .map(sunrise_core::nbt::numeric_int)
+            .collect::<Option<_>>()?,
         _ => return None,
     };
-    let p: [i32; 3] = v.try_into().ok()?;
+    let p: [i32; 3] = v.get(..3)?.try_into().ok()?;
     ((-30_000_000..30_000_000).contains(&p[0])
         && (-20_000_000..20_000_000).contains(&p[1])
         && (-30_000_000..30_000_000).contains(&p[2]))
@@ -579,7 +571,7 @@ pub fn canonical(tag: &Tag) -> Option<Tag> {
     canonical_with_stack(tag, &stack, None).map(Tag::Compound)
 }
 
-/// Canonical block entity fields with the caller's saved-stack codec.
+/// Canonical chunk-save block entity fields with the caller's saved-stack codec.
 /// Only actual stack fields use this codec; templates and opaque metadata stay intact.
 /// A save snapshot may carry already-encoded live items alongside pending loot.
 pub fn canonical_with_stack(
@@ -587,7 +579,15 @@ pub fn canonical_with_stack(
     stack: &dyn Fn(&Tag) -> Option<Tag>,
     live_items: Option<Tag>,
 ) -> Option<Compound> {
-    saved_fields(tag, stack, live_items, Origin::Live)
+    let mut out = saved_fields(tag, stack, live_items, Origin::Live)?;
+    out.insert("keepPacked".into(), keep_packed(tag));
+    Some(out)
+}
+
+/// Full-metadata view fields (`BlockEntity.saveWithFullMetadata`), without chunk-only
+/// `keepPacked` so the fresh `Compound` preserves vanilla's `HashMap` bucket capacity/order.
+pub fn viewed_with_stack(tag: &Tag, stack: &dyn Fn(&Tag) -> Option<Tag>) -> Option<Compound> {
+    saved_fields(tag, stack, None, Origin::Live)
 }
 
 /// Where the tag [`saved_fields`] reads comes from.
@@ -614,7 +614,7 @@ fn saved_fields(
         stack,
     };
     // A mod's type: its own fields as loaded (`saveAdditional`), its component patch (empty
-    // when it has none), the position and `keepPacked`, as a block entity is saved in a chunk.
+    // when it has none), and the position; chunk callers add `keepPacked`.
     if crate::block_entity_types::declared(&id) {
         f.custom(tag);
         let mut out = f.out;
@@ -626,7 +626,6 @@ fn saved_fields(
             },
         );
         write_metadata(&mut out, &id, [x, y, z]);
-        out.insert("keepPacked".into(), keep_packed(tag));
         return Some(out);
     }
     match id.as_str() {
@@ -1010,7 +1009,6 @@ fn saved_fields(
         },
     );
     write_metadata(&mut out, &id, [x, y, z]);
-    out.insert("keepPacked".into(), keep_packed(tag));
     Some(out)
 }
 
