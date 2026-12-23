@@ -193,3 +193,17 @@ jobs:
     uses: ./.github/workflows/modding-book-generated.yml
     with:
       commit: ${{ needs.resolve.outputs.sha }}
+
+  # Refreshes the signed release index (release-index.yml), also after a failure: a half-finished job may have changed public releases.
+  release-index:
+    needs: promote
+    if: always() && needs.promote.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write  # repository_dispatch
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_PAUSED: 'false'
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=release-index -f "client_payload[allow_paused]=$ALLOW_PAUSED"

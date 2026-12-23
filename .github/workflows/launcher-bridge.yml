@@ -284,3 +284,17 @@ jobs:
             --title "Sunrise Launcher $VERSION" \
             --notes "The launcher's own release [v$VERSION](https://github.com/$LAUNCHER_REPOSITORY/releases/tag/v$VERSION), the same files, so launchers installed from this repository update to it. From then on they update from $LAUNCHER_REPOSITORY." \
             dist/sunrise-launcher-* dist/SHA256SUMS dist/SHA256SUMS.sig
+
+  # Refreshes the signed release index (release-index.yml), also after a failure: a half-finished job may have changed public releases.
+  release-index:
+    needs: [fetch, publish]
+    if: always() && needs.fetch.outputs.dry_run == 'false' && needs.publish.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write  # repository_dispatch
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_PAUSED: 'true'  # launcher releases go out during a pause
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=release-index -f "client_payload[allow_paused]=$ALLOW_PAUSED"

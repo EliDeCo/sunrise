@@ -769,3 +769,17 @@ jobs:
             text="the build failed, nothing was published: $RUN"
           fi
           gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE/comments" -f body="🤖 Nightly: $text"
+
+  # Refreshes the signed release index (release-index.yml), also after a failure: a half-finished job may have changed public releases.
+  release-index:
+    needs: [pick, publish]
+    if: always() && needs.publish.result != 'skipped' && needs.pick.outputs.publish == 'true' && inputs.kind != 'dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write  # repository_dispatch
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_PAUSED: ${{ inputs.kind == 'nightly' && inputs.force && 'true' || 'false' }}  # a forced Nightly publishes during a pause
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=release-index -f "client_payload[allow_paused]=$ALLOW_PAUSED"
