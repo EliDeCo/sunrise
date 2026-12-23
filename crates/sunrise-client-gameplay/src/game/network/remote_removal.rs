@@ -166,6 +166,7 @@ impl ClientGame<'_> {
                     r.level_uuids.remove(&old_uuid);
                 }
                 r.glowing.remove(&id);
+                r.entity_event_randoms.remove(&id);
                 r.synced_attributes.remove(&id);
             }
             self.retire_replica(lp, id);

@@ -435,6 +435,9 @@ pub struct Remote {
     /// Entities with shared flag 6 (`Entity.isCurrentlyGlowing` on a client),
     /// distinct from the saved `Entity.hasGlowingTag`.
     pub glowing: std::collections::HashSet<i32>,
+    /// Per-entity random stream (`Entity.random`) lent to client `handle_entity_event` hooks so
+    /// entity events do not advance `ClientLevel.random`.
+    pub(in crate::game) entity_event_randoms: HashMap<i32, mod_api::LegacyRandomSource>,
     /// The player's own shared flag 5 (`Entity.isInvisible`) as the server last set it.
     pub(in crate::game) own_invisible: bool,
     /// The player's own shared flag 0 (`Entity.isOnFire`) as the server last

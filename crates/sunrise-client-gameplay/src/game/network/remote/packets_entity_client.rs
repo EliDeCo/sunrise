@@ -591,7 +591,7 @@ impl crate::game::ClientGame<'_> {
         });
         // A mod thrown type's part overrides `handleEntityEvent`, as its Java class would.
         if let Some(key) = thrown
-            && self.ask_handle_entity_event(lp, key, p.event as u8)
+            && self.ask_handle_entity_event(lp, p.id, key, p.event as u8)
         {
             return Ok(());
         }
@@ -1456,19 +1456,51 @@ mod thrown_entity_event_tests {
                         };
                         game.add_entity_of_kind(lp, packet, kind);
                     }
-                    let mut send = |id, event| {
+                    let send = |game: &mut crate::game::ClientGame<'_>,
+                                lp: &mut crate::game::ClientTurn,
+                                id: i32,
+                                event: i8| {
                         crumbs.lock().unwrap().clear();
                         game.handle_packet(lp, C::EntityEvent(play::EntityEvent { id, event }))
                             .unwrap();
                         std::mem::take(&mut *crumbs.lock().unwrap())
                     };
 
-                    let scattered = send(31, 3);
+                    let level_rng_before =
+                        <(u64, Option<f64>)>::from(&*game.client.particles.0.level_random());
+                    let scattered = send(game, lp, 31, 3);
                     assert_eq!(scattered.len(), 12, "the part's crumbs replace the game's");
                     assert!(scattered.iter().all(|v| *v != [0.0; 3]));
-                    assert_eq!(send(32, 3), [[0.0; 3]; 8], "a declined event 3");
-                    assert_eq!(send(33, 3), [[0.0; 3]; 8], "a type with no part");
-                    assert!(send(31, -56).is_empty());
+                    assert_eq!(
+                        <(u64, Option<f64>)>::from(&*game.client.particles.0.level_random()),
+                        level_rng_before,
+                        "entity event random must not advance ClientLevel.random"
+                    );
+                    assert!(
+                        game.client
+                            .remote
+                            .as_ref()
+                            .unwrap()
+                            .entity_event_randoms
+                            .contains_key(&31)
+                    );
+                    assert_eq!(send(game, lp, 32, 3), [[0.0; 3]; 8], "a declined event 3");
+                    assert_eq!(send(game, lp, 33, 3), [[0.0; 3]; 8], "a type with no part");
+                    assert!(send(game, lp, 31, -56).is_empty());
+                    game.handle_packet(
+                        lp,
+                        C::RemoveEntities(play::RemoveEntities { ids: vec![31] }),
+                    )
+                    .unwrap();
+                    assert!(
+                        !game
+                            .client
+                            .remote
+                            .as_ref()
+                            .unwrap()
+                            .entity_event_randoms
+                            .contains_key(&31)
+                    );
                 });
             });
         });

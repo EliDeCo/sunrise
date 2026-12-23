@@ -6,6 +6,7 @@ impl crate::game::ClientGame<'_> {
     pub(in crate::game) fn ask_handle_entity_event(
         &mut self,
         lp: &mut crate::game::ClientTurn,
+        entity_id: i32,
         key: sunrise_sim::store::key::EntityKey,
         id: u8,
     ) -> bool {
@@ -23,20 +24,36 @@ impl crate::game::ClientGame<'_> {
             .get(key)
             .and_then(|pr| pr.drawn_item())
             .and_then(|stack| stack.try_into_api().ok());
+        // Match Java's `Entity.random` (`RandomSource.create()` per entity) rather than
+        // advancing `ClientLevel.random`.
+        let mut random = self
+            .client
+            .remote
+            .as_mut()
+            .and_then(|r| r.entity_event_randoms.remove(&entity_id))
+            .unwrap_or_else(|| {
+                let fresh = sunrise_level::random_source::entity();
+                mod_api::LegacyRandomSource::from(<(u64, Option<f64>)>::from(&fresh))
+            });
         let mut handled = false;
-        self.lend_client_level_random(|g, random| {
+        {
             let mut access = ClientPickEntityAccess {
-                at: crate::game::client_side::ClientAt { g, lp },
+                at: crate::game::client_side::ClientAt { g: self, lp },
                 subject,
             };
             native_handle_entity_event(mod_api::__private::HandleEntityEventCall {
                 subject: mod_api::EntityClientScope::new(&mut access),
                 id,
                 stack: stack.as_ref(),
-                random,
+                random: &mut random,
                 handled: &mut handled,
             });
-        });
+        }
+        if lp.common.lv.bodies.projectiles.contains(key)
+            && let Some(r) = self.client.remote.as_mut()
+        {
+            r.entity_event_randoms.insert(entity_id, random);
+        }
         handled
     }
 }
