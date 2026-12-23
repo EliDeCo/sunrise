@@ -762,6 +762,61 @@ fn level_bounds(t: &Tag) -> Result<(Option<i32>, Option<i32>), String> {
     }
     Ok((min, max))
 }
+/// `MinMaxBounds.Ints.CODEC`: `Codec.either(FULL_CODEC, Codec.INT)`.
+fn min_max_ints(t: &Tag) -> Result<(Option<i32>, Option<i32>), String> {
+    let int = |value: &Tag| {
+        int_of(value)
+            .map(|n| n as i32)
+            .ok_or_else(|| "Not a number".to_owned())
+    };
+    let Tag::Compound(_) = t else {
+        let exact = int_of(t)
+            .map(|n| n as i32)
+            .ok_or_else(|| either(not_map(t), "Not a number".into()))?;
+        return Ok((Some(exact), Some(exact)));
+    };
+    let min = t.get("min").map(int).transpose()?;
+    let max = t.get("max").map(int).transpose()?;
+    if let (Some(min), Some(max)) = (min, max)
+        && min > max
+    {
+        return Err(format!(
+            "Swapped bounds in range: Optional[{min}] is higher than Optional[{max}]"
+        ));
+    }
+    Ok((min, max))
+}
+/// `DamagePredicate`: optional `durability` (`max_damage - damage`) and `damage` `MinMaxBounds.Ints`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DamagePredicate {
+    pub durability: (Option<i32>, Option<i32>),
+    pub damage: (Option<i32>, Option<i32>),
+}
+impl DamagePredicate {
+    /// `DamagePredicate.matches`: caller ensures `minecraft:damage` is present; `max_damage` defaults to 0.
+    pub fn matches(&self, damage: i32, max_damage: i32) -> bool {
+        let in_bounds = |value: i32, (min, max): (Option<i32>, Option<i32>)| {
+            min.is_none_or(|min| value >= min) && max.is_none_or(|max| value <= max)
+        };
+        in_bounds(max_damage.wrapping_sub(damage), self.durability)
+            && in_bounds(damage, self.damage)
+    }
+}
+/// `DamagePredicate.CODEC`: `{durability?: Ints, damage?: Ints}`.
+pub fn damage_predicate(t: &Tag) -> Result<DamagePredicate, String> {
+    let Tag::Compound(_) = t else {
+        return Err(not_map(t));
+    };
+    let durability = match t.get("durability") {
+        None => (None, None),
+        Some(bounds) => min_max_ints(bounds)?,
+    };
+    let damage = match t.get("damage") {
+        None => (None, None),
+        Some(bounds) => min_max_ints(bounds)?,
+    };
+    Ok(DamagePredicate { durability, damage })
+}
 /// `HolderSetCodec` and `RegistryFixedCodec`: every tag and id must be bound.
 fn bound_enchantments(predicate: &EnchantmentPredicate, reg: &Registries) -> Result<(), String> {
     match &predicate.enchantments {
@@ -796,10 +851,7 @@ pub fn decode_predicate(id: &str, t: &Tag, reg: &Registries) -> Result<(), Strin
             .iter()
             .try_for_each(|predicate| bound_enchantments(predicate, reg)),
         "minecraft:count" => int_bounds(t),
-        "minecraft:damage" => match t {
-            Tag::Compound(_) => Ok(()),
-            _ => Err(not_map(t)),
-        },
+        "minecraft:damage" => damage_predicate(t).map(|_| ()),
         _ => Ok(()),
     }
 }
@@ -2324,5 +2376,49 @@ mod tests {
             assert!(decode_component("minecraft:glider", &value, &registry).is_err());
             assert!(decoded_component_value("minecraft:glider", &value, &registry).is_err());
         }
+    }
+
+    #[test]
+    fn damage_predicate_decodes_and_matches_durability_and_damage() {
+        use super::{Registries, damage_predicate, decode_predicate};
+        let reg = Registries::default();
+        let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+
+        let any = damage_predicate(&parse("{}")).unwrap();
+        assert!(any.matches(0, 250));
+        assert!(any.matches(4, 0));
+
+        let dur = damage_predicate(&parse("{durability:243}")).unwrap();
+        assert!(dur.matches(7, 250));
+        assert!(!dur.matches(0, 250));
+
+        let both = damage_predicate(&parse(
+            "{damage:{min:5,max:10},durability:{min:240,max:245}}",
+        ))
+        .unwrap();
+        assert!(both.matches(7, 250));
+        assert!(!both.matches(7, 100));
+        assert!(!both.matches(4, 250));
+
+        let neg = damage_predicate(&parse("{durability:-3}")).unwrap();
+        assert!(neg.matches(3, 0));
+        assert!(!neg.matches(0, 0));
+
+        assert_eq!(
+            decode_predicate(
+                "minecraft:damage",
+                &parse("{durability:{min:10,max:5}}"),
+                &reg
+            ),
+            Err("Swapped bounds in range: Optional[10] is higher than Optional[5]".into())
+        );
+        assert_eq!(
+            decode_predicate("minecraft:damage", &parse(r#"{durability:"bad"}"#), &reg),
+            Err(r#"Failed to parse either. First: Not a map: "bad"; Second: Not a number"#.into())
+        );
+        assert_eq!(
+            decode_predicate("minecraft:damage", &parse("5"), &reg),
+            Err("Not a map: 5".into())
+        );
     }
 }
