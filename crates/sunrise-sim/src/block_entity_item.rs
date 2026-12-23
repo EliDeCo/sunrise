@@ -634,8 +634,12 @@ fn place_with_inner(
             Part::Same(key, component) => {
                 let declared = mapped.iter().any(|(k, c)| k == key && c == component);
                 read.push(component);
-                // A sign item that carries no text leaves the block's own: a content
-                // sign's declared colour and glow (`createDefaultSignText`).
+                // `SignBlockEntity.applyImplicitComponents` runs after
+                // `TypedEntityData.loadInto` and sets each side from its component
+                // (`SignText.EMPTY` on vanilla signs when absent). A sign item with no
+                // sign text component keeps the freshly placed sign's initial text
+                // (`saved`: `SignText.EMPTY` on vanilla signs, declared colour/glow on
+                // content signs), never text from `block_entity_data`.
                 let keeps_text = !declared
                     && SIGN_TEXT.contains(&component)
                     && !components.contains_key(&JavaString::from(component))
@@ -643,6 +647,8 @@ fn place_with_inner(
                         .contains_key(&JavaString::from(format!("!{component}").as_str()));
                 if !keeps_text {
                     set(key, get(component), declared);
+                } else if custom_data_loaded {
+                    set(key, saved.get(key).cloned(), false);
                 }
             }
             Part::Items(size) => {
@@ -1370,5 +1376,82 @@ mod tests {
         );
         let placed = place(&declared, &pick(&written), false);
         assert_eq!(color(&placed), Some(Tag::String("red".into())));
+    }
+
+    /// `SignBlockEntity.applyImplicitComponents` runs after `TypedEntityData.loadInto` and
+    /// sets both sides from `minecraft:sign_text_front`/`minecraft:sign_text_back` (defaulting
+    /// absent components to `SignText.EMPTY` on vanilla signs, or the sign's initial declared
+    /// text on content signs). Text inside `minecraft:block_entity_data` does not survive
+    /// placement for either a creative operator or a survival player.
+    #[test]
+    fn a_sign_items_block_entity_data_does_not_survive_implicit_sign_components() {
+        let fresh = saved("{id:\"minecraft:sign\",x:0,y:0,z:0}");
+        let fresh_hanging = saved("{id:\"minecraft:hanging_sign\",x:0,y:0,z:0}");
+        let bed_cases = [
+            // Front only
+            r#"{"minecraft:block_entity_data":{id:"minecraft:sign",front_text:{messages:["Front","","",""],color:"red"}}}"#,
+            // Back only
+            r#"{"minecraft:block_entity_data":{id:"minecraft:sign",back_text:{messages:["Back","","",""],color:"blue"}}}"#,
+            // Both sides
+            r#"{"minecraft:block_entity_data":{id:"minecraft:sign",front_text:{messages:["F","","",""],color:"green"},back_text:{messages:["B","","",""],color:"yellow"}}}"#,
+            // Partial front_text with only a colour
+            r#"{"minecraft:block_entity_data":{id:"minecraft:sign",front_text:{color:"red"}}}"#,
+        ];
+        for game_master in [false, true] {
+            for case in bed_cases {
+                let placed = place(&fresh, &patch(case), game_master);
+                assert_eq!(placed, fresh, "game_master={game_master} case={case}");
+            }
+
+            // Hanging sign matches regular sign.
+            let hanging_bed = patch(
+                r#"{"minecraft:block_entity_data":{id:"minecraft:hanging_sign",front_text:{messages:["Hang","","",""],color:"red"},back_text:{messages:["Back","","",""]}}}"#,
+            );
+            assert_eq!(
+                place(&fresh_hanging, &hanging_bed, game_master),
+                fresh_hanging,
+                "hanging game_master={game_master}"
+            );
+
+            // Component + block_entity_data together: the component wins for its side and the
+            // absent component side resets to SignText.EMPTY instead of keeping block_entity_data.
+            let front_comp_and_bed = patch(
+                r#"{"minecraft:sign_text_front":{messages:["CompF","","",""],color:"lime"},"minecraft:block_entity_data":{id:"minecraft:sign",front_text:{messages:["BedF","","",""],color:"red"},back_text:{messages:["BedB","","",""],color:"blue"}}}"#,
+            );
+            let expected_front = saved(
+                r#"{id:"minecraft:sign",x:0,y:0,z:0,front_text:{messages:["CompF","","",""],color:"lime"}}"#,
+            );
+            assert_eq!(
+                place(&fresh, &front_comp_and_bed, game_master),
+                expected_front,
+                "front comp+bed game_master={game_master}"
+            );
+
+            let back_comp_and_bed = patch(
+                r#"{"minecraft:sign_text_back":{messages:["CompB","","",""],color:"cyan"},"minecraft:block_entity_data":{id:"minecraft:sign",front_text:{messages:["BedF","","",""],color:"red"}}}"#,
+            );
+            let expected_back = saved(
+                r#"{id:"minecraft:sign",x:0,y:0,z:0,back_text:{messages:["CompB","","",""],color:"cyan"}}"#,
+            );
+            assert_eq!(
+                place(&fresh, &back_comp_and_bed, game_master),
+                expected_back,
+                "back comp+bed game_master={game_master}"
+            );
+
+            // Content sign with declared text also discards block_entity_data sides and keeps
+            // its initial declared text when no sign text components are carried.
+            let declared = saved(
+                r#"{id:"minecraft:sign",x:0,y:0,z:0,front_text:{messages:["","","",""],color:"light_blue",has_glowing_text:1b},back_text:{messages:["","","",""],color:"light_blue",has_glowing_text:1b}}"#,
+            );
+            let declared_bed = patch(
+                r#"{"minecraft:block_entity_data":{id:"minecraft:sign",front_text:{color:"red"},back_text:{messages:["BedB","","",""]}}}"#,
+            );
+            assert_eq!(
+                place(&declared, &declared_bed, game_master),
+                declared,
+                "declared content sign game_master={game_master}"
+            );
+        }
     }
 }
