@@ -139,12 +139,23 @@ impl crate::game::ClientGame<'_> {
         if lp.common.pl.cooldowns.is_on_cooldown(&group) {
             return false;
         }
-        if let Some(handled) = self.client_item_interaction(lp, hand, &held) {
+        let mut held = held;
+        let handled = self.with_item_slot_prediction(lp, |g, lp| {
+            if let Some(handled) = g.client_item_interaction(lp, hand, &held) {
+                return Some(handled);
+            }
+            // Refresh `held` if a mod predicted a component or stack edit on the hand.
+            if let Some(updated) = g.with_hand(lp, hand, |g, lp| g.held(&lp.common).cloned()) {
+                held = updated;
+            }
+            // a mod's item used over time starts here too, as the server starts it.
+            if g.with_hand(lp, hand, |g, lp| g.start_mod_use(lp, &held)) {
+                return Some(true);
+            }
+            None
+        });
+        if let Some(handled) = handled {
             return handled;
-        }
-        // a mod's item used over time starts here too, as the server starts it.
-        if self.with_hand(lp, hand, |g, lp| g.start_mod_use(lp, &held)) {
-            return true;
         }
         // Item.use: Equippable.swapWithEquipmentSlot runs on this client too, so
         // the armor slot and the hand change at once (the server confirms).

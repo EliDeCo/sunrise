@@ -308,6 +308,9 @@ pub struct Remote {
     pub(in crate::game) predictions: HashMap<[i32; 3], Prediction>,
     /// The use this client is predicting now, if one is open.
     pub(in crate::game) use_prediction: Option<UsePrediction>,
+    /// Bitmask of inventory slots written while predicting a client item use
+    /// (`Item.use` in the air, `Item.releaseUsing`, `Item.finishUsingItem`).
+    pub(in crate::game) item_slot_prediction: Option<u64>,
     /// The uses whose held request a mod dropped; the next input turn settles them.
     pub(in crate::game) abandoned_uses: Vec<i32>,
     /// The entities the level held when its `LocalPlayer` was added

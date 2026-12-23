@@ -45,16 +45,20 @@ impl crate::game::ClientGame<'_> {
         info: &ItemInfo,
     ) {
         self.client_apply_use_cooldown(lp, stack);
-        let mut result = self.finish_result(lp, stack, info);
+        let initial_result = self.finish_result(lp, stack, info);
+        let mut result = initial_result.clone();
         let hand = hand_of(Some((slot, 0))).unwrap_or(self.common.hand);
-        self.native_living_entity_use_item_finish(
-            lp,
-            stack,
-            Some(self.own_entity_id(lp)),
-            hand,
-            0,
-            &mut result,
-        );
+        let wrote_slot = self.with_item_slot_prediction(lp, |g, lp| {
+            g.native_living_entity_use_item_finish(
+                lp,
+                stack,
+                Some(g.own_entity_id(lp)),
+                hand,
+                0,
+                &mut result,
+            );
+            g.item_slot_prediction_wrote(slot)
+        });
         let before = self.creative_stacks(lp);
         'write: {
             if !lp.common.pl.creative && stack.count == 1 && self.consumable(stack).is_some() {
@@ -66,10 +70,14 @@ impl crate::game::ClientGame<'_> {
                 *self.common.stack_in_mut(&mut lp.common, slot) = None;
                 self.player_item_destroyed(lp, stack, Some(hand));
             }
-            *self.common.stack_in_mut(&mut lp.common, slot) = result.filter(|s| s.count > 0);
+            if !wrote_slot || result != initial_result {
+                *self.common.stack_in_mut(&mut lp.common, slot) = result.filter(|s| s.count > 0);
+            }
             self.remote_synced_since(lp, &before);
         }
-        self.stopped_using(lp, stack, Some(self.own_entity_id(lp)), hand, 0);
+        self.with_item_slot_prediction(lp, |g, lp| {
+            g.stopped_using(lp, stack, Some(g.own_entity_id(lp)), hand, 0);
+        });
     }
     /// Client-side `UseCooldown.apply`: updates local cooldowns until server sync confirms or clears.
     pub(in crate::game) fn client_apply_use_cooldown(

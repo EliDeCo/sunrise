@@ -238,8 +238,10 @@ impl crate::game::ClientGame<'_> {
             slot,
             ticks: 0,
         });
-        self.call_client_item_use(lp, mod_id, "use_item", |host| {
-            behavior.use_item(host, &initial, slot as u32);
+        self.with_item_slot_prediction(lp, |g, lp| {
+            g.call_client_item_use(lp, mod_id, "use_item", |host| {
+                behavior.use_item(host, &initial, slot as u32);
+            });
         });
         true
     }
@@ -290,13 +292,15 @@ impl crate::game::ClientGame<'_> {
             && mod_index_on(active.mod_index)
             && self.client_item_use_valid(lp, &active)
         {
-            self.call_client_item_use(lp, active.mod_id, "release_using", |host| {
-                active.behavior.release_using(
-                    host,
-                    &active.stack,
-                    active.slot as u32,
-                    active.ticks,
-                );
+            self.with_item_slot_prediction(lp, |g, lp| {
+                g.call_client_item_use(lp, active.mod_id, "release_using", |host| {
+                    active.behavior.release_using(
+                        host,
+                        &active.stack,
+                        active.slot as u32,
+                        active.ticks,
+                    );
+                });
             });
         }
         if mod_index_on(active.mod_index) {

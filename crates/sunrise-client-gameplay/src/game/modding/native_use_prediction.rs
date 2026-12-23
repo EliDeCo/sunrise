@@ -48,6 +48,47 @@ impl ClientGame<'_> {
         self.client.remote.as_ref()?.use_prediction
     }
 
+    /// Runs `run` with `predict_set_inventory_slot` open for a client item use
+    /// (`Item.use` in the air, `Item.releaseUsing`, `Item.finishUsingItem`),
+    /// keeping creative sync quiet for predicted slot writes.
+    pub fn with_item_slot_prediction<T>(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        run: impl FnOnce(&mut Self, &mut crate::game::ClientTurn) -> T,
+    ) -> T {
+        let outer = self
+            .client
+            .remote
+            .as_mut()
+            .and_then(|r| r.item_slot_prediction.replace(0));
+        let before = self.creative_stacks(lp);
+        let result = run(self, lp);
+        self.remote_synced_since(lp, &before);
+        if let Some(remote) = self.client.remote.as_mut() {
+            remote.item_slot_prediction = outer;
+        }
+        result
+    }
+
+    pub(in crate::game) fn item_slot_prediction_wrote(&self, slot: usize) -> bool {
+        slot < 64
+            && self
+                .client
+                .remote
+                .as_ref()
+                .and_then(|r| r.item_slot_prediction)
+                .is_some_and(|mask| (mask & (1u64 << slot)) != 0)
+    }
+
+    fn slot_prediction_open(&self) -> bool {
+        self.use_prediction().is_some()
+            || self
+                .client
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.item_slot_prediction.is_some())
+    }
+
     /// The open use's request will get no ack: a mod canceled its send.
     pub(in crate::game) fn mark_use_dropped(&mut self) {
         if let Some(open) = self
@@ -157,14 +198,15 @@ impl ClientGame<'_> {
         true
     }
 
-    /// `Inventory.setItem` while predicting: the slot keeps the write until the server's slot sync.
+    /// `Inventory.setItem` while predicting a block use or client item use (`use`,
+    /// `release_using`, `finish`): the slot keeps the write until the server's slot sync.
     pub fn predict_set_inventory_slot(
         &mut self,
         lp: &mut crate::game::ClientTurn,
         slot: u32,
         stack: Option<ItemStack>,
     ) -> bool {
-        if self.use_prediction().is_none() || client_slot_stack(lp, slot).is_none() {
+        if !self.slot_prediction_open() || client_slot_stack(lp, slot).is_none() {
             return false;
         }
         let stack = stack.filter(|s| s.count > 0);
@@ -172,14 +214,16 @@ impl ClientGame<'_> {
         if !self.client_set_inventory_slot(lp, slot, stack) {
             return false;
         }
-        if let Some(open) = self
-            .client
-            .remote
-            .as_mut()
-            .and_then(|r| r.use_prediction.as_mut())
-        {
-            open.wrote_main |= main;
-            open.wrote_off |= inventory_slot(slot) == Some(Slot::Offhand);
+        if let Some(remote) = self.client.remote.as_mut() {
+            if let Some(open) = remote.use_prediction.as_mut() {
+                open.wrote_main |= main;
+                open.wrote_off |= inventory_slot(slot) == Some(Slot::Offhand);
+            }
+            if let Some(mask) = remote.item_slot_prediction.as_mut()
+                && slot < 64
+            {
+                *mask |= 1u64 << slot;
+            }
         }
         true
     }
