@@ -56,6 +56,32 @@ fn item_tests_read_prototype_components_under_the_patch() {
         if !game.run_command(lp, "execute if items block 4 200 4 container.3 iron_sword[damage=0]") {
             failed.push("default damage=0".into());
         }
+        // `DamagePredicate`: `damage~{durability, damage}` on default, patched, removed, and non-damageable stacks.
+        assert!(game.run_command(lp, "item replace block 4 200 4 container.5 with minecraft:iron_sword[damage=7]"));
+        assert!(game.run_command(lp, "item replace block 4 200 4 container.6 with minecraft:iron_sword[damage=10,max_damage=100]"));
+        assert!(game.run_command(lp, "item replace block 4 200 4 container.7 with minecraft:iron_sword[!damage]"));
+        assert!(game.run_command(lp, "item replace block 4 200 4 container.8 with minecraft:iron_sword[!max_damage,damage=3]"));
+        for (slot, term, expected) in [
+            (3, "damage~{}", true),
+            (3, "damage~{durability:250}", true),
+            (3, "damage~{durability:{max:249}}", false),
+            (4, "damage~{}", false),
+            (4, "!damage~{}", true),
+            (5, "damage~{durability:243}", true),
+            (5, "damage~{damage:{min:5,max:10},durability:{min:240,max:245}}", true),
+            (5, "damage~{damage:{min:5,max:10},durability:{min:244}}", false),
+            (6, "damage~{durability:90}", true),
+            (6, "damage~{damage:10,durability:90}", true),
+            (7, "damage~{}", false),
+            (7, "!damage~{}", true),
+            (8, "damage~{durability:-3}", true),
+            (8, "damage~{damage:3,durability:{max:-1}}", true),
+        ] {
+            let command = format!("execute if items block 4 200 4 container.{slot} *[{term}]");
+            if game.run_command(lp, &command) != expected {
+                failed.push(format!("{command} expected {expected}"));
+            }
+        }
         for (slot, predicate, expected) in [
             (0, json!({"components": {"minecraft:max_stack_size": 16}}), true),
             (0, json!({"components": {"max_stack_size": 17}}), false),
