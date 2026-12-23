@@ -129,8 +129,8 @@ SDK = {"id": count, "commit": COMMIT, "game": GAME, "date": day, "published": mo
        "package_format": count, "content_api": WORD, "rust": WORD,
        "targets": table(NAME, lambda v: bool(v) and not misfit(v, [WORD]) and v == sorted(set(v)))}
 MIRROR = {"repository": re.compile(re.escape(LAUNCHER_REPOSITORY)), "tag": NAME}
-LAUNCHER = {"id": count, "version": SEMVER, "tag": NAME, "mirror": nullable(MIRROR), "published": moment, "sums": SHA256,
-            "assets": BUILD["assets"]}
+LAUNCHER = {"id": count, "version": SEMVER, "tag": NAME, "mirror": nullable(MIRROR), "published": moment,
+            "sums": SHA256, "assets": BUILD["assets"]}
 CHANNEL = {"latest": nullable(NAME), "older": count, "builds": [BUILD]}
 DOCUMENT = {"kind": re.compile(KIND), "schema": lambda v: type(v) is int and v == 1,
             "repository": re.compile(re.escape(REPOSITORY)), "serial": count, "generated": moment,
@@ -342,10 +342,11 @@ def download(url: str, limit: int) -> bytes:
     return data
 
 
-def fetch(tag: str, name: str, limit: int, digest: str = "", tries: int = TRIES) -> bytes:
+def fetch(tag: str, name: str, limit: int, digest: str = "", tries: int = TRIES,
+          repository: str = REPOSITORY) -> bytes:
     """A release asset from its public address, with the listing's `digest` when given; persistent failure exits."""
     quote = urllib.parse.quote
-    url = f"https://github.com/{REPOSITORY}/releases/download/{quote(tag, safe='@')}/{quote(name, safe='')}"
+    url = f"https://github.com/{repository}/releases/download/{quote(tag, safe='@')}/{quote(name, safe='')}"
     problem = None
     for attempt in range(tries):
         time.sleep(2 * attempt)
@@ -391,18 +392,21 @@ def read_live(keys: list[str]) -> tuple[bytes, list[str], dict, bool] | None:
     return None
 
 
-def confirm_removals(live: dict, listed: set[str]) -> None:
-    """Stops the build when the listing lacks a release of the live index that is still public: GitHub's list was
-    stale or shifted between two pages, and the index would drop a live release."""
+def confirm_removals(live: dict, listed: set[str], mirrored: set[str]) -> None:
+    """Stops the build when a listing lacks a release of the live index that is still public: GitHub's list was
+    stale or shifted between two pages, and the index would drop a live release or a launcher's mirror."""
     tags = [entry["tag"] for line in live["lines"] for channel in CHANNELS for entry in line[channel]["builds"]]
     tags += [f"sdk-{sdk['commit']}" for sdk in live["sdks"]] + [r["tag"] for r in live["launcher"]["releases"]]
-    for tag in (tag for tag in tags if tag not in listed):
+    mirrors = [release["mirror"]["tag"] for release in live["launcher"]["releases"] if release["mirror"]]
+    lacking = [(REPOSITORY, tag) for tag in tags if tag not in listed]
+    lacking += [(LAUNCHER_REPOSITORY, tag) for tag in mirrors if tag not in mirrored]
+    for repository, tag in lacking:
         try:
-            fetch(tag, "SHA256SUMS", MAX_SUMS)
+            fetch(tag, "SHA256SUMS", MAX_SUMS, repository=repository)
         except Missing:
-            print(f"::notice::{tag} is no longer public")
+            print(f"::notice::{repository}'s {tag} is no longer public")
         else:
-            raise SystemExit(f"::error::GitHub's release list lacks {tag}, which is still public: nothing is published")
+            raise SystemExit(f"::error::GitHub's list lacks {repository}'s {tag}, still public: nothing is published")
 
 
 class Catalog:
@@ -437,7 +441,9 @@ class Catalog:
         for name, digest in rows:
             if live.get(name, {}).get("digest") != f"sha256:{digest}":
                 raise Withheld("asset-mismatch", f"{name} is not live with its signed bytes")
-        return dict(rows), {"id": self.releases[tag]["id"], "published": self.releases[tag]["published_at"], "sums": hashlib.sha256(sums).hexdigest(),
+        release = self.releases[tag]
+        return dict(rows), {"id": release["id"], "published": release["published_at"],
+                            "sums": hashlib.sha256(sums).hexdigest(),
                             "assets": {name: live[name]["size"] for name, _ in rows}}
 
     def signed_json(self, tag: str, name: str, limit: int) -> dict:
@@ -644,7 +650,7 @@ def build(folder: Path) -> None:
     with ThreadPoolExecutor(WORKERS) as pool:
         catalog = Catalog(list_releases(REPOSITORY), list_releases(LAUNCHER_REPOSITORY), keys, pool)
         if live:
-            confirm_removals(live[2], set(catalog.releases))
+            confirm_removals(live[2], set(catalog.releases), set(catalog.mirrors))
         document = catalog.document(serial, now)
     data = canonical(document)
     validate(data)

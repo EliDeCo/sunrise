@@ -680,7 +680,7 @@ class ReleaseIndexTests(unittest.TestCase):
         release_index.sign(self.work / release_index.INDEX)
         release_index.publish(self.work / release_index.INDEX, self.hub)
         whole = self.hub.list(release_index.REPOSITORY)
-        for tag in ("nightly", f"sdk-{commit_of(1)}", "launcher@1.0.0"):
+        for tag in ("nightly", f"sdk-{commit_of(1)}", "launcher@1.0.0", "v1.0.0"):
             def stale(repository, tag=tag):
                 return [r for r in self.hub.list(repository) if r["tag_name"] != tag]
             with self.subTest(tag=tag), mock.patch.object(release_index, "list_releases", stale):
