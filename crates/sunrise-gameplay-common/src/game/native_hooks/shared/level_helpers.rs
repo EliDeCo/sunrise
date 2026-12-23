@@ -195,6 +195,76 @@ impl GameLevel<'_> {
         }
         Some(entity)
     }
+
+    /// Fills any missing or unreadable side of a loaded content sign from its declared
+    /// `sign_text_color`/`sign_text_glow` and `sign_default_text` hook. Vanilla `minecraft:`
+    /// signs and ordinary content signs (neither declared text nor hook) stay untouched.
+    pub fn apply_sign_defaults_for_missing_sides(
+        &self,
+        state: BlockStateId,
+        sign: &mut sunrise_level::signs_data::SignData,
+        tag: &Tag,
+    ) {
+        let front_missing =
+            !sunrise_game_data::block_entity_nbt::sign_side_readable(tag.get("front_text"));
+        let back_missing =
+            !sunrise_game_data::block_entity_nbt::sign_side_readable(tag.get("back_text"));
+        self.apply_sign_default_sides(state, sign, front_missing, back_missing);
+    }
+
+    /// Fills the requested missing/unreadable sides of a content sign from its declared
+    /// `sign_text_color`/`sign_text_glow` and `sign_default_text` hook.
+    pub fn apply_sign_default_sides(
+        &self,
+        state: BlockStateId,
+        sign: &mut sunrise_level::signs_data::SignData,
+        front_missing: bool,
+        back_missing: bool,
+    ) {
+        if !front_missing && !back_missing {
+            return;
+        }
+        let Some(placed) = self.registry.state(state) else {
+            return;
+        };
+        let name = &placed.name;
+        if name.starts_with("minecraft:") {
+            return;
+        }
+        let declared = self.facts.sign_text(name);
+        let listens = crate::game::api_values::block_state::block_listens(
+            mod_api::HookId::SignDefaultText,
+            state,
+        );
+        if declared.is_none() && !listens {
+            return;
+        }
+        if let Some(d) = declared {
+            let text = sunrise_level::signs_data::SignText {
+                color: d.color,
+                glowing: d.glowing,
+                ..Default::default()
+            };
+            if front_missing {
+                sign.front = text.clone();
+            }
+            if back_missing {
+                sign.back = text;
+            }
+        }
+        if listens {
+            let mut answer = None;
+            self.native_sign_default_text(state, &mut answer);
+            if let Some(text) = answer {
+                if front_missing {
+                    apply_sign_side_default(name, "front", &mut sign.front, &text.front);
+                }
+                if back_missing {
+                    apply_sign_side_default(name, "back", &mut sign.back, &text.back);
+                }
+            }
+        }
+    }
     /// Replaces the block at `pos` with `state` through `Level.setBlock`, as
     /// `Game::native_set_block` does for the Host, from a hook that gets the
     /// level's `ticks`: the old block's block entity is removed and the new
@@ -461,10 +531,10 @@ pub fn block_entity_for_block(
     BlockEntity::for_block(name)
 }
 
-/// Applies one side of a mod's `sign_default_text` answer; an unknown colour logs a warning and keeps the existing side.
+/// Applies one side of a mod's `sign_default_text` answer; an unknown colour logs a warning once and keeps the existing side.
 fn apply_sign_side_default(
     block: &str,
-    side_name: &str,
+    side_name: &'static str,
     side: &mut sunrise_level::signs_data::SignText,
     answer: &mod_api::SignSideDefault,
 ) {
@@ -472,10 +542,23 @@ fn apply_sign_side_default(
         .iter()
         .position(|(name, _)| *name == answer.color)
     else {
-        log::warn!(
-            "sign_default_text on {block} ({side_name}): unknown dye colour {:?}, keeping declared side",
-            answer.color
-        );
+        const MAX_WARNED: usize = 64;
+        static WARNED: std::sync::OnceLock<
+            std::sync::Mutex<sunrise_core::fast_hash::FxHashSet<(String, &'static str)>>,
+        > = std::sync::OnceLock::new();
+        let should_warn = {
+            let mut warned = WARNED
+                .get_or_init(|| std::sync::Mutex::new(Default::default()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            warned.len() < MAX_WARNED && warned.insert((block.to_owned(), side_name))
+        };
+        if should_warn {
+            log::warn!(
+                "sign_default_text on {block} ({side_name}): unknown dye colour {:?}, keeping declared side",
+                answer.color
+            );
+        }
         return;
     };
     side.color = color as u8;

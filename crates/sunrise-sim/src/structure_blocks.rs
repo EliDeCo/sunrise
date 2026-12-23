@@ -145,8 +145,11 @@ fn generated_block_entity(block: &str, nbt: &Compound) -> Option<BlockEntity> {
         tag.insert(axis.into(), Tag::Int(0));
     }
     let tag = Tag::Compound(tag);
-    // Declared types load with the same storage shape as placed and saved mod entities.
-    let decoded = if declared.is_some() {
+    // Declared types and content signs with declared default text load with the block name so live and generated structures agree.
+    let decoded = if declared.is_some()
+        || (!block.starts_with("minecraft:")
+            && crate::block_entity_types::sign_text(block).is_some())
+    {
         crate::save::decode_block_entity_for_block(&tag, block)
     } else {
         crate::save::decode_block_entity(&tag)

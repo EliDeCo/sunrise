@@ -917,9 +917,23 @@ fn decode_column(
                         extras.pending_loot.insert(be.0, pending);
                     }
                     let mut source = e.clone();
-                    if randomizable && let Tag::Compound(map) = &mut source {
-                        map.remove_str("LootTable");
-                        map.remove_str("LootTableSeed");
+                    if let Tag::Compound(map) = &mut source {
+                        if randomizable {
+                            map.remove_str("LootTable");
+                            map.remove_str("LootTableSeed");
+                        }
+                        if matches!(be.1, crate::containers::BlockEntity::Sign(_))
+                            && !block.starts_with("minecraft:")
+                            && crate::block_entity_types::sign_text(block).is_some()
+                        {
+                            for key in ["front_text", "back_text"] {
+                                if map.get_str(key).is_some_and(|side| {
+                                    !crate::block_entity_nbt::sign_side_readable(Some(side))
+                                }) {
+                                    map.remove_str(key);
+                                }
+                            }
+                        }
                     }
                     extras.block_entity_sources.push((be.0, source));
                     chunk.block_entities.push(be);

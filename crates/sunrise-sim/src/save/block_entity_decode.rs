@@ -477,6 +477,7 @@ pub(super) fn decode_block_entity_with_history(
         ));
     }
     // A spawner's block entity id is not its block's name.
+    let block_name = block;
     let block = match id.as_str() {
         "minecraft:mob_spawner" => "minecraft:spawner",
         other => other,
@@ -545,7 +546,23 @@ pub(super) fn decode_block_entity_with_history(
             };
             b.hit_direction = int("hit_direction").filter(|v| (0..=5).contains(v));
         }
-        BlockEntity::Sign(sign) => sign.decode(tag),
+        BlockEntity::Sign(sign) => {
+            if let Some((color, glowing)) = block_name
+                .filter(|name| !name.starts_with("minecraft:"))
+                .and_then(crate::block_entity_types::sign_text)
+            {
+                sign.decode_with_default(
+                    tag,
+                    sunrise_level::signs_data::SignText {
+                        color,
+                        glowing,
+                        ..Default::default()
+                    },
+                );
+            } else {
+                sign.decode(tag);
+            }
+        }
         BlockEntity::Sculk(s) => s.load(tag),
         BlockEntity::Shelf(shelf) => {
             for (slot, item) in decode_items(tag.get("Items"), 3).into_iter().enumerate() {
