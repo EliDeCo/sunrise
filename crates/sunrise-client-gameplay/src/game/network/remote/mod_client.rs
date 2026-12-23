@@ -1081,22 +1081,32 @@ impl crate::game::ClientGame<'_> {
     pub fn predict_use(
         &mut self,
         lp: &mut crate::game::ClientTurn,
-        (changes, sounds): &DryUse,
+        use_changes: &DryUse,
         seq: i32,
     ) {
+        if use_changes.ate_cake {
+            if !use_changes.changes.is_empty() {
+                self.predict_blocks(lp, &use_changes.changes, seq);
+                self.play_predicted_sounds(lp, &use_changes.sounds);
+            }
+            // `CakeBlock.eat` calls `player.getFoodData().eat(2, 0.1f)` on the client.
+            self.predict_feed(lp, 2, 0.1);
+            return;
+        }
         let behaviours = self.common.res.behaviours();
         let predicted = |state: BlockStateId| hand_operated(behaviours, state);
-        if changes.is_empty()
-            || !changes
+        if use_changes.changes.is_empty()
+            || !use_changes
+                .changes
                 .iter()
                 .all(|(p, s)| predicted(*s) && predicted(lp.common.lv.world.block(p.x, p.y, p.z)))
         {
             return;
         }
-        self.predict_blocks(lp, changes, seq);
+        self.predict_blocks(lp, &use_changes.changes, seq);
         // `level.playSound(player, ...)`: the clicker hears it from its own use; the
         // server sends it to the others only.
-        self.play_predicted_sounds(lp, sounds);
+        self.play_predicted_sounds(lp, &use_changes.sounds);
     }
     /// `ServerReconfigScreen`: a vertical layout of cells padded by 10, the
     /// title (9 high) over Disconnect (150 x 20), centred. The title's and the

@@ -19,4 +19,7 @@ pub trait UsePredictionClientHost {
     /// Side: client.
     /// `Inventory.setItem` in a block use's prediction, numbered as `PlayerRef::with_inventory`; as in vanilla only the server's slot sync corrects it. False elsewhere, past slot 42 or for a bad stack.
     fn predict_set_inventory_slot(&mut self, slot: u32, stack: Option<ItemStack>) -> bool;
+    /// Side: client.
+    /// `FoodData.eat(nutrition, saturationModifier)` on this client's player inside a block use's prediction (`right_click_block`, the use Parts and item `use_on`), visible immediately to client reads (`needs_food`, `has_enough_food`, `can_eat`, `food`) and the HUD with Java's clamps and float arithmetic. No block ack undoes it; only the server's health packet corrects it. False outside a predicted use or when no local player body is present.
+    fn predict_feed(&mut self, nutrition: i32, saturation_modifier: f32) -> bool;
 }

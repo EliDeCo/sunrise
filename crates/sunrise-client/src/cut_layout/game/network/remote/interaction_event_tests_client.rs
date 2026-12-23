@@ -1000,3 +1000,339 @@ fn a_block_entity_the_server_made_authoritative_gets_its_data_at_the_ack() {
         assert!(found, "{kept:?}");
     });
 }
+
+#[derive(Clone, Default)]
+struct EdibleBlockMod {
+    bites: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    refused: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for EdibleBlockMod {
+    fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+        let lever = r.block_key("minecraft:lever");
+        r.block_part(lever, self.clone());
+    }
+}
+
+#[mod_api::sunrise_part]
+impl mod_api::BlockPart for EdibleBlockMod {
+    fn use_without_item(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::UseWithoutItemEvent<'_>,
+    ) -> Option<Answer> {
+        let mod_api::HostSide::Client(host) = host else {
+            return None;
+        };
+        let can_eat = host
+            .player(event.click.player)
+            .and_then(|p| p.can_eat(host, false))
+            .unwrap_or(false);
+        if !can_eat {
+            self.refused
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Some(Answer::Pass);
+        }
+        assert!(host.predict_feed(2, 0.1));
+        assert!(predict_stone(host, event.click.pos));
+        self.bites.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(Answer::Success)
+    }
+}
+
+fn register_local_player(game: &mut Game<'_>, lp: &mut Turn) -> mod_api::PlayerRef {
+    use sunrise_client::level_loading::Reason;
+    use sunrise_client_gameplay::game::client_side::remote_client::session_state::RemoteDimensionEntry;
+    use sunrise_core::geometry::Vec3;
+    use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
+    use sunrise_protocol::packets::play::{
+        Clientbound, GameEvent, PlayerInfo, PlayerInfoUpdate, SpawnInfo,
+    };
+    let spawn = SpawnInfo {
+        dimension_type: 0,
+        dimension: "minecraft:overworld".into(),
+        seed: 0,
+        game_type: 0,
+        previous_game_type: None,
+        debug: false,
+        flat: true,
+        last_death: None,
+        portal_cooldown: 0,
+        sea_level: 63,
+    };
+    let remote = game.client.remote.as_mut().unwrap();
+    remote.entity_id = 7;
+    remote.profile = 42;
+    game.enter_remote_dimension(lp, &spawn, RemoteDimensionEntry::Login, Reason::Other);
+    let remote = game.client.remote.as_mut().unwrap();
+    remote.logged_in = true;
+    lp.common
+        .pl
+        .player
+        .set_live(sunrise_sim::motion::PlayerMotion::new(
+            game.motion,
+            Vec3::new(0.5, 64.0, 3.5),
+        ));
+    lp.common
+        .lv
+        .world
+        .chunks
+        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+    serve(
+        game,
+        lp,
+        Clientbound::PlayerInfoUpdate(PlayerInfoUpdate {
+            actions: 0x01 | 0x04 | 0x08,
+            entries: vec![PlayerInfo {
+                uuid: 42,
+                name: Some("InteractionTest".into()),
+                game_mode: Some(0),
+                listed: Some(true),
+                ..PlayerInfo::default()
+            }],
+        }),
+    );
+    serve(
+        game,
+        lp,
+        Clientbound::GameEvent(GameEvent {
+            event: 3,
+            param: 0.0,
+        }),
+    );
+    game.local_player().unwrap()
+}
+
+fn set_remote_gamemode(game: &mut Game<'_>, lp: &mut Turn, mode: f32) {
+    use sunrise_protocol::packets::play::{Clientbound, GameEvent};
+    serve(
+        game,
+        lp,
+        Clientbound::GameEvent(GameEvent {
+            event: 3,
+            param: mode,
+        }),
+    );
+}
+
+fn set_health(game: &mut Game<'_>, lp: &mut Turn, food: i32, saturation: f32) {
+    use sunrise_protocol::packets::play::{Clientbound, SetHealth};
+    serve(
+        game,
+        lp,
+        Clientbound::SetHealth(SetHealth {
+            health: 20.0,
+            food,
+            saturation,
+        }),
+    );
+}
+
+fn client_food(lp: &Turn) -> (i32, f32) {
+    let f = lp.common.pl.player.as_ref().unwrap().health.food;
+    (f.food, f.saturation)
+}
+
+#[test]
+#[ignore = "daily"]
+fn predict_feed_updates_food_saturation_reads_and_clamps_like_java() {
+    use sunrise_gameplay_common::game::native_player_food::NativePlayerFoodGameExt1 as _;
+    use sunrise_gameplay_common::game::native_server::NativeServerGameExt1 as _;
+
+    with_predicting_game(&Predicting::default(), |game, lp| {
+        let player = register_local_player(game, lp);
+
+        // Outside a predicted use, predict_feed returns false and changes nothing.
+        set_health(game, lp, 17, 1.0);
+        assert!(!game.predict_feed(lp, 2, 0.1));
+        assert_eq!(client_food(lp), (17, 1.0));
+
+        // Food 17 -> 19, visible immediately to client reads and HUD.
+        game.with_use_prediction(lp, 1, [0, 64, 0], |game, lp| {
+            assert!(game.predict_feed(lp, 2, 0.1));
+            let expected_sat = 1.0_f32 + 2.0_f32 * 0.1_f32 * 2.0_f32;
+            assert_eq!(client_food(lp), (19, expected_sat));
+            assert_eq!(game.player_needs_food(lp, player), Some(true));
+            assert_eq!(game.player_can_eat(lp, player, false), Some(true));
+            let read = game.player_food(lp, player).unwrap();
+            assert_eq!(read.level, 19);
+            assert_eq!(read.saturation, expected_sat);
+        });
+        // Remote health mirror also holds the predicted values so later ticks keep them.
+        let (_, remote_food, remote_sat) = game.client.remote.as_ref().unwrap().health;
+        assert_eq!((remote_food, remote_sat), client_food(lp));
+
+        // Food 19 -> clamp at 20; needs_food and can_eat(false) become false.
+        game.with_use_prediction(lp, 2, [0, 64, 0], |game, lp| {
+            assert!(game.predict_feed(lp, 2, 0.1));
+            assert_eq!(client_food(lp).0, 20);
+            assert_eq!(game.player_needs_food(lp, player), Some(false));
+            assert_eq!(game.player_can_eat(lp, player, false), Some(false));
+        });
+
+        // Saturation clamps to the updated food level with Java float arithmetic.
+        set_health(game, lp, 10, 9.5);
+        game.with_use_prediction(lp, 3, [0, 64, 0], |game, lp| {
+            assert!(game.predict_feed(lp, 2, 1.0));
+            assert_eq!(client_food(lp), (12, 12.0));
+            let read = game.player_food(lp, player).unwrap();
+            assert_eq!((read.level, read.saturation), (12, 12.0));
+        });
+
+        // Creative mode: invulnerable player can still eat at food 20 and clamps at 20.
+        set_remote_gamemode(game, lp, 1.0);
+        set_health(game, lp, 20, 5.0);
+        assert_eq!(game.player_can_eat(lp, player, false), Some(true));
+        game.with_use_prediction(lp, 4, [0, 64, 0], |game, lp| {
+            assert!(game.predict_feed(lp, 2, 0.1));
+            assert_eq!(client_food(lp), (20, 5.0_f32 + 2.0_f32 * 0.1_f32 * 2.0_f32));
+        });
+        set_remote_gamemode(game, lp, 0.0);
+
+        // Absent local player body returns false cleanly.
+        let saved_player = std::mem::take(&mut lp.common.pl.player);
+        game.with_use_prediction(lp, 5, [0, 64, 0], |game, lp| {
+            assert!(!game.predict_feed(lp, 2, 0.1));
+        });
+        lp.common.pl.player = saved_player;
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn predict_feed_two_bites_before_reply_and_set_health_between_click_and_ack() {
+    let edible = EdibleBlockMod::default();
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "edible_pred",
+        Box::new(edible.clone()),
+    )]
+    .into();
+    sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
+    mod_platform::testing::with_mods(mods, || {
+        let root = crate::prepared_test_root::prepared_root(&[]);
+        with_interaction_client_game_at(root, |game, lp| {
+            let _player = register_local_player(game, lp);
+            let [stone, lever, ..] = states(game);
+            lever_scene(game, lp);
+            lp.common.pl.inventory[0] = None;
+            lp.common.pl.offhand = None;
+            set_health(game, lp, 17, 1.0);
+
+            // Bite 1: 17 -> 19 before any server reply.
+            assert!(click(game, lp));
+            let seq1 = sequence_of(game);
+            let sat1 = 1.0_f32 + 2.0_f32 * 0.1_f32 * 2.0_f32;
+            assert_eq!(client_food(lp), (19, sat1));
+            assert_eq!(at(lp, 0), stone);
+
+            // Restore lever locally to represent a second clickable slice while seq1 is still in flight.
+            lp.common.lv.world.set(0, 64, 0, lever).unwrap();
+            // Bite 2: 19 -> 20 before seq1 reply arrives.
+            assert!(click(game, lp));
+            let seq2 = sequence_of(game);
+            let sat2 = sat1 + 2.0_f32 * 0.1_f32 * 2.0_f32;
+            assert_eq!(client_food(lp), (20, sat2));
+
+            // Bite 3 at food 20 (survival): refused by can_eat(false).
+            lp.common.lv.world.set(0, 64, 0, lever).unwrap();
+            let _ = click(game, lp);
+            assert_eq!(edible.bites.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert_eq!(edible.refused.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(client_food(lp), (20, sat2));
+
+            // Accepted ack for seq1 and refused ack for seq2 (no server SetHealth):
+            // block acks do NOT undo predicted food, matching Java.
+            block_update(game, lp, [0, 64, 0], stone);
+            ack(game, lp, seq1);
+            assert_eq!(client_food(lp), (20, sat2));
+            ack(game, lp, seq2);
+            assert_eq!(client_food(lp), (20, sat2));
+
+            // Server SetHealth arriving between a click and its ack sets the real values
+            // and the later block ack keeps them.
+            lp.common.lv.world.set(0, 64, 0, lever).unwrap();
+            set_health(game, lp, 17, 1.0);
+            assert!(click(game, lp));
+            let seq3 = sequence_of(game);
+            assert_eq!(client_food(lp), (19, sat1));
+            set_health(game, lp, 14, 0.5);
+            assert_eq!(client_food(lp), (14, 0.5));
+            ack(game, lp, seq3);
+            assert_eq!(client_food(lp), (14, 0.5));
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn vanilla_cake_predicts_food_and_block_state_on_client() {
+    let root = crate::prepared_test_root::prepared_root(&[]);
+    with_interaction_client_game_at(root, |game, lp| {
+        game.set_local_mode(lp, sunrise_command::args::GameMode::Survival);
+        let registry = game.pack.assets.registry;
+        let cake0 = registry.default_state("minecraft:cake").unwrap();
+        let cake1 = game.with_props(cake0, &[("bites", "1")]).unwrap();
+        let cake2 = game.with_props(cake0, &[("bites", "2")]).unwrap();
+        let cake6 = game.with_props(cake0, &[("bites", "6")]).unwrap();
+        let candle_cake = registry.default_state("minecraft:candle_cake").unwrap();
+        let air = registry.default_state("minecraft:air").unwrap();
+
+        lp.common.pl.inventory[0] = None;
+        lp.common.pl.offhand = None;
+        game.set_test_forced_hit(Some(hit()));
+
+        // Survival food 17 -> two bites before reply -> third bite refused at food 20.
+        lp.common.lv.world.set(0, 64, 0, cake0).unwrap();
+        set_health(game, lp, 17, 1.0);
+        assert!(click(game, lp));
+        let seq1 = sequence_of(game);
+        let sat1 = 1.0_f32 + 2.0_f32 * 0.1_f32 * 2.0_f32;
+        assert_eq!(at(lp, 0), cake1);
+        assert_eq!(client_food(lp), (19, sat1));
+
+        assert!(click(game, lp));
+        let seq2 = sequence_of(game);
+        let sat2 = sat1 + 2.0_f32 * 0.1_f32 * 2.0_f32;
+        assert_eq!(at(lp, 0), cake2);
+        assert_eq!(client_food(lp), (20, sat2));
+
+        // Food 20 in survival: cake bite is refused, block and food stay unchanged.
+        let _ = click(game, lp);
+        assert_eq!(at(lp, 0), cake2);
+        assert_eq!(client_food(lp), (20, sat2));
+
+        // Server accepts bite 1 and refuses bite 2: ack reverts the block to cake1,
+        // food waits for SetHealth (no undo on ack), then SetHealth corrects it.
+        block_update(game, lp, [0, 64, 0], cake1);
+        ack(game, lp, seq1);
+        ack(game, lp, seq2);
+        assert_eq!(at(lp, 0), cake1);
+        assert_eq!(client_food(lp), (20, sat2));
+        set_health(game, lp, 19, sat1);
+        assert_eq!(client_food(lp), (19, sat1));
+
+        // Final slice (bites=6 -> air) predicts removal and food.
+        lp.common.lv.world.set(0, 64, 0, cake6).unwrap();
+        set_health(game, lp, 17, 1.0);
+        assert!(click(game, lp));
+        assert_eq!(at(lp, 0), air);
+        assert_eq!(client_food(lp), (19, sat1));
+
+        // Candle cake predicts cake[bites=1] and food.
+        lp.common.lv.world.set(0, 64, 0, candle_cake).unwrap();
+        set_health(game, lp, 17, 1.0);
+        assert!(click(game, lp));
+        assert_eq!(at(lp, 0), cake1);
+        assert_eq!(client_food(lp), (19, sat1));
+
+        // Creative mode at food 20 still predicts cake bite and saturation clamp.
+        game.set_local_mode(lp, sunrise_command::args::GameMode::Creative);
+        lp.common.lv.world.set(0, 64, 0, cake0).unwrap();
+        set_health(game, lp, 20, 5.0);
+        assert!(click(game, lp));
+        assert_eq!(at(lp, 0), cake1);
+        assert_eq!(client_food(lp), (20, 5.0_f32 + 2.0_f32 * 0.1_f32 * 2.0_f32));
+        game.set_local_mode(lp, sunrise_command::args::GameMode::Survival);
+    });
+}

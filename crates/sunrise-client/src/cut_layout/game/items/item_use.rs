@@ -596,7 +596,7 @@ pub(crate) mod interact_vibration_tests {
                         inside: false,
                     };
                     let held = game.held(&lp.common).cloned();
-                    let (result, (changes, _)) = game.remote_block_template(
+                    let (result, dry_use) = game.remote_block_template(
                         lp,
                         &hit,
                         cake,
@@ -604,6 +604,8 @@ pub(crate) mod interact_vibration_tests {
                         Some(sunrise_world::level::UseBranch::WithoutItem),
                         true,
                     );
+                    let changes = dry_use.changes;
+                    assert!(dry_use.ate_cake, "the client records the cake bite");
                     assert_eq!(
                         result,
                         Some(sunrise_world::level::InteractionResult::Success)

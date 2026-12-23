@@ -106,7 +106,14 @@ impl crate::game::ClientGame<'_> {
             .map(|sound| (at, Arc::from(sound), mod_api::SoundSource::Blocks, 1.0, 1.0))
             .into_iter()
             .collect();
-        (result.outcome, (changes, sounds))
+        (
+            result.outcome,
+            DryUse {
+                changes,
+                sounds,
+                ate_cake: false,
+            },
+        )
     }
 
     /// Visual cauldron prediction matching the item-use consumption guard.

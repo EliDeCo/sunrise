@@ -3658,6 +3658,7 @@ client = [
     "ScreensClientHost::set_preset_editor_dimensions",
     "ScreensClientHost::set_screen_slot",
     "ScreensClientHost::sign_editor",
+    "UsePredictionClientHost::predict_feed",
     "UsePredictionClientHost::predict_set_block",
     "UsePredictionClientHost::predict_set_block_entity_data",
     "UsePredictionClientHost::predict_set_inventory_slot",

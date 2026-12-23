@@ -370,8 +370,13 @@ pub type DrySound = (
 );
 /// The blocks a use on the dry level set.
 pub type DryChanges = Vec<(sunrise_core::position::BlockPos, BlockStateId)>;
-/// What a use on the dry level changed, and the sounds it played.
-pub type DryUse = (DryChanges, Vec<DrySound>);
+/// What a use on the dry level changed, the sounds it played, and whether it ate cake.
+#[derive(Default)]
+pub struct DryUse {
+    pub changes: DryChanges,
+    pub sounds: Vec<DrySound>,
+    pub ate_cake: bool,
+}
 /// Where `BlockItem.place` on the dry level placed, and the blocks it set.
 pub struct DryPlace {
     pub pos: sunrise_core::position::BlockPos,
