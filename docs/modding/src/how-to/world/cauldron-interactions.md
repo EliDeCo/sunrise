@@ -232,6 +232,15 @@ that settles back to the original block restores the retained original entity
 and any server updates it received rather than keeping data written to the
 temporary replacement.
 
+`ClientHost::predict_feed(nutrition, saturation_modifier)` applies
+`FoodData.eat(nutrition, saturationModifier)` to the client's own player inside
+a predicted block use, using Java's clamps and float arithmetic. The updated
+food and saturation are immediately visible to client reads (`needs_food`,
+`has_enough_food`, `can_eat`, `food`) and the HUD. As in vanilla, no block
+acknowledgement undoes the food write; only the server's `SetHealth` packet
+replaces it. It returns `false` outside a predicted use or when no local player
+body is present.
+
 The original swing policy applies. Changing the selected slot, held stacks,
 eye position, aim direction or reach before the result supersedes the pending
 item turn. For example, walking without turning cannot redirect an empty

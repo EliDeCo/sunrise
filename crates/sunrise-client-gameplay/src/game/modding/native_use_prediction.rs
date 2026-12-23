@@ -184,6 +184,31 @@ impl ClientGame<'_> {
         true
     }
 
+    /// `FoodData.eat(nutrition, saturationModifier)` on this client's player while
+    /// predicting a block use; as in vanilla, no block ack undoes it and only the
+    /// server's health packet corrects it. False outside a predicted use or when
+    /// no local player body is present.
+    pub fn predict_feed(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        nutrition: i32,
+        saturation_modifier: f32,
+    ) -> bool {
+        if self.use_prediction().is_none() {
+            return false;
+        }
+        let Some(player) = lp.common.pl.player.as_mut() else {
+            return false;
+        };
+        player.health.food.eat(nutrition, saturation_modifier);
+        let (food, saturation) = (player.health.food.food, player.health.food.saturation);
+        if let Some(remote) = self.client.remote.as_mut() {
+            remote.health.1 = food;
+            remote.health.2 = saturation;
+        }
+        true
+    }
+
     /// `Inventory.setItem` on this client's player, by `inventory_slot`'s numbers; false past them.
     pub(in crate::game) fn client_set_inventory_slot(
         &mut self,

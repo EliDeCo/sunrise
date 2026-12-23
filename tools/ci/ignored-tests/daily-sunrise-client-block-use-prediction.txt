@@ -21,3 +21,6 @@ sunrise-client cut_layout::game::remote::block_entity_data_tests::prediction::se
 sunrise-client cut_layout::game::remote::block_entity_data_tests::prediction::entity_data_is_refused_outside_a_use_and_at_unloaded_absent_or_vanilla_cells lib daily resources
 sunrise-client cut_layout::game::remote::block_entity_data_tests::prediction::predicted_entity_data_strips_engine_keys_preserves_shapes_and_refuses_too_deep lib daily resources
 sunrise-client cut_layout::game::remote::block_entity_data_tests::prediction::displacing_and_restoring_a_block_restores_the_retained_entity_at_ack lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::predict_feed_updates_food_saturation_reads_and_clamps_like_java lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::predict_feed_two_bites_before_reply_and_set_health_between_click_and_ack lib daily resources
+sunrise-client cut_layout::game::client_side::remote_client::interaction_event_tests::vanilla_cake_predicts_food_and_block_state_on_client lib daily resources
