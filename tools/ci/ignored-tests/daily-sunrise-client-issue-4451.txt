@@ -316,6 +316,7 @@ sunrise-client cut_layout::game::server_side::commands_server::terrain_cmds::loo
 sunrise-client cut_layout::game::server_side::commands_server::terrain_cmds::loot_mine_location_tests::loot_mine_location_reads_actual_offset_block_state lib daily resources
 sunrise-client cut_layout::game::server_side::commands::terrain_cmds::loot_position_tests::actual_loot_replacement_retains_the_emitted_zero_slot lib daily resources
 sunrise-client cut_layout::game::server_side::commands::terrain_cmds::loot_slot_tests::empty_loot_preserves_restricted_slots_but_clears_chest lib daily resources
+sunrise-client cut_layout::game::server_side::commands::terrain_cmds::loot_slot_tests::hopper_and_furnace_item_replace_comparator_notifications_match_vanilla lib daily resources
 sunrise-client cut_layout::game::server_side::commands::terrain_cmds::loot_slot_tests::item_commands_bypass_block_acceptance lib daily resources
 sunrise-client cut_layout::game::server_side::commands::terrain_cmds::loot_slot_tests::item_replace_jukebox_accepts_music_disc_cat lib daily resources
 sunrise-client cut_layout::game::server_side::commands::terrain_cmds::loot_slot_tests::loot_empty_replace_jukebox_preserves_music_disc_13 lib daily resources

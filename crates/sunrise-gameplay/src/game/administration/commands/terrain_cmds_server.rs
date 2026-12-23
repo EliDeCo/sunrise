@@ -295,6 +295,11 @@ impl crate::game::ServerGame<'_> {
                     }
                 }
                 if placed {
+                    // `LootCommand.blockDistribute` calls `container.setChanged()`
+                    // after `distributeToContainer` places a stack, so containers
+                    // whose `setItem` omits `setChanged()` (hopper, furnace) still
+                    // notify adjacent comparators on `/loot insert`.
+                    self.container_changed(lp, (p[0], p[1], p[2]));
                     used.push(d.clone());
                 }
             }
