@@ -1487,6 +1487,16 @@ pub(in crate::game) fn register_block_entity_types(
     for block in mods.iter().flat_map(|m| &m.content.blocks) {
         if let Some(kind) = sunrise_sim::lan::chunks::block_entity_type(&block.template) {
             types.template(block.id.clone(), block.template.clone(), kind.to_owned());
+            if matches!(kind, "minecraft:sign" | "minecraft:hanging_sign")
+                && (block.sign_text_color.is_some() || block.sign_text_glow.is_some())
+            {
+                let color = block.sign_text_color.as_deref().unwrap_or("black");
+                let id = sunrise_mod_package::content::DYE_COLORS
+                    .iter()
+                    .position(|name| *name == color)
+                    .unwrap_or(15) as u8;
+                types.set_sign_text(block.id.clone(), id, block.sign_text_glow.unwrap_or(false));
+            }
         }
     }
     mod_api::__private::resolve_block_entity_types(types.names(), |id| types.key(id))

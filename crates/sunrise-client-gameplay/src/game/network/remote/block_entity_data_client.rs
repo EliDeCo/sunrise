@@ -105,8 +105,18 @@ impl crate::game::ClientGame<'_> {
         for (k, v) in ["x", "y", "z"].into_iter().zip(pos) {
             full.insert(k.into(), Tag::Int(v));
         }
-        if let Some((_, mut loaded)) = sunrise_sim::save::decode_block_entity(&Tag::Compound(full))
+        let full_tag = Tag::Compound(full);
+        let block_name = self.common.res.facts().get(block).name.clone();
+        if let Some((_, mut loaded)) =
+            sunrise_sim::save::decode_block_entity_for_block(&full_tag, &block_name)
         {
+            sunrise_gameplay_common::game::native_hooks::SharedGameExt1::apply_sign_defaults_for_missing_sides(
+                self,
+                lp,
+                block,
+                &mut loaded,
+                &full_tag,
+            );
             keep_client_state(lp.common.lv.world.block_entities.get(&key), &mut loaded);
             let command_block = matches!(loaded, BlockEntity::CommandBlock(_));
             lp.common.lv.world.block_entities.insert(key, loaded);

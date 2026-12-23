@@ -24,8 +24,8 @@ impl ServerGame<'_> {
     /// facing gives (`JigsawBlockEntity.loadAdditional`), which the decode
     /// alone cannot know.
     pub(in crate::game) fn decode_block_entity_at(
-        &self,
-        lp: &crate::game::server_side::ServerTurn,
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         pos: Pos,
         tag: &Tag,
     ) -> Option<(Pos, BlockEntity)> {
@@ -36,6 +36,10 @@ impl ServerGame<'_> {
                 .data_block_name(&lp.common, [pos.0, pos.1, pos.2]),
             lp.common.lv.world.block_entities.get(&pos),
         )?;
+        let state = lp.common.lv.world.block(pos.0, pos.1, pos.2);
+        sunrise_gameplay_common::game::native_hooks::SharedGameExt1::apply_sign_defaults_for_missing_sides(
+            self, lp, state, &mut entity, tag,
+        );
         if let BlockEntity::JigsawBlock(b) = &mut entity
             && tag.get("joint").is_none()
             && let Some(front) = self.common.jigsaw_front(&lp.common, pos)

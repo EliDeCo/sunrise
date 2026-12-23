@@ -473,9 +473,10 @@ pub trait BlockItemsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 *event.components = before_input;
             }
         };
+        let item_components = components(stack);
         let (placed, custom_data_loaded) = block_entity_item::place_with_hooks(
             &saved,
-            &components(stack),
+            &item_components,
             game_master,
             defaults,
             if hook.is_some() {
@@ -489,6 +490,7 @@ pub trait BlockItemsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         }
         let block = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
         let name = &self.res.facts().get(block).name;
+        let is_content_sign = !name.starts_with("minecraft:");
         let previous = lp.common.lv.world.block_entities.get(&key);
         let (_, mut entity) = save::decode_block_entity_replacing(&placed, name, previous)?;
         // The new crafter's state flag (CrafterBlock.newBlockEntity), which
@@ -497,6 +499,43 @@ pub trait BlockItemsGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             (&mut entity, previous)
         {
             new.state_triggered = old.state_triggered;
+        }
+        if matches!(entity, BlockEntity::Sign(_)) && is_content_sign {
+            let bed = custom_data_loaded
+                .then(|| {
+                    item_components.get(&sunrise_core::nbt::JavaString::from(
+                        block_entity_item::BLOCK_ENTITY_DATA,
+                    ))
+                })
+                .flatten();
+            let side_missing = |nbt_key: &str, comp_key: &str| {
+                if !sunrise_game_data::block_entity_nbt::sign_side_readable(placed.get(nbt_key)) {
+                    return true;
+                }
+                let removed_key =
+                    sunrise_core::nbt::JavaString::from(format!("!{comp_key}").as_str());
+                if item_components.contains_key(&removed_key) {
+                    return true;
+                }
+                if let Some(comp) =
+                    item_components.get(&sunrise_core::nbt::JavaString::from(comp_key))
+                {
+                    return !sunrise_game_data::block_entity_nbt::sign_side_readable(Some(comp));
+                }
+                bed.and_then(|d| d.get(nbt_key)).is_some_and(|side| {
+                    !sunrise_game_data::block_entity_nbt::sign_side_readable(Some(side))
+                })
+            };
+            let front_missing = side_missing("front_text", "minecraft:sign_text_front");
+            let back_missing = side_missing("back_text", "minecraft:sign_text_back");
+            crate::game::native_hooks::SharedGameExt1::apply_sign_default_sides(
+                self,
+                lp,
+                block,
+                &mut entity,
+                front_missing,
+                back_missing,
+            );
         }
         self.load_block_name(&mut lp.common, key, &entity, &placed);
         lp.common.lv.world.block_entities.insert(key, entity);

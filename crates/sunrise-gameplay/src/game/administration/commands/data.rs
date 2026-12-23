@@ -617,6 +617,9 @@ impl crate::game::ServerGame<'_> {
         let Some((_, mut new)) = save::decode_block_entity_replacing(tag, name, previous) else {
             return false;
         };
+        sunrise_gameplay_common::game::native_hooks::SharedGameExt1::apply_sign_defaults_for_missing_sides(
+            self, lp, state, &mut new, tag,
+        );
         self.take_loot_table(lp, key, tag, &mut new);
         self.common.load_block_name(&mut lp.common, key, &new, tag);
         lp.common.lv.world.block_entities.insert(key, new);

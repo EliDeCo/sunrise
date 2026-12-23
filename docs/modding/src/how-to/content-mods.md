@@ -549,14 +549,20 @@ dark board whose black text would not read. They apply to the front and back tex
 dye and glow ink work on it as usual; a saved sign loads as vanilla's does. A sign and its `wall_block` declare the
 same values, so a sign does not change colour when it is hung on a wall.
 
-A native mod can choose the text at creation instead (as a mod customizing its `SignBlockEntity` subclass at
-construction time does): answer the `BlockPart::sign_default_text` hook of your sign block with
-`Some(SignDefaultText)`, a `SignSideDefault` (colour name, glow and up to four plain lines) for the front and for the
-back. It is asked when the sign's block entity is created, by a placement, `/setblock` or any level write, and again
-for each new sign, so an answer read from the mod's settings can differ between two placements. Left empty, the declared
-`sign_text_color` and `sign_text_glow` apply. A vanilla sign is never asked, and a saved sign, a chunk load or
-`block_entity_data` keeps its own text (with missing or unreadable sides decoding as `SignText.EMPTY`, matching vanilla
-`SignBlockEntity.loadAdditional`).
+A native mod can choose the default text dynamically instead (as a mod customizing its `SignBlockEntity` subclass
+does): answer the `BlockPart::sign_default_text` hook of your sign block with `Some(SignDefaultText)`, a
+`SignSideDefault` (colour name, glow and up to four plain lines) for the front and for the back. It is asked in a live
+level when the sign's block entity is created (by placement, `/setblock`, or any level write) and again for each new
+sign, so an answer read from the mod's settings can differ between two placements. Left empty, the declared
+`sign_text_color` and `sign_text_glow` apply. As a Sunrise content-sign-only contract, when a content sign that
+declares custom text or registers `sign_default_text` is loaded with a missing or unreadable `front_text` or
+`back_text` side, any present readable side keeps its loaded text while only the missing or unreadable side falls back
+to the sign's default text: live level loads (`/setblock`, `/data`, live structure placement, placing a sign item with
+removed/unreadable text components or `block_entity_data`, and client `BlockEntityData`) consult `sign_default_text`
+first and then the declared colour/glow, whereas chunk loads and worldgen structure promotion do not call
+`sign_default_text` and fall back only to the statically declared `sign_text_color` and `sign_text_glow`. Vanilla
+`minecraft:` signs and ordinary content signs without declared text or a hook are never affected and keep
+`SignText.EMPTY` on missing or unreadable sides.
 
 A block can override its targeting outline with `shapes`. The declared outline also controls render
 solidity, face occlusion and default lighting: an occluding full cube is solid and blocks light; a partial
