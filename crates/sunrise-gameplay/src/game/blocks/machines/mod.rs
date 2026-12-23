@@ -103,7 +103,9 @@ pub(in crate::game) enum Insertion {
     /// The pull transaction keeps just the receiving hopper's slot.
     Pull,
     /// A capability write may need to keep the whole entity.
-    Capability,
+    /// When `Some(ticked)`, the transfer comes from a hopper whose last `tickedGameTime` was
+    /// `ticked`, applying vanilla's 7-or-8-tick cooldown rule on an empty vanilla hopper target.
+    Capability(Option<i64>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -400,7 +402,7 @@ impl ServerGame<'_> {
         }
         // Capability operations use the same saved slot as hoppers, but may first
         // access a pot that still has loot. Discovery never reaches this write path.
-        if view.kind == Kind::Pot && matches!(insertion, Insertion::Capability) {
+        if view.kind == Kind::Pot && matches!(insertion, Insertion::Capability(_)) {
             let pos = view.first.0;
             let at = [pos.0, pos.1, pos.2];
             if spill::saved_entity(&lp.common.lv.world, at)
@@ -418,22 +420,26 @@ impl ServerGame<'_> {
             }
         }
         let c = self.containers(lp);
-        let (from_hopper, count) = match insertion {
-            Insertion::Automation(from_hopper) => (from_hopper, stack.count),
-            Insertion::Pull | Insertion::Capability => {
+        let count = match insertion {
+            Insertion::Automation(_) => stack.count,
+            Insertion::Pull => {
                 let count = c.insertion_room(view, slot, &stack).min(stack.count);
                 if count == 0 {
                     return (Some(stack), MoveIn::Skipped);
                 }
-                if matches!(insertion, Insertion::Pull) {
-                    let Some((pos, index)) = view.locate(slot) else {
-                        return (Some(stack), MoveIn::Blocked);
-                    };
-                    self.journal_block_entity_slot(lp, pos, index);
-                } else {
-                    self.journal_view_slot(lp, view, slot);
+                let Some((pos, index)) = view.locate(slot) else {
+                    return (Some(stack), MoveIn::Blocked);
+                };
+                self.journal_block_entity_slot(lp, pos, index);
+                count
+            }
+            Insertion::Capability(_) => {
+                let count = c.insertion_room(view, slot, &stack).min(stack.count);
+                if count == 0 {
+                    return (Some(stack), MoveIn::Skipped);
                 }
-                (None, count)
+                self.journal_view_slot(lp, view, slot);
+                count
             }
         };
         self.unpack_inventory_slot(lp, view, slot);
@@ -505,7 +511,7 @@ impl ServerGame<'_> {
             let pos = view.first.0;
             Self::set_pot_slot(self.common.res.items(), &mut tag, item);
             spill::put_saved_entity(&mut lp.common.lv.world, [pos.0, pos.1, pos.2], tag);
-            if !matches!(insertion, Insertion::Capability) {
+            if !matches!(insertion, Insertion::Capability(_)) {
                 self.mark_block_entity_updated(lp, pos);
             }
         }
@@ -523,7 +529,13 @@ impl ServerGame<'_> {
         }
         if success && was_empty && view.kind == Kind::Hopper {
             let dest = view.first.0;
-            let from_ticked = from_hopper.and_then(|p| lp.lv.hoppers.get(&p).map(|h| h.ticked));
+            let from_ticked = match insertion {
+                Insertion::Automation(from_hopper) => {
+                    from_hopper.and_then(|p| lp.lv.hoppers.get(&p).map(|h| h.ticked))
+                }
+                Insertion::Pull => None,
+                Insertion::Capability(source_ticked) => source_ticked,
+            };
             let state = lp.lv.hoppers.entry(dest).or_default();
             if state.cooldown <= 8 {
                 let skip = i32::from(from_ticked.is_some_and(|t| state.ticked >= t));

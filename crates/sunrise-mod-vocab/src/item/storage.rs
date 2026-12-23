@@ -97,6 +97,21 @@ pub trait ItemStorage {
         resource: &ItemResource,
         amount: u64,
     ) -> Result<u64, StorageError>;
+    /// Like [`Self::insert`], when the transfer comes from a hopper whose last ticked game time
+    /// was `source_ticked_game_time` (`HopperBlockEntity.tickedGameTime`), applying vanilla's
+    /// 7-or-8-tick transfer cooldown rule when the target is an empty vanilla hopper.
+    ///
+    /// The default delegates to [`Self::insert`].
+    fn insert_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        resource: &ItemResource,
+        amount: u64,
+        _source_ticked_game_time: i64,
+    ) -> Result<u64, StorageError> {
+        self.insert(host, tx, resource, amount)
+    }
     /// Takes up to `amount` of `resource` out, in transaction `tx`: how much came out, never more
     /// than `amount`. A mismatched `tx` returns `Err(StorageError::InvalidContext)`.
     fn extract(
@@ -206,6 +221,25 @@ impl ItemStorage for Capability<dyn ItemStorage> {
                 owner: self.owner(),
             })
     }
+    fn insert_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        resource: &ItemResource,
+        amount: u64,
+        source_ticked_game_time: i64,
+    ) -> Result<u64, StorageError> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(StorageError::InvalidContext);
+        }
+        let moved =
+            self.handler
+                .insert_from_hopper(host, tx, resource, amount, source_ticked_game_time)?;
+        self.checked(moved, amount, resource)
+            .ok_or_else(|| StorageError::Overanswered {
+                owner: self.owner(),
+            })
+    }
     fn extract(
         &self,
         host: &mut dyn ServerHost,
@@ -261,7 +295,26 @@ impl ItemStorage for GameStorage {
             return Err(StorageError::InvalidContext);
         }
         Ok(crate::backend_mut_of(host)
-            .map_or(0, |b| b.container_insert_kind(self.0, resource, amount, tx))
+            .map_or(0, |b| {
+                b.container_insert_kind(self.0, resource, amount, None, tx)
+            })
+            .min(amount))
+    }
+    fn insert_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        resource: &ItemResource,
+        amount: u64,
+        source_ticked_game_time: i64,
+    ) -> Result<u64, StorageError> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(StorageError::InvalidContext);
+        }
+        Ok(crate::backend_mut_of(host)
+            .map_or(0, |b| {
+                b.container_insert_kind(self.0, resource, amount, Some(source_ticked_game_time), tx)
+            })
             .min(amount))
     }
     fn extract(
@@ -302,6 +355,42 @@ impl Slots {
     /// What slot `index` holds when it holds `resource`.
     fn holds(&self, host: &mut dyn ServerHost, index: usize, resource: &ItemResource) -> bool {
         self.0.resource(host, index).as_ref() == Some(resource)
+    }
+
+    fn insert_with_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        resource: &ItemResource,
+        amount: u64,
+        hopper_ticked: Option<i64>,
+    ) -> Result<u64, StorageError> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(StorageError::InvalidContext);
+        }
+        let mut left = amount;
+        for (inserting, held) in [(None, Some(resource)), (Some(resource), None)] {
+            if left == 0 {
+                break;
+            }
+            let mut indices = 0..self.0.size(host);
+            while left > 0 {
+                let Some(index) = advance_transfer_index(&self.0, host, &mut indices, inserting)
+                else {
+                    break;
+                };
+                if self.0.resource(host, index).as_ref() == held {
+                    let ask = left.min(u64::from(u32::MAX)) as u32;
+                    let range = index..indices.end;
+                    let (wrote, next) =
+                        insert_candidate(&self.0, host, tx, range, resource, ask, hopper_ticked)
+                            .map_err(storage_error_from_tx)?;
+                    indices.start = next;
+                    left -= u64::from(wrote.min(ask));
+                }
+            }
+        }
+        Ok(amount - left)
     }
 }
 
@@ -356,31 +445,17 @@ impl ItemStorage for Slots {
         resource: &ItemResource,
         amount: u64,
     ) -> Result<u64, StorageError> {
-        if !host.transaction_matches(Some(tx)) {
-            return Err(StorageError::InvalidContext);
-        }
-        let mut left = amount;
-        for (inserting, held) in [(None, Some(resource)), (Some(resource), None)] {
-            if left == 0 {
-                break;
-            }
-            let mut indices = 0..self.0.size(host);
-            while left > 0 {
-                let Some(index) = advance_transfer_index(&self.0, host, &mut indices, inserting)
-                else {
-                    break;
-                };
-                if self.0.resource(host, index).as_ref() == held {
-                    let ask = left.min(u64::from(u32::MAX)) as u32;
-                    let (wrote, next) =
-                        insert_candidate(&self.0, host, tx, index..indices.end, resource, ask)
-                            .map_err(storage_error_from_tx)?;
-                    indices.start = next;
-                    left -= u64::from(wrote.min(ask));
-                }
-            }
-        }
-        Ok(amount - left)
+        self.insert_with_hopper(host, tx, resource, amount, None)
+    }
+    fn insert_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        resource: &ItemResource,
+        amount: u64,
+        source_ticked_game_time: i64,
+    ) -> Result<u64, StorageError> {
+        self.insert_with_hopper(host, tx, resource, amount, Some(source_ticked_game_time))
     }
     fn extract(
         &self,
@@ -712,6 +787,100 @@ mod tests {
         });
         assert!(aborted.is_err());
         assert_eq!(storage.amount(host, &r[0]), Ok(10));
+    }
+
+    #[test]
+    fn a_hopper_insert_into_slots_carries_its_tick_and_skips_a_refused_range() {
+        /// Refuses every slot at once, noting the slot and hopper tick it was asked with.
+        struct Refuses(Rc<RefCell<Vec<(usize, i64)>>>);
+        impl ResourceHandler<ItemResource> for Refuses {
+            fn size(&self, _: &mut dyn ServerHost) -> usize {
+                usize::MAX
+            }
+            fn next_transfer_index(
+                &self,
+                _: &mut dyn ServerHost,
+                indices: std::ops::Range<usize>,
+                inserting: Option<&ItemResource>,
+            ) -> Option<usize> {
+                inserting.map(|_| indices.start)
+            }
+            fn resource(&self, _: &mut dyn ServerHost, _: usize) -> Option<ItemResource> {
+                None
+            }
+            fn amount(&self, _: &mut dyn ServerHost, _: usize) -> u32 {
+                0
+            }
+            fn capacity(&self, _: &mut dyn ServerHost, _: usize, _: Option<&ItemResource>) -> u32 {
+                64
+            }
+            fn insert_at(
+                &self,
+                _: &mut dyn ServerHost,
+                _: &TransactionContext,
+                _: usize,
+                _: &ItemResource,
+                _: u32,
+            ) -> Result<u32, TransactionError<crate::Overanswered>> {
+                panic!("a hopper's insert dropped its tick or walked the refused slots")
+            }
+            fn insert_at_in_range_from_hopper(
+                &self,
+                _: &mut dyn ServerHost,
+                _: &TransactionContext,
+                indices: std::ops::Range<usize>,
+                _: &ItemResource,
+                _: u32,
+                ticked: i64,
+            ) -> Result<(u32, usize), TransactionError<crate::Overanswered>> {
+                self.0.borrow_mut().push((indices.start, ticked));
+                Ok((0, indices.end))
+            }
+            fn extract_at(
+                &self,
+                _: &mut dyn ServerHost,
+                _: &TransactionContext,
+                _: usize,
+                _: &ItemResource,
+                _: u32,
+            ) -> Result<u32, TransactionError<crate::Overanswered>> {
+                Ok(0)
+            }
+        }
+
+        let (mut host, r) = host_with(&["minecraft:stone"]);
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let storage = Slots(Capability {
+            handler: Box::new(Refuses(asked.clone())),
+            owner: None,
+        });
+        let went = host.transaction(|host, tx| storage.insert_from_hopper(host, tx, &r[0], 5, 9));
+        assert_eq!(went, Ok(0));
+        assert_eq!(asked.take(), [(0, 9)]);
+
+        // A holder already storing a different type under the key refuses every write to it.
+        crate::parts::install_attachment_fixture(
+            "storage_test",
+            crate::AttachmentDescriptor::new("storage_test:items", || 0u32),
+        )
+        .set(
+            &mut host as &mut dyn ServerHost,
+            crate::Holder::Chunk([2, 3]),
+            7,
+        )
+        .unwrap();
+        let items = crate::parts::install_attachment_fixture(
+            "storage_test",
+            crate::AttachmentDescriptor::new("storage_test:items", crate::StackList::new),
+        );
+        let holder = crate::Holder::Chunk([2, 3]);
+        let attached = crate::AttachedItems::new(&items, holder, usize::MAX, 64, |_| true);
+        let storage = Slots(Capability {
+            handler: Box::new(attached),
+            owner: None,
+        });
+        let went = host.transaction(|host, tx| storage.insert_from_hopper(host, tx, &r[0], 5, 9));
+        assert_eq!(went, Ok(0));
     }
 
     #[test]

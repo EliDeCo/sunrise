@@ -1,6 +1,7 @@
 //! Stock resource handlers and `ResourceHandlerUtil`-style transfer helpers: `Some(tx)`/`None` transaction-checked writes and rollback probes, with read-only `(&dyn Host, &R)` filters.
 use crate::content::resource::{
-    advance_transfer_index, checked_transfer, in_turn, insert_candidate, uniform_slots_end,
+    advance_transfer_index, checked_transfer, in_turn, insert_candidate, insert_in_order,
+    uniform_slots_end,
 };
 use crate::{
     Capability, Host, HostTransaction, Overanswered, ResourceHandler, ServerHost, StorageSlot,
@@ -58,6 +59,27 @@ impl<R> CombinedResourceHandler<R> {
             start -= size;
         }
         None
+    }
+
+    fn insert_range(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        indices: Range<usize>,
+        resource: &R,
+        amount: u32,
+        hopper_ticked: Option<i64>,
+    ) -> Result<(u32, usize), TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        let Some((handler, relative)) = self.locate_range(indices.clone()) else {
+            return Ok((0, indices.end));
+        };
+        let offset = indices.start - relative.start;
+        let (wrote, next) =
+            insert_candidate(handler, host, tx, relative, resource, amount, hopper_ticked)?;
+        Ok((wrote, offset + next))
     }
 }
 
@@ -133,6 +155,22 @@ impl<R> ResourceHandler<R> for CombinedResourceHandler<R> {
             handler.insert_at(host, tx, at, resource, amount)
         })
     }
+    fn insert_at_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        index: usize,
+        resource: &R,
+        amount: u32,
+        source_ticked_game_time: i64,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        self.locate(index).map_or(Ok(0), |(handler, at)| {
+            handler.insert_at_from_hopper(host, tx, at, resource, amount, source_ticked_game_time)
+        })
+    }
     fn insert_at_in_range(
         &self,
         host: &mut dyn ServerHost,
@@ -141,15 +179,19 @@ impl<R> ResourceHandler<R> for CombinedResourceHandler<R> {
         resource: &R,
         amount: u32,
     ) -> Result<(u32, usize), TransactionError<Overanswered>> {
-        if !host.transaction_matches(Some(tx)) {
-            return Err(TransactionError::InvalidContext);
-        }
-        let Some((handler, relative)) = self.locate_range(indices.clone()) else {
-            return Ok((0, indices.end));
-        };
-        let offset = indices.start - relative.start;
-        let (wrote, next) = insert_candidate(handler, host, tx, relative, resource, amount)?;
-        Ok((wrote, offset + next))
+        self.insert_range(host, tx, indices, resource, amount, None)
+    }
+    fn insert_at_in_range_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        indices: Range<usize>,
+        resource: &R,
+        amount: u32,
+        source_ticked_game_time: i64,
+    ) -> Result<(u32, usize), TransactionError<Overanswered>> {
+        let ticked = Some(source_ticked_game_time);
+        self.insert_range(host, tx, indices, resource, amount, ticked)
     }
     fn extract_at(
         &self,
@@ -182,6 +224,27 @@ impl<R> ResourceHandler<R> for CombinedResourceHandler<R> {
             amount,
             |_| handlers.next(),
             |host, tx, (handler, _), left| handler.insert(host, tx, resource, left),
+        )
+    }
+    fn insert_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        resource: &R,
+        amount: u32,
+        source_ticked_game_time: i64,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        let mut handlers = self.handlers.iter();
+        in_turn(
+            host,
+            amount,
+            |_| handlers.next(),
+            |host, tx, (handler, _), left| {
+                handler.insert_from_hopper(host, tx, resource, left, source_ticked_game_time)
+            },
         )
     }
     fn extract(
@@ -261,6 +324,28 @@ impl<R> ResourceHandler<R> for CombinedResourceHandler<R> {
 ///     ) -> Result<(u32, usize), TransactionError<Overanswered>> {
 ///         self.0.insert_at_in_range(host, tx, indices, resource, amount)
 ///     }
+///     fn insert_at_from_hopper(
+///         &self,
+///         host: &mut dyn ServerHost,
+///         tx: &TransactionContext,
+///         index: usize,
+///         resource: &R,
+///         amount: u32,
+///         ticked: i64,
+///     ) -> Result<u32, TransactionError<Overanswered>> {
+///         self.0.insert_at_from_hopper(host, tx, index, resource, amount, ticked)
+///     }
+///     fn insert_at_in_range_from_hopper(
+///         &self,
+///         host: &mut dyn ServerHost,
+///         tx: &TransactionContext,
+///         indices: Range<usize>,
+///         resource: &R,
+///         amount: u32,
+///         ticked: i64,
+///     ) -> Result<(u32, usize), TransactionError<Overanswered>> {
+///         self.0.insert_at_in_range_from_hopper(host, tx, indices, resource, amount, ticked)
+///     }
 ///     fn extract_at(
 ///         &self,
 ///         host: &mut dyn ServerHost,
@@ -273,6 +358,9 @@ impl<R> ResourceHandler<R> for CombinedResourceHandler<R> {
 ///     }
 ///     fn insert(&self, host: &mut dyn ServerHost, tx: &TransactionContext, r: &R, n: u32) -> Result<u32, TransactionError<Overanswered>> {
 ///         self.0.insert(host, tx, r, n)
+///     }
+///     fn insert_from_hopper(&self, host: &mut dyn ServerHost, tx: &TransactionContext, r: &R, n: u32, ticked: i64) -> Result<u32, TransactionError<Overanswered>> {
+///         self.0.insert_from_hopper(host, tx, r, n, ticked)
 ///     }
 ///     fn extract(&self, host: &mut dyn ServerHost, tx: &TransactionContext, r: &R, n: u32) -> Result<u32, TransactionError<Overanswered>> {
 ///         self.0.extract(host, tx, r, n)
@@ -314,6 +402,28 @@ impl<R> RangedResourceHandler<R> {
     fn inner_range(&self, indices: Range<usize>) -> Range<usize> {
         let len = self.range.len();
         (self.range.start + indices.start.min(len))..(self.range.start + indices.end.min(len))
+    }
+
+    fn insert_range(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        indices: Range<usize>,
+        resource: &R,
+        amount: u32,
+        hopper_ticked: Option<i64>,
+    ) -> Result<(u32, usize), TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        let relative = self.inner_range(indices.clone());
+        if relative.is_empty() {
+            return Ok((0, indices.end));
+        }
+        let handler = self.handler.as_ref();
+        let (wrote, next) =
+            insert_candidate(handler, host, tx, relative, resource, amount, hopper_ticked)?;
+        Ok((wrote, next - self.range.start))
     }
 }
 
@@ -373,6 +483,24 @@ impl<R> ResourceHandler<R> for RangedResourceHandler<R> {
             self.handler.insert_at(host, tx, at, resource, amount)
         })
     }
+    fn insert_at_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        index: usize,
+        resource: &R,
+        amount: u32,
+        source_ticked_game_time: i64,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        let ticked = source_ticked_game_time;
+        self.inner(index).map_or(Ok(0), |at| {
+            self.handler
+                .insert_at_from_hopper(host, tx, at, resource, amount, ticked)
+        })
+    }
     fn insert_at_in_range(
         &self,
         host: &mut dyn ServerHost,
@@ -381,16 +509,30 @@ impl<R> ResourceHandler<R> for RangedResourceHandler<R> {
         resource: &R,
         amount: u32,
     ) -> Result<(u32, usize), TransactionError<Overanswered>> {
-        if !host.transaction_matches(Some(tx)) {
-            return Err(TransactionError::InvalidContext);
-        }
-        let relative = self.inner_range(indices.clone());
-        if relative.is_empty() {
-            return Ok((0, indices.end));
-        }
-        let (wrote, next) =
-            insert_candidate(self.handler.as_ref(), host, tx, relative, resource, amount)?;
-        Ok((wrote, next - self.range.start))
+        self.insert_range(host, tx, indices, resource, amount, None)
+    }
+    fn insert_at_in_range_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        indices: Range<usize>,
+        resource: &R,
+        amount: u32,
+        source_ticked_game_time: i64,
+    ) -> Result<(u32, usize), TransactionError<Overanswered>> {
+        let ticked = Some(source_ticked_game_time);
+        self.insert_range(host, tx, indices, resource, amount, ticked)
+    }
+    fn insert_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        resource: &R,
+        amount: u32,
+        source_ticked_game_time: i64,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        let ticked = Some(source_ticked_game_time);
+        insert_in_order(self, host, tx, resource, amount, ticked)
     }
     fn extract_at(
         &self,
@@ -735,7 +877,7 @@ fn try_insert_stacking<R>(
             if matches {
                 let left = amount - done;
                 let (wrote, next) =
-                    insert_candidate(handler, host, tx, index..indices.end, resource, left)
+                    insert_candidate(handler, host, tx, index..indices.end, resource, left, None)
                         .map_err(|error| endpoint.attribute(error))?;
                 indices.start = next;
                 done += checked_transfer(wrote, left)

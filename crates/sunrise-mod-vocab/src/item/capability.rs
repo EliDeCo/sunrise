@@ -5,6 +5,7 @@
 //! it keeps its state where the game keeps the block entity's (its slots, its saved compound, its
 //! attachments).
 use super::item_stack::read_stack_view;
+use crate::content::resource::insert_in_order;
 use crate::{
     Answer, BlockEntityRef, BlockEntityTypeKey, BlockProviders, BlockState, Direction,
     ItemResource, LevelHost, LevelRef, Overanswered, ResourceHandler, ServerHost, StorageSlot,
@@ -252,6 +253,51 @@ impl<R> ResourceHandler<R> for Capability<dyn ResourceHandler<R>> {
         )
     }
 
+    fn insert_at_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        index: usize,
+        resource: &R,
+        amount: u32,
+        source_ticked_game_time: i64,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        self.check_resource_transfer(
+            self.handler.insert_at_from_hopper(
+                host,
+                tx,
+                index,
+                resource,
+                amount,
+                source_ticked_game_time,
+            ),
+            amount,
+            "insert_at_from_hopper",
+        )
+    }
+
+    fn insert_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        resource: &R,
+        amount: u32,
+        source_ticked_game_time: i64,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        self.check_resource_transfer(
+            self.handler
+                .insert_from_hopper(host, tx, resource, amount, source_ticked_game_time),
+            amount,
+            "insert_from_hopper",
+        )
+    }
+
     fn insert_at_in_range(
         &self,
         host: &mut dyn ServerHost,
@@ -273,6 +319,37 @@ impl<R> ResourceHandler<R> for Capability<dyn ResourceHandler<R>> {
             )),
             Err(error) => Err(self
                 .check_resource_transfer(Err(error), amount, "insert_at_in_range")
+                .unwrap_err()),
+        }
+    }
+
+    fn insert_at_in_range_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        indices: Range<usize>,
+        resource: &R,
+        amount: u32,
+        source_ticked_game_time: i64,
+    ) -> Result<(u32, usize), TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        let operation = "insert_at_in_range_from_hopper";
+        match self.handler.insert_at_in_range_from_hopper(
+            host,
+            tx,
+            indices,
+            resource,
+            amount,
+            source_ticked_game_time,
+        ) {
+            Ok((answer, next)) => Ok((
+                self.check_resource_transfer(Ok(answer), amount, operation)?,
+                next,
+            )),
+            Err(error) => Err(self
+                .check_resource_transfer(Err(error), amount, operation)
                 .unwrap_err()),
         }
     }
@@ -430,6 +507,32 @@ pub const ITEMS: CapabilityKey<dyn ResourceHandler<ItemResource>> = CapabilityKe
 /// The game's own [`ITEMS`]: the container slots or composter port `.side` reaches, by the
 /// rules hoppers follow.
 struct GameItems(BlockSide);
+impl GameItems {
+    fn insert_at_with_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        index: usize,
+        resource: &ItemResource,
+        amount: u32,
+        hopper_ticked: Option<i64>,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        if !host.transaction_matches(Some(tx)) {
+            return Err(TransactionError::InvalidContext);
+        }
+        if amount == 0 {
+            return Ok(0);
+        }
+        let Some(backend) = backend_mut_of(host) else {
+            return Ok(0);
+        };
+        let Ok(rest) = backend.container_insert(self.0, index, resource, amount, hopper_ticked, tx)
+        else {
+            return Ok(0);
+        };
+        Ok(amount - rest.map_or(0, |rest| rest.count().min(amount)))
+    }
+}
 impl ResourceHandler<ItemResource> for GameItems {
     fn set_max_stack_size(
         &self,
@@ -493,19 +596,55 @@ impl ResourceHandler<ItemResource> for GameItems {
         resource: &ItemResource,
         amount: u32,
     ) -> Result<u32, TransactionError<Overanswered>> {
+        self.insert_at_with_hopper(host, tx, index, resource, amount, None)
+    }
+    fn insert_at_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        index: usize,
+        resource: &ItemResource,
+        amount: u32,
+        source_ticked_game_time: i64,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        self.insert_at_with_hopper(
+            host,
+            tx,
+            index,
+            resource,
+            amount,
+            Some(source_ticked_game_time),
+        )
+    }
+    fn insert_at_in_range_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        indices: Range<usize>,
+        resource: &ItemResource,
+        amount: u32,
+        source_ticked_game_time: i64,
+    ) -> Result<(u32, usize), TransactionError<Overanswered>> {
         if !host.transaction_matches(Some(tx)) {
             return Err(TransactionError::InvalidContext);
         }
-        if amount == 0 {
-            return Ok(0);
+        if indices.is_empty() {
+            return Ok((0, indices.end));
         }
-        let Some(backend) = backend_mut_of(host) else {
-            return Ok(0);
-        };
-        let Ok(rest) = backend.container_insert(self.0, index, resource, amount, tx) else {
-            return Ok(0);
-        };
-        Ok(amount - rest.map_or(0, |rest| rest.count().min(amount)))
+        let (index, ticked) = (indices.start, Some(source_ticked_game_time));
+        let wrote = self.insert_at_with_hopper(host, tx, index, resource, amount, ticked)?;
+        Ok((wrote, index + 1))
+    }
+    fn insert_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        resource: &ItemResource,
+        amount: u32,
+        source_ticked_game_time: i64,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        let ticked = Some(source_ticked_game_time);
+        insert_in_order(self, host, tx, resource, amount, ticked)
     }
     fn extract_at(
         &self,

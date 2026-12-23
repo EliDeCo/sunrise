@@ -1216,3 +1216,179 @@ fn transfers_and_probes_report_a_refused_scope_on_every_attempt() {
         );
     }
 }
+
+/// Places what it is given its own way: only its slot-less insert may run.
+struct PlacesItsOwnWay(Rc<RefCell<Vec<u32>>>);
+
+impl ResourceHandler<Chemical> for PlacesItsOwnWay {
+    fn size(&self, _: &mut dyn ServerHost) -> usize {
+        2
+    }
+    fn resource(&self, _: &mut dyn ServerHost, _: usize) -> Option<Chemical> {
+        None
+    }
+    fn amount(&self, _: &mut dyn ServerHost, _: usize) -> u32 {
+        0
+    }
+    fn capacity(&self, _: &mut dyn ServerHost, _: usize, _: Option<&Chemical>) -> u32 {
+        100
+    }
+    fn insert_at(
+        &self,
+        _: &mut dyn ServerHost,
+        _: &TransactionContext,
+        _: usize,
+        _: &Chemical,
+        _: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        panic!("a hopper's insert walked the slots past the handler's own insert")
+    }
+    fn extract_at(
+        &self,
+        _: &mut dyn ServerHost,
+        _: &TransactionContext,
+        _: usize,
+        _: &Chemical,
+        _: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        Ok(0)
+    }
+    fn insert(
+        &self,
+        _: &mut dyn ServerHost,
+        _: &TransactionContext,
+        _: &Chemical,
+        amount: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        self.0.borrow_mut().push(amount);
+        Ok(amount.min(30))
+    }
+}
+
+#[test]
+fn a_hopper_insert_uses_the_handlers_own_insert() {
+    let mut fake = FakeHost::new();
+    let host: &mut dyn ServerHost = &mut fake;
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let own = || Box::new(PlacesItsOwnWay(asked.clone())) as Box<dyn ResourceHandler<Chemical>>;
+
+    let plain = own();
+    let went = host.transaction(|host, tx| plain.insert_from_hopper(host, tx, &HYDROGEN, 50, 9));
+    assert_eq!(went, Ok(30));
+    assert_eq!(asked.take(), [50]);
+
+    let provided = Capability {
+        handler: own(),
+        owner: None,
+    };
+    let went = host.transaction(|host, tx| provided.insert_from_hopper(host, tx, &HYDROGEN, 50, 9));
+    assert_eq!(went, Ok(30));
+    assert_eq!(asked.take(), [50]);
+
+    let combined = CombinedResourceHandler::new(host, vec![own(), own()]);
+    let went = host.transaction(|host, tx| combined.insert_from_hopper(host, tx, &HYDROGEN, 50, 9));
+    assert_eq!(went, Ok(50));
+    assert_eq!(asked.take(), [50, 20]);
+}
+
+/// Three empty slots of 10 that note the slot and hopper tick of each insertion.
+struct NotesTicks(Rc<RefCell<Vec<(usize, Option<i64>)>>>);
+
+impl ResourceHandler<Chemical> for NotesTicks {
+    fn size(&self, _: &mut dyn ServerHost) -> usize {
+        3
+    }
+    fn resource(&self, _: &mut dyn ServerHost, _: usize) -> Option<Chemical> {
+        None
+    }
+    fn amount(&self, _: &mut dyn ServerHost, _: usize) -> u32 {
+        0
+    }
+    fn capacity(&self, _: &mut dyn ServerHost, _: usize, _: Option<&Chemical>) -> u32 {
+        10
+    }
+    fn insert_at(
+        &self,
+        _: &mut dyn ServerHost,
+        _: &TransactionContext,
+        index: usize,
+        _: &Chemical,
+        amount: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        self.0.borrow_mut().push((index, None));
+        Ok(amount.min(10))
+    }
+    fn insert_at_from_hopper(
+        &self,
+        _: &mut dyn ServerHost,
+        _: &TransactionContext,
+        index: usize,
+        _: &Chemical,
+        amount: u32,
+        ticked: i64,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        self.0.borrow_mut().push((index, Some(ticked)));
+        Ok(amount.min(10))
+    }
+    fn insert_at_in_range_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        indices: Range<usize>,
+        resource: &Chemical,
+        amount: u32,
+        ticked: i64,
+    ) -> Result<(u32, usize), TransactionError<Overanswered>> {
+        let index = indices.start;
+        let wrote = self.insert_at_from_hopper(host, tx, index, resource, amount, ticked)?;
+        Ok((wrote, index + 1))
+    }
+    fn extract_at(
+        &self,
+        _: &mut dyn ServerHost,
+        _: &TransactionContext,
+        _: usize,
+        _: &Chemical,
+        _: u32,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        Ok(0)
+    }
+}
+
+#[test]
+fn wrappers_forward_the_hopper_tick_with_remapped_indices() {
+    let mut fake = FakeHost::new();
+    let host: &mut dyn ServerHost = &mut fake;
+    let notes = Rc::new(RefCell::new(Vec::new()));
+    let provided = Capability {
+        handler: Box::new(NotesTicks(notes.clone())) as Box<dyn ResourceHandler<Chemical>>,
+        owner: None,
+    };
+    let tanks = Tanks::new(vec![Some((HYDROGEN, 100))]);
+    let combined = CombinedResourceHandler::new(host, vec![Box::new(tanks), Box::new(provided)]);
+    // Slots 1 and 2 of the noted handler, behind a full tank in slot 0 of the combined one.
+    let ranged = RangedResourceHandler::of(host, Box::new(combined), 2..4).unwrap();
+
+    let went = host.transaction(|host, tx| ranged.insert_from_hopper(host, tx, &HYDROGEN, 15, 7));
+    assert_eq!(went, Ok(15));
+    assert_eq!(notes.take(), [(1, Some(7)), (2, Some(7))]);
+
+    let went =
+        host.transaction(|host, tx| ranged.insert_at_from_hopper(host, tx, 1, &HYDROGEN, 15, 7));
+    assert_eq!(went, Ok(10));
+    assert_eq!(notes.take(), [(2, Some(7))]);
+
+    let went = host.transaction(|host, tx| {
+        ranged.insert_at_in_range_from_hopper(host, tx, 0..2, &HYDROGEN, 15, 7)
+    });
+    assert_eq!(went, Ok((10, 1)));
+    assert_eq!(notes.take(), [(1, Some(7))]);
+
+    let went = host.transaction(|host, tx| {
+        ranged.insert_at_in_range_from_hopper(host, tx, 2..2, &HYDROGEN, 15, 7)
+    });
+    assert_eq!(went, Ok((0, 2)));
+    let went = host.transaction(|host, tx| ranged.insert(host, tx, &HYDROGEN, 15));
+    assert_eq!(went, Ok(15));
+    assert_eq!(notes.take(), [(1, None), (2, None)]);
+}

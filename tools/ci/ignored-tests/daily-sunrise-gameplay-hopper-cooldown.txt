@@ -1,0 +1,4 @@
+# Daily-lane tests (PACKAGE TEST TARGET daily REASON; exact sorted libtest identities, checked in CI).
+sunrise-gameplay game::server_side::machines::native_items::hopper_cooldown_tests::hopper_source_insert_keeps_its_cooldown_rule_through_wrapped_handlers lib daily resources
+sunrise-gameplay game::server_side::machines::native_items::hopper_cooldown_tests::hopper_source_insert_leaves_filled_or_custom_cooldown_and_rolls_back lib daily resources
+sunrise-gameplay game::server_side::machines::native_items::hopper_cooldown_tests::hopper_source_insert_sets_seven_or_eight_tick_cooldown_by_build_order lib daily resources

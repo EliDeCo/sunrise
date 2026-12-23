@@ -488,13 +488,15 @@ pub trait ItemsBackendMut {
     /// Side: server.
     /// Puts up to `amount` of `resource` into slot `slot` of those `at`'s side reaches, as a hopper
     /// would (`canPlaceItem`, the slot's limit, the same item and components), in transaction
-    /// `tx`; what didn't fit.
+    /// `tx`; what didn't fit. When `hopper_ticked` is `Some(tick)`, applies vanilla's 7-or-8-tick
+    /// cooldown rule for a source hopper whose last `tickedGameTime` was `tick`.
     fn container_insert(
         &mut self,
         at: BlockSide,
         slot: usize,
         resource: &ItemResource,
         amount: u32,
+        hopper_ticked: Option<i64>,
         tx: &TransactionContext,
     ) -> Result<Option<ItemStack>, StackWriteError>;
     /// Side: server.
@@ -510,12 +512,14 @@ pub trait ItemsBackendMut {
     /// Side: server.
     /// Puts up to `amount` of `resource` into the slots `at`'s side reaches, as hoppers fill
     /// them, the slots holding it first and then the empty ones, in transaction `tx`, in one
-    /// pass: how much went in.
+    /// pass: how much went in. When `hopper_ticked` is `Some(tick)`, applies vanilla's 7-or-8-tick
+    /// cooldown rule for a source hopper whose last `tickedGameTime` was `tick`.
     fn container_insert_kind(
         &mut self,
         at: BlockSide,
         resource: &ItemResource,
         amount: u64,
+        hopper_ticked: Option<i64>,
         tx: &TransactionContext,
     ) -> u64;
     /// Side: server.
