@@ -5,7 +5,6 @@ use mod_api::{
     RegistrationContext, SignDefaultText, SignDefaultTextEvent, SignSideDefault,
 };
 use std::cell::Cell;
-use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
 use sunrise_gameplay_common::game::native_hooks::SharedGameExt1 as _;
 use sunrise_level::containers::BlockEntity;
 
@@ -158,10 +157,13 @@ fn a_mod_chooses_a_new_content_signs_text() {
                 assert_eq!(sign_of(Some(loaded)).front.lines, saved.front.lines);
                 assert_eq!(CALLS.with(Cell::get), calls);
 
-                // Decoding a content sign with one side missing or unreadable keeps its declared
-                // text colour and glow (chunk / structure load path), while vanilla stays black.
+                // Decoding a sign with a missing side matches vanilla `SignBlockEntity.loadAdditional`:
+                // missing sides decode as `SignText.EMPTY` (black, unlit) without asking the hook.
                 let one_side = sunrise_core::nbt::Tag::compound([
-                    ("id", sunrise_core::nbt::Tag::String("minecraft:sign".into())),
+                    (
+                        "id",
+                        sunrise_core::nbt::Tag::String("minecraft:sign".into()),
+                    ),
                     ("x", sunrise_core::nbt::Tag::Int(1)),
                     ("y", sunrise_core::nbt::Tag::Int(64)),
                     ("z", sunrise_core::nbt::Tag::Int(1)),
@@ -178,98 +180,13 @@ fn a_mod_chooses_a_new_content_signs_text() {
                         )]),
                     ),
                 ]);
-                let (_, plain_loaded) =
-                    sunrise_sim::save::decode_block_entity_for_block(&one_side, PLAIN).unwrap();
+                let (_, partial_loaded) =
+                    sunrise_sim::save::decode_block_entity_for_block(&one_side, BOARD).unwrap();
                 assert_eq!(
-                    text(&sign_of(Some(plain_loaded))),
-                    ((15, false, line(&["Only front"])), (3, true, line(&[])))
-                );
-                let (_, vanilla_loaded) = sunrise_sim::save::decode_block_entity_for_block(
-                    &one_side,
-                    "minecraft:oak_sign",
-                )
-                .unwrap();
-                assert_eq!(
-                    text(&sign_of(Some(vanilla_loaded))),
+                    text(&sign_of(Some(partial_loaded))),
                     ((15, false, line(&["Only front"])), (15, false, line(&[])))
                 );
-                let bad_side = sunrise_core::nbt::Tag::compound([
-                    ("id", sunrise_core::nbt::Tag::String("minecraft:sign".into())),
-                    ("x", sunrise_core::nbt::Tag::Int(1)),
-                    ("y", sunrise_core::nbt::Tag::Int(64)),
-                    ("z", sunrise_core::nbt::Tag::Int(1)),
-                    (
-                        "front_text",
-                        sunrise_core::nbt::Tag::compound([
-                            ("messages", sunrise_core::nbt::Tag::String("bad".into())),
-                            ("color", sunrise_core::nbt::Tag::String("yellow".into())),
-                        ]),
-                    ),
-                ]);
-                let (_, bad_loaded) =
-                    sunrise_sim::save::decode_block_entity_for_block(&bad_side, PLAIN).unwrap();
-                assert_eq!(text(&sign_of(Some(bad_loaded))), declared);
-
-                // Commands loading partial or unreadable sign NBT in a live level fill only the
-                // missing/unreadable sides from the block's default text and `sign_default_text`.
-                game.build_registries();
-                game.set_allow_commands(true);
-                lp.common.lv.world.chunks.insert(
-                    (0, 0),
-                    std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
-                );
-                assert!(game.run_command(lp, "forceload add 0 0 15 15"));
-                assert!(game.run_command(lp, "fill 2 63 2 5 63 2 stone"));
-                assert!(game.run_command(
-                    lp,
-                    r#"setblock 2 64 2 sign_text:plain{front_text:{messages:["Cmd","","",""]}}"#,
-                ));
-                assert_eq!(
-                    text(&sign_of(
-                        lp.common.lv.world.block_entities.get(&(2, 64, 2)).cloned()
-                    )),
-                    ((15, false, line(&["Cmd"])), (3, true, line(&[])))
-                );
-
-                assert!(game.run_command(
-                    lp,
-                    r#"setblock 3 64 2 sign_text:board{front_text:{messages:["Cmd","","",""]}}"#,
-                ));
-                assert_eq!(
-                    text(&sign_of(
-                        lp.common.lv.world.block_entities.get(&(3, 64, 2)).cloned()
-                    )),
-                    ((15, false, line(&["Cmd"])), (0, false, line(&["Back"])))
-                );
-
-                assert!(game.run_command(
-                    lp,
-                    r#"setblock 4 64 2 sign_text:board{front_text:{messages:"bad"}}"#,
-                ));
-                assert_eq!(
-                    text(&sign_of(
-                        lp.common.lv.world.block_entities.get(&(4, 64, 2)).cloned()
-                    )),
-                    (
-                        (14, true, line(&["Welcome", "to", "Ruby"])),
-                        (0, false, line(&["Back"]))
-                    )
-                );
-
-                let calls_before_full = CALLS.with(Cell::get);
-                assert!(game.run_command(
-                    lp,
-                    r#"setblock 5 64 2 sign_text:board{front_text:{messages:["F","","",""],color:"blue"},back_text:{messages:["B","","",""],color:"green"}}"#,
-                ));
-                assert_eq!(
-                    text(&sign_of(
-                        lp.common.lv.world.block_entities.get(&(5, 64, 2)).cloned()
-                    )),
-                    ((11, false, line(&["F"])), (13, false, line(&["B"])))
-                );
-                // Loading both readable sides does not call `sign_default_text` again during decode
-                // (one creation call from setblock before loading NBT is fine, zero extra decode calls).
-                assert!(CALLS.with(Cell::get) <= calls_before_full + 1);
+                assert_eq!(CALLS.with(Cell::get), calls);
             });
         });
     });

@@ -21,16 +21,14 @@ impl ServerGame<'_> {
 
     /// `save::decode_block_entity` for data loaded into the block at `pos`
     /// (`/setblock`, `/data`): a jigsaw without `joint` takes the default its
-    /// facing gives (`JigsawBlockEntity.loadAdditional`), and a content sign
-    /// with a missing or unreadable side takes its default text, which the
-    /// decode alone cannot know.
+    /// facing gives (`JigsawBlockEntity.loadAdditional`), which the decode
+    /// alone cannot know.
     pub(in crate::game) fn decode_block_entity_at(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
         pos: Pos,
         tag: &Tag,
     ) -> Option<(Pos, BlockEntity)> {
-        let state = lp.common.lv.world.block(pos.0, pos.1, pos.2);
         let (key, mut entity) = sunrise_sim::save::decode_block_entity_replacing(
             tag,
             &self
@@ -43,10 +41,6 @@ impl ServerGame<'_> {
             && let Some(front) = self.common.jigsaw_front(&lp.common, pos)
         {
             b.joint = JointType::default_for_front(&front);
-        }
-        if matches!(entity, BlockEntity::Sign(_)) {
-            use sunrise_gameplay_common::game::native_hooks::SharedGameExt1 as _;
-            self.apply_sign_defaults_for_missing_sides(lp, state, &mut entity, tag);
         }
         Some((key, entity))
     }

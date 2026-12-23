@@ -186,7 +186,7 @@ impl GameLevel<'_> {
             let mut answer = None;
             self.native_sign_default_text(state, &mut answer);
             if let Some(text) = answer {
-                apply_sign_default_text(sign, &text);
+                apply_sign_default_text(name, sign, &text);
             }
         }
         // `TestBlockEntity` and `StructureBlockEntity` take `mode` from the initial block state.
@@ -194,37 +194,6 @@ impl GameLevel<'_> {
             entity.take_state_mode(mode);
         }
         Some(entity)
-    }
-
-    /// Fills any missing or unreadable side of a loaded content sign from its
-    /// `sign_default_text` hook, keeping the block's declared defaults when the hook returns `None`.
-    pub fn apply_sign_defaults_for_missing_sides(
-        &self,
-        state: BlockStateId,
-        sign: &mut sunrise_level::signs_data::SignData,
-        tag: &Tag,
-    ) {
-        let Some(placed) = self.registry.state(state) else {
-            return;
-        };
-        if placed.name.starts_with("minecraft:") {
-            return;
-        }
-        let front_missing = !sunrise_level::signs_data::SignData::side_readable(tag, "front_text");
-        let back_missing = !sunrise_level::signs_data::SignData::side_readable(tag, "back_text");
-        if !front_missing && !back_missing {
-            return;
-        }
-        let mut answer = None;
-        self.native_sign_default_text(state, &mut answer);
-        if let Some(text) = answer {
-            if front_missing {
-                apply_sign_side_default(&mut sign.front, &text.front);
-            }
-            if back_missing {
-                apply_sign_side_default(&mut sign.back, &text.back);
-            }
-        }
     }
     /// Replaces the block at `pos` with `state` through `Level.setBlock`, as
     /// `Game::native_set_block` does for the Host, from a hook that gets the
@@ -492,8 +461,10 @@ pub fn block_entity_for_block(
     BlockEntity::for_block(name)
 }
 
-/// Applies one side of a mod's `sign_default_text` answer; an unknown colour keeps the existing side.
+/// Applies one side of a mod's `sign_default_text` answer; an unknown colour logs a warning and keeps the existing side.
 fn apply_sign_side_default(
+    block: &str,
+    side_name: &str,
     side: &mut sunrise_level::signs_data::SignText,
     answer: &mod_api::SignSideDefault,
 ) {
@@ -501,6 +472,10 @@ fn apply_sign_side_default(
         .iter()
         .position(|(name, _)| *name == answer.color)
     else {
+        log::warn!(
+            "sign_default_text on {block} ({side_name}): unknown dye colour {:?}, keeping declared side",
+            answer.color
+        );
         return;
     };
     side.color = color as u8;
@@ -520,11 +495,12 @@ fn apply_sign_side_default(
 
 /// Puts a mod's `sign_default_text` answer on a new sign; an unknown colour keeps that side's declared text.
 fn apply_sign_default_text(
+    block: &str,
     sign: &mut sunrise_level::signs_data::SignData,
     text: &mod_api::SignDefaultText,
 ) {
-    apply_sign_side_default(&mut sign.front, &text.front);
-    apply_sign_side_default(&mut sign.back, &text.back);
+    apply_sign_side_default(block, "front", &mut sign.front, &text.front);
+    apply_sign_side_default(block, "back", &mut sign.back, &text.back);
 }
 
 /// After a `Level.setBlock` of `state` over `previous`: the block whose block
@@ -587,7 +563,7 @@ mod sign_default_text_tests {
         sign.front.lines[3] = "stale".into();
         let mut answer = mod_api::SignDefaultText::both(side("light_blue", false, &["a", "b"]));
         answer.back = side("white", true, &["1", "2", "3", "4", "5"]);
-        apply_sign_default_text(&mut sign, &answer);
+        apply_sign_default_text("sign_text:board", &mut sign, &answer);
         assert_eq!((sign.front.color, sign.front.glowing), (3, false));
         assert_eq!(sign.front.lines, ["a", "b", "", ""].map(String::from));
         assert_eq!((sign.back.color, sign.back.glowing), (0, true));
@@ -599,7 +575,7 @@ mod sign_default_text_tests {
         let mut sign = declared();
         let mut answer = mod_api::SignDefaultText::both(side("white", false, &["x"]));
         answer.front = side("not_a_dye", false, &["y"]);
-        apply_sign_default_text(&mut sign, &answer);
+        apply_sign_default_text("sign_text:board", &mut sign, &answer);
         assert_eq!((sign.front.color, sign.front.glowing), (15, true));
         assert_eq!(sign.front.lines[0], "");
         assert_eq!(sign.back.lines[0], "x");

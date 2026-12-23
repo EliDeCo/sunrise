@@ -429,11 +429,11 @@ pub(super) fn decode_block_entity_with_history(
         ));
     }
     // A spawner's block entity id is not its block's name.
-    let entity_block = match id.as_str() {
+    let block = match id.as_str() {
         "minecraft:mob_spawner" => "minecraft:spawner",
         other => other,
     };
-    let mut entity = BlockEntity::for_block(entity_block)?;
+    let mut entity = BlockEntity::for_block(block)?;
     match &mut entity {
         BlockEntity::Chest(items) => {
             // Randomizable containers reset their inventory, then load Items only
@@ -497,19 +497,7 @@ pub(super) fn decode_block_entity_with_history(
             };
             b.hit_direction = int("hit_direction").filter(|v| (0..=5).contains(v));
         }
-        BlockEntity::Sign(sign) => {
-            let default = block
-                .and_then(crate::block_entity_types::sign_text)
-                .map_or_else(
-                    sunrise_level::signs_data::SignText::default,
-                    |(color, glowing)| sunrise_level::signs_data::SignText {
-                        color,
-                        glowing,
-                        ..sunrise_level::signs_data::SignText::default()
-                    },
-                );
-            sign.decode_with_defaults(tag, &default, &default);
-        }
+        BlockEntity::Sign(sign) => sign.decode(tag),
         BlockEntity::Sculk(s) => s.load(tag),
         BlockEntity::Shelf(shelf) => {
             for (slot, item) in decode_items(tag.get("Items"), 3).into_iter().enumerate() {

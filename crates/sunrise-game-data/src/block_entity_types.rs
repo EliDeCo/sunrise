@@ -33,8 +33,6 @@ pub struct BlockEntityTypes {
     native: BTreeSet<String>, // LOOKUP
     /// Each registered name's numeric wire ID and tick subscription.
     registered: FxHashMap<Arc<str>, RegisteredBlockEntityType>, // LOOKUP
-    /// Declared `(dye_color_id, glowing)` default sign text per content sign block.
-    sign_texts: BTreeMap<String, (u8, bool)>, // LOOKUP
 }
 
 impl BlockEntityTypes {
@@ -80,7 +78,6 @@ impl BlockEntityTypes {
             keys,
             native: native.into_iter().collect(), // ORDER-FREE: sorted keys
             registered,
-            sign_texts: BTreeMap::new(),
         }
     }
 
@@ -115,16 +112,6 @@ impl BlockEntityTypes {
             factory_kind: Some(kind),
             valid,
         });
-    }
-
-    /// Record a content sign block's declared default `(dye_color_id, glowing)` text.
-    pub fn set_sign_text(&mut self, block: String, color: u8, glowing: bool) {
-        self.sign_texts.insert(block, (color, glowing));
-    }
-
-    /// Declared default `(dye_color_id, glowing)` text of a content sign block, if any.
-    pub fn sign_text(&self, block: &str) -> Option<(u8, bool)> {
-        self.sign_texts.get(block).copied()
     }
 
     /// Extend validity without changing the block's factory.
@@ -255,11 +242,6 @@ pub fn factory_block(block: &str) -> &str {
     current()
         .and_then(|types| types.template_for(block))
         .unwrap_or(block)
-}
-
-/// Declared default `(dye_color_id, glowing)` text of a content sign block, if any.
-pub fn sign_text(block: &str) -> Option<(u8, bool)> {
-    current()?.sign_text(block)
 }
 
 pub fn current() -> Option<&'static BlockEntityTypes> {

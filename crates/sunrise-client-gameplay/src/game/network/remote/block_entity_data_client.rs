@@ -105,22 +105,8 @@ impl crate::game::ClientGame<'_> {
         for (k, v) in ["x", "y", "z"].into_iter().zip(pos) {
             full.insert(k.into(), Tag::Int(v));
         }
-        let full_tag = Tag::Compound(full);
-        if let Some((_, mut loaded)) = sunrise_sim::save::decode_block_entity(&full_tag) {
-            let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
-            if let BlockEntity::Sign(sign) = &mut loaded {
-                let block_name = &self.common.res.facts().get(state).name;
-                if let Some(defaults) = self.common.res.facts().sign_text(block_name) {
-                    let default = sunrise_level::signs_data::SignText {
-                        color: defaults.color,
-                        glowing: defaults.glowing,
-                        ..Default::default()
-                    };
-                    sign.decode_with_defaults(&full_tag, &default, &default);
-                }
-                use sunrise_gameplay_common::game::native_hooks::SharedGameExt1 as _;
-                self.apply_sign_defaults_for_missing_sides(lp, state, &mut loaded, &full_tag);
-            }
+        if let Some((_, mut loaded)) = sunrise_sim::save::decode_block_entity(&Tag::Compound(full))
+        {
             keep_client_state(lp.common.lv.world.block_entities.get(&key), &mut loaded);
             let command_block = matches!(loaded, BlockEntity::CommandBlock(_));
             lp.common.lv.world.block_entities.insert(key, loaded);
@@ -129,6 +115,7 @@ impl crate::game::ClientGame<'_> {
             }
             self.side_update_spawner_display(lp, key);
             // The section is drawn again with what the block entity shows.
+            let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
             let _ = lp.common.lv.world.set(pos[0], pos[1], pos[2], state);
             if command_block {
                 self.command_block_data_arrived(lp, key);
@@ -175,19 +162,8 @@ impl crate::game::ClientGame<'_> {
         for (k, v) in ["x", "y", "z"].into_iter().zip(pos) {
             full.insert(k.into(), Tag::Int(v));
         }
-        let full_tag = Tag::Compound(full);
-        if let Some((_, mut loaded)) = sunrise_sim::save::decode_block_entity(&full_tag) {
-            if let BlockEntity::Sign(sign) = &mut loaded {
-                let block_name = &self.common.res.facts().get(kept.state).name;
-                if let Some(defaults) = self.common.res.facts().sign_text(block_name) {
-                    let default = sunrise_level::signs_data::SignText {
-                        color: defaults.color,
-                        glowing: defaults.glowing,
-                        ..Default::default()
-                    };
-                    sign.decode_with_defaults(&full_tag, &default, &default);
-                }
-            }
+        if let Some((_, mut loaded)) = sunrise_sim::save::decode_block_entity(&Tag::Compound(full))
+        {
             keep_client_state(Some(&kept.entity), &mut loaded);
             kept.entity = loaded;
         }

@@ -923,21 +923,6 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
     ) -> Option<BlockEntity> {
         self.with_level(lp, |_, level, _| level.new_block_entity_for_state(state))
     }
-    /// Fill any missing or unreadable side of a loaded content sign from its `sign_default_text`
-    /// hook, keeping the block's declared defaults when the hook returns `None`.
-    fn apply_sign_defaults_for_missing_sides(
-        &mut self,
-        lp: &mut crate::game::Turn<Self::TurnSide>,
-        state: BlockStateId,
-        entity: &mut BlockEntity,
-        tag: &Tag,
-    ) {
-        if let BlockEntity::Sign(sign) = entity {
-            self.with_level(lp, |_, level, _| {
-                level.apply_sign_defaults_for_missing_sides(state, sign, tag);
-            });
-        }
-    }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> SharedGameExt1<'__sg> for G {}
 

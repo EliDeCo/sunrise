@@ -2809,7 +2809,7 @@ mod level_host_dimension_tests {
     }
 }
 
-/// One side of a new sign's default text (`SignText` made by `SignBlockEntity.createDefaultSignText`).
+/// One side of a new sign's default text (a `SignText` for a newly created `SignBlockEntity`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 #[derive(sunrise_mod_api_macros::Wire)]
@@ -2850,7 +2850,7 @@ impl SignDefaultText {
         Self { front, back }
     }
 
-    /// The same `side` on both faces, as vanilla's `createDefaultSignText` gives.
+    /// The same `side` on both faces, as a newly constructed `SignBlockEntity` starts with.
     pub fn both(side: SignSideDefault) -> Self {
         Self {
             front: side.clone(),
