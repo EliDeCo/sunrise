@@ -4236,6 +4236,151 @@ mod tests {
             );
         }
     }
+
+    /// `CraftingRecipe.CraftingBookInfo` and `AbstractCookingRecipe.CookingBookInfo`
+    /// both default a missing `category` to `"misc"`. The `sunrise:recipe_content` sync
+    /// sends `"misc"` when omitted, preserves an explicit category, and leaves the
+    /// recipe book's categories untouched.
+    #[test]
+    fn recipe_content_defaults_missing_crafting_and_cooking_category_to_misc() {
+        let items = Items::for_tests(HashMap::new());
+        let raw = vec![
+            (
+                "mymod:craft_default".to_owned(),
+                serde_json::from_str(
+                    r#"{
+                        "type": "minecraft:crafting_shaped",
+                        "pattern": ["A"],
+                        "key": { "A": "minecraft:stick" },
+                        "result": { "id": "minecraft:torch", "count": 1 }
+                    }"#,
+                )
+                .unwrap(),
+            ),
+            (
+                "mymod:craft_building".to_owned(),
+                serde_json::from_str(
+                    r#"{
+                        "type": "minecraft:crafting_shapeless",
+                        "category": "building",
+                        "ingredients": ["minecraft:stick"],
+                        "result": { "id": "minecraft:oak_planks", "count": 1 }
+                    }"#,
+                )
+                .unwrap(),
+            ),
+            (
+                "mymod:campfire_default".to_owned(),
+                serde_json::from_str(
+                    r#"{
+                        "type": "minecraft:campfire_cooking",
+                        "ingredient": "minecraft:beef",
+                        "result": { "id": "minecraft:cooked_beef" },
+                        "experience": 0.35,
+                        "cookingtime": 600
+                    }"#,
+                )
+                .unwrap(),
+            ),
+            (
+                "mymod:smelt_food".to_owned(),
+                serde_json::from_str(
+                    r#"{
+                        "type": "minecraft:smelting",
+                        "category": "food",
+                        "ingredient": "minecraft:beef",
+                        "result": { "id": "minecraft:cooked_beef" },
+                        "experience": 0.35,
+                        "cookingtime": 200
+                    }"#,
+                )
+                .unwrap(),
+            ),
+        ];
+        let sources =
+            ResolvedSources::resolve(raw, &items, &crate::test_resources::server_load()).unwrap();
+        let server =
+            Recipes::from_resolved(&std::env::temp_dir(), &items, &PackOverlay::NONE, &sources)
+                .unwrap();
+
+        let types = [
+            "minecraft:crafting".to_owned(),
+            "minecraft:campfire_cooking".to_owned(),
+            "minecraft:smelting".to_owned(),
+        ];
+        let content = server.recipe_content(&types);
+        assert_eq!(content.len(), 4);
+
+        let sent_category = |id: &str| {
+            content
+                .iter()
+                .find(|(name, _)| name == id)
+                .and_then(|(_, v)| v.get("category"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        assert_eq!(sent_category("mymod:craft_default").as_deref(), Some("misc"));
+        assert_eq!(
+            sent_category("mymod:craft_building").as_deref(),
+            Some("building")
+        );
+        assert_eq!(
+            sent_category("mymod:campfire_default").as_deref(),
+            Some("misc")
+        );
+        assert_eq!(sent_category("mymod:smelt_food").as_deref(), Some("food"));
+
+        // Round-trip onto a client via `with_recipe_content` and read back each recipe's JSON.
+        let (client, _) = Recipes::empty()
+            .with_recipe_content(&items, content, &types)
+            .unwrap();
+        let client_json_category = |kind: &str, id: &str| {
+            client
+                .by_type
+                .get(kind)
+                .and_then(|list| list.iter().find(|entry| entry.id == id))
+                .and_then(|entry| entry.json.get("category").and_then(Value::as_str))
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            client_json_category("minecraft:crafting", "mymod:craft_default").as_deref(),
+            Some("misc")
+        );
+        assert_eq!(
+            client_json_category("minecraft:crafting", "mymod:craft_building").as_deref(),
+            Some("building")
+        );
+        assert_eq!(
+            client_json_category("minecraft:campfire_cooking", "mymod:campfire_default")
+                .as_deref(),
+            Some("misc")
+        );
+        assert_eq!(
+            client_json_category("minecraft:smelting", "mymod:smelt_food").as_deref(),
+            Some("food")
+        );
+
+        // The game's own recipe book keeps its existing category assignments.
+        let book = crate::recipe_book::Book::build(&server, &items);
+        let book_cat = |id: &str| {
+            book.entries
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.category)
+        };
+        assert_eq!(
+            book_cat("mymod:craft_default"),
+            Some(crate::recipe_book::Category::CraftingMisc)
+        );
+        assert_eq!(
+            book_cat("mymod:craft_building"),
+            Some(crate::recipe_book::Category::CraftingBuilding)
+        );
+        assert_eq!(
+            book_cat("mymod:smelt_food"),
+            Some(crate::recipe_book::Category::FurnaceFood)
+        );
+    }
 }
 
 #[cfg(test)]
