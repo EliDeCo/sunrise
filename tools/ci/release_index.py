@@ -51,7 +51,7 @@ SDK_SCAN = 100
 CHANNELS = ("stable", "nightly", "dev")
 REASONS = ("asset-mismatch", "bad-signature", "bad-metadata", "mirror-mismatch")
 LEGACY_LINE = "26.3"
-TRIES, TIMEOUT, WORKERS = 3, 30, 8
+TRIES, SWAP_TRIES, TIMEOUT, WORKERS = 3, 12, 30, 8
 
 _NUMBER = "(?:0|[1-9][0-9]*)"
 _MC = rf"{_NUMBER}\.{_NUMBER}(?:\.{_NUMBER})?"
@@ -122,14 +122,14 @@ def misfit(value, rule, where: str = "the document") -> str:
 
 
 RELEASE = {"contract": lambda v: count(v) and v > 0, "launcher_min": SEMVER, "protocol": count}
-BUILD = {"tag": NAME, "build": NAME, "title": TITLE, "commit": COMMIT, "published": moment, "sums": SHA256,
+BUILD = {"id": count, "tag": NAME, "build": NAME, "title": TITLE, "commit": COMMIT, "published": moment, "sums": SHA256,
          "release": nullable(RELEASE), "sdk": nullable(SHA256),
          "assets": lambda v: bool(v) and table(NAME, count)(v)}
-SDK = {"commit": COMMIT, "game": GAME, "date": day, "published": moment, "sums": SHA256, "index": SHA256,
+SDK = {"id": count, "commit": COMMIT, "game": GAME, "date": day, "published": moment, "sums": SHA256, "index": SHA256,
        "package_format": count, "content_api": WORD, "rust": WORD,
        "targets": table(NAME, lambda v: bool(v) and not misfit(v, [WORD]) and v == sorted(set(v)))}
 MIRROR = {"repository": re.compile(re.escape(LAUNCHER_REPOSITORY)), "tag": NAME}
-LAUNCHER = {"version": SEMVER, "tag": NAME, "mirror": nullable(MIRROR), "published": moment, "sums": SHA256,
+LAUNCHER = {"id": count, "version": SEMVER, "tag": NAME, "mirror": nullable(MIRROR), "published": moment, "sums": SHA256,
             "assets": BUILD["assets"]}
 CHANNEL = {"latest": nullable(NAME), "older": count, "builds": [BUILD]}
 DOCUMENT = {"kind": re.compile(KIND), "schema": lambda v: type(v) is int and v == 1,
@@ -161,7 +161,8 @@ def canonical(document: dict) -> bytes:
 
 def _names_agree(channel: str, game: str, build: dict) -> bool:
     if channel == "stable":
-        return build["tag"] == build["build"] and re.fullmatch(rf"{re.escape(game)}-{SEMVER.pattern}", build["tag"])
+        return (build["tag"] == build["build"] and build["title"] == f"Sunrise {build['tag']}"
+                and re.fullmatch(rf"{re.escape(game)}-{SEMVER.pattern}", build["tag"]))
     parts = BUILD_ID.fullmatch(build["build"])
     if not parts or parts[1] != channel or (parts[2] or LEGACY_LINE) != game or parts[4] != build["commit"][:7]:
         return False
@@ -361,14 +362,19 @@ def fetch(tag: str, name: str, limit: int, digest: str = "", tries: int = TRIES)
     raise problem
 
 
-def read_live(keys: list[str]) -> tuple[bytes, list[str], dict] | None:
-    """The live index, its verifying signature lines and its document; None when there is none that verifies."""
-    try:
-        data = fetch(TAG, INDEX, MAX_INDEX)
-    except Missing:
+def read_live(keys: list[str]) -> tuple[bytes, list[str], dict, bool] | None:
+    """The live index, its verifying signature lines, its document and whether both files have their own names; None
+    when there is none that verifies. An interrupted swap can leave either under its temporary name."""
+    data, settled = None, True
+    for name in (INDEX, INDEX + ".next"):
+        try:
+            data, settled = fetch(TAG, name, MAX_INDEX), name == INDEX
+            break
+        except Missing:
+            continue
+    if data is None:
         print("::notice::no release index is published yet")
         return None
-    # An interrupted swap can leave the signature under its temporary name.
     for name in (SIGNATURE, SIGNATURE + ".next"):
         try:
             lines = verifying_lines(PREFIX + data, fetch(TAG, name, MAX_SIGNATURE), keys)
@@ -378,11 +384,25 @@ def read_live(keys: list[str]) -> tuple[bytes, list[str], dict] | None:
             try:
                 document = json.loads(data)
                 if type(document["serial"]) is int:
-                    return data, lines, document
+                    return data, lines, document, settled and name == SIGNATURE
             except (ValueError, KeyError, TypeError):
                 pass
     print("::warning::the live release index does not verify: it will be replaced")
     return None
+
+
+def confirm_removals(live: dict, listed: set[str]) -> None:
+    """Stops the build when the listing lacks a release of the live index that is still public: GitHub's list was
+    stale or shifted between two pages, and the index would drop a live release."""
+    tags = [entry["tag"] for line in live["lines"] for channel in CHANNELS for entry in line[channel]["builds"]]
+    tags += [f"sdk-{sdk['commit']}" for sdk in live["sdks"]] + [r["tag"] for r in live["launcher"]["releases"]]
+    for tag in (tag for tag in tags if tag not in listed):
+        try:
+            fetch(tag, "SHA256SUMS", MAX_SUMS)
+        except Missing:
+            print(f"::notice::{tag} is no longer public")
+        else:
+            raise SystemExit(f"::error::GitHub's release list lacks {tag}, which is still public: nothing is published")
 
 
 class Catalog:
@@ -417,7 +437,7 @@ class Catalog:
         for name, digest in rows:
             if live.get(name, {}).get("digest") != f"sha256:{digest}":
                 raise Withheld("asset-mismatch", f"{name} is not live with its signed bytes")
-        return dict(rows), {"published": self.releases[tag]["published_at"], "sums": hashlib.sha256(sums).hexdigest(),
+        return dict(rows), {"id": self.releases[tag]["id"], "published": self.releases[tag]["published_at"], "sums": hashlib.sha256(sums).hexdigest(),
                             "assets": {name: live[name]["size"] for name, _ in rows}}
 
     def signed_json(self, tag: str, name: str, limit: int) -> dict:
@@ -442,7 +462,7 @@ class Catalog:
             title, commit = release["name"] or "", release["target_commitish"]
             entry = {"tag": tag, "build": tag, "title": title, "commit": commit, "published": release["published_at"]}
             if stable := self.train.stable_version(tag):
-                found[stable[0]]["stable"].append(entry)
+                found[stable[0]]["stable"].append({**entry, "title": f"Sunrise {tag}"})
             elif dev := self.train.DEV_TAG_RE.fullmatch(tag):
                 found[dev[1] or LEGACY_LINE]["dev"].append(entry)
             elif match := self.train.NIGHTLY_DATED_RE.fullmatch(tag) or self.train.NIGHTLY_ROLLING_RE.fullmatch(tag):
@@ -460,9 +480,9 @@ class Catalog:
         versioned = tag.startswith(f"{channel}-{game}")
         if self.releases[tag]["prerelease"] is not (channel != "stable"):
             raise Withheld("bad-metadata", "its pre-release flag does not fit its channel")
-        if not COMMIT.fullmatch(commit):
-            raise Withheld("bad-metadata", f"target_commitish is {commit!r}, not a commit")
         if channel != "stable":
+            if not COMMIT.fullmatch(commit):
+                raise Withheld("bad-metadata", f"target_commitish is {commit!r}, not a commit")
             date = DAY.search(entry["build"])[0]
             names = [make(channel, date, commit, target=game, versioned=versioned)
                      for make in (self.train.build_tag, self.train.build_title)]
@@ -473,13 +493,16 @@ class Catalog:
         facts = None
         if "sunrise-release.json" in rows:
             signed = self.signed_json(tag, "sunrise-release.json", MAX_RELEASE_FILE)
+            # A Stable is created from its tag, and GitHub then gives the default branch as its target.
+            if channel == "stable" and not COMMIT.fullmatch(commit):
+                commit = signed.get("commit")
             expected = {"channel": channel, "build": entry["build"], "commit": commit, "version_id": game}
             if wrong := [name for name in expected if signed.get(name) != expected[name]]:
                 raise Withheld("bad-metadata", f"sunrise-release.json has another {', '.join(wrong)}")
             facts = {name: signed.get(name) for name in RELEASE}
         elif game != LEGACY_LINE or versioned:
             raise Withheld("bad-metadata", "SHA256SUMS lists no sunrise-release.json")
-        return self.fitting({**entry, **fields, "release": facts, "sdk": rows.get("sdk.json")}, BUILD)
+        return self.fitting({**entry, **fields, "commit": commit, "release": facts, "sdk": rows.get("sdk.json")}, BUILD)
 
     def sdk(self, tag: str, used: dict[str, set[str]]) -> dict:
         commit = tag.removeprefix("sdk-")
@@ -490,7 +513,8 @@ class Catalog:
         try:
             build, archives = index["build"], {name: asset["sha256"] for name, asset in index["assets"].items()}
             entry = {"commit": build["commit"], "game": build["game"], "date": build["date"], "index": rows["sdk.json"],
-                     "published": fields["published"], "sums": fields["sums"], "content_api": index["content_api"],
+                     "id": fields["id"], "published": fields["published"], "sums": fields["sums"],
+                     "content_api": index["content_api"],
                      "package_format": index["package_format"], "rust": index["toolchain"]["rust"]}
         except (KeyError, TypeError, AttributeError) as error:
             raise Withheld("bad-metadata", f"sdk.json is not an SDK index: {error!r}")
@@ -508,12 +532,14 @@ class Catalog:
 
     def launcher(self, tag: str) -> dict:
         version = tag.removeprefix("launcher@")
-        _, fields = self.signed(tag, tag, "SHA256SUMS.sig")
+        rows, fields = self.signed(tag, tag, "SHA256SUMS.sig")
         mirror = self.mirrors.get(f"v{version}")
         if mirror is not None:
-            sums = [a.get("digest") for a in mirror["assets"] if a["name"] == "SHA256SUMS" and a["state"] == "uploaded"]
-            if sums != [f"sha256:{fields['sums']}"]:
-                raise Withheld("mirror-mismatch", f"{LAUNCHER_REPOSITORY} v{version} has another SHA256SUMS")
+            live = {a["name"]: a.get("digest") for a in mirror["assets"] if a["state"] == "uploaded"}
+            wrong = [name for name, digest in {**rows, "SHA256SUMS": fields["sums"]}.items()
+                     if live.get(name) != f"sha256:{digest}"]
+            if wrong:
+                raise Withheld("mirror-mismatch", f"{LAUNCHER_REPOSITORY} v{version} differs in {', '.join(wrong)}")
             mirror = {"repository": LAUNCHER_REPOSITORY, "tag": f"v{version}"}
         return self.fitting({"version": version, "tag": tag, "mirror": mirror, **fields}, LAUNCHER)
 
@@ -617,6 +643,8 @@ def build(folder: Path) -> None:
     serial = max(live[2]["serial"] + 1 if live else 0, int(now.timestamp()))
     with ThreadPoolExecutor(WORKERS) as pool:
         catalog = Catalog(list_releases(REPOSITORY), list_releases(LAUNCHER_REPOSITORY), keys, pool)
+        if live:
+            confirm_removals(live[2], set(catalog.releases))
         document = catalog.document(serial, now)
     data = canonical(document)
     validate(data)
@@ -628,7 +656,7 @@ def build(folder: Path) -> None:
     print(f"{len(document['sdks'])} sdks (+{document['older_sdks']}), {len(launcher['releases'])} launchers "
           f"(+{launcher['older']}), {len(catalog.withheld)} withheld, {len(data)} bytes")
     volatile = {"serial": serial, "generated": document["generated"]}
-    output(changed=live is None or {**live[2], **volatile} != document)
+    output(changed=live is None or not live[3] or {**live[2], **volatile} != document)
 
 
 class IndexRelease:
@@ -669,41 +697,43 @@ class IndexRelease:
 
 
 def swap(release, name: str, data: bytes) -> None:
-    """Replaces the asset `name`: absent only between the old one's removal and the new one's rename."""
-    def assets() -> dict[str, dict]:
-        if (current := release.get()) is None:
-            raise SystemExit(f"::error::the release {TAG} is gone: run publish again")
-        return {asset["name"]: asset for asset in current["assets"]}
-
+    """Replaces the asset `name`: absent only between the old one's removal and the new one's rename. Every step is
+    retried from what GitHub then lists, since a call can take effect and still answer an error, or show late."""
     def holds(asset: dict | None) -> bool:
         return asset is not None and (asset["state"], asset["size"], asset.get("digest")) == (
             "uploaded", len(data), f"sha256:{hashlib.sha256(data).hexdigest()}")
 
-    following = name + ".next"
-    if leftover := assets().get(following):
-        release.delete(leftover["id"])
-    release.upload(following, data)
-    live = assets()
-    if not holds(live.get(following)):
-        raise SystemExit(f"::error::GitHub stored {following} with other bytes than were uploaded")
-    if name in live:
-        release.delete(live[name]["id"])
-    for attempt in range(TRIES):
-        time.sleep(2 * attempt)
+    following, problem = name + ".next", None
+    for attempt in range(SWAP_TRIES):
+        time.sleep(min(2 * attempt, 20))
         try:
-            if attempt and holds(assets().get(name)):
+            if (current := release.get()) is None:
+                raise SystemExit(f"::error::the release {TAG} is not there")
+            live = {asset["name"]: asset for asset in current["assets"]}
+            if holds(live.get(name)):
                 return
+            if not holds(live.get(following)):
+                if following in live:
+                    release.delete(live[following]["id"])
+                release.upload(following, data)
+                live = {asset["name"]: asset for asset in release.get()["assets"]}
+                if not holds(live.get(following)):
+                    raise SystemExit(f"::error::GitHub does not list {following} with the uploaded bytes")
+            if name in live:
+                release.delete(live[name]["id"])
             return release.rename(live[following]["id"], name)
         except SystemExit as error:
             problem = error
-    raise SystemExit(f"::error::{name} is still named {following}: run publish again ({problem})")
+            print(f"::notice::{name}, try {attempt + 1}: {str(error).removeprefix('::error::')}")
+    raise SystemExit(f"::error::{name} was not replaced: run publish again ({problem})")
 
 
 def publish(file: Path, release=None) -> None:
     keys, release = trusted_keys(), release or IndexRelease()
     data, signature, document = verify(file, keys)
     live = read_live(keys)
-    if live and live[2]["serial"] >= document["serial"]:
+    # The same index again finishes its own interrupted swap.
+    if live and live[2]["serial"] >= document["serial"] and live[0] != data:
         raise SystemExit(f"::error::refused: the live index has serial {live[2]['serial']}, not below this one's "
                          f"{document['serial']}")
     # The signature goes first and keeps the live index's lines, so both indexes verify during the swap.

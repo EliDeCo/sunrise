@@ -385,4 +385,13 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           ALLOW_PAUSED: 'false'
-        run: gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=release-index -f "client_payload[allow_paused]=$ALLOW_PAUSED"
+        # Never fails the release it follows: release-index.yml also refreshes daily.
+        run: |
+          for wait in 0 5 20 60; do
+            sleep "$wait"
+            if gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=release-index -f "client_payload[allow_paused]=$ALLOW_PAUSED"; then
+              exit 0
+            fi
+          done
+          echo "::error::the release index was not refreshed: run release-index.yml by hand"
+          echo "### The release index was not refreshed: run release-index.yml by hand" >> "$GITHUB_STEP_SUMMARY"

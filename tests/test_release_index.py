@@ -69,7 +69,7 @@ class Hub:
     def __init__(self):
         self.repositories = {release_index.REPOSITORY: [], release_index.LAUNCHER_REPOSITORY: []}
         self.downloads, self.steps, self.assets = [], 0, 0
-        self.fail_from, self.fail_applies = None, False
+        self.fail_from, self.fail_applies, self.fails_once = None, False, False
 
     def list(self, repository):
         return copy.deepcopy([{**r, "assets": [{k: v for k, v in a.items() if k != "data"} for a in r["assets"]]}
@@ -106,7 +106,7 @@ class Hub:
         signed = {name: signature(f"horizon release {signer}\n".encode() + sums).encode()
                   for name, signer in signers.items()}
         self.repositories[repository].append(
-            {"tag_name": tag, "name": title, "target_commitish": commit, "draft": False, "prerelease": prerelease,
+            {"id": int(sha(tag.encode())[:8], 16), "tag_name": tag, "name": title, "target_commitish": commit, "draft": False, "prerelease": prerelease,
              "published_at": published,
              "assets": [self.asset(n, d) for n, d in {**files, "SHA256SUMS": sums, **signed}.items()]})
 
@@ -124,7 +124,9 @@ class Hub:
         signers = {"SHA256SUMS.sig": tag if channel == "stable" else build.rsplit("-", 4)[0]}
         if channel != "stable":
             signers["SHA256SUMS.v2.sig"] = build
-        self.add(tag or build, title, commit, contents, published or at(day), signers, channel != "stable")
+        # The Stable is created from its tag alone: GitHub then names the default branch as its target.
+        target = "main" if channel == "stable" and facts is not None else commit
+        self.add(tag or build, title, target, contents, published or at(day), signers, channel != "stable")
 
     @staticmethod
     def sdk_archives(commit, targets=SDK_TARGETS):
@@ -158,6 +160,8 @@ class Hub:
         if self.fail_from is not None and self.steps >= self.fail_from:
             if self.fail_applies and self.steps == self.fail_from:
                 apply()
+            if self.fails_once:
+                self.fail_from = None
             raise SystemExit("::error::the network is down")
         apply()
 
@@ -166,7 +170,7 @@ class Hub:
 
     def create(self):
         self.write(lambda: self.repositories[release_index.REPOSITORY].append(
-            {"tag_name": release_index.TAG, "name": "Release index", "target_commitish": "main", "draft": False,
+            {"id": 1, "tag_name": release_index.TAG, "name": "Release index", "target_commitish": "main", "draft": False,
              "prerelease": True, "published_at": at("2026-12-23"), "assets": []}))
 
     def upload(self, name, data):
@@ -188,7 +192,7 @@ def realistic(lines, builds, spare_sdks, launchers, withheld):
     digest = "a" * 64
 
     def sdk(game, commit):
-        sdks.append({"commit": commit, "game": game, "date": "2026-12-19", "published": at("2026-12-20"),
+        sdks.append({"id": 100_000_000, "commit": commit, "game": game, "date": "2026-12-19", "published": at("2026-12-20"),
                      "sums": digest, "index": digest, "package_format": 6, "content_api": "0.2", "rust": "1.99.1",
                      "targets": targets})
 
@@ -203,7 +207,7 @@ def realistic(lines, builds, spare_sdks, launchers, withheld):
                 tag = f"nightly-{game}-{day}" if channel == "nightly" else build
                 title = (f"Sunrise {tag}" if channel == "stable"
                          else train.build_title(channel, day, commit, target=game, versioned=True))
-                entries.append({"tag": tag, "build": build, "title": title, "commit": commit, "published": at(day),
+                entries.append({"id": 100_000_000, "tag": tag, "build": build, "title": title, "commit": commit, "published": at(day),
                                 "sums": digest, "sdk": digest, "assets": dict.fromkeys(names, 100_000_000),
                                 "release": {"contract": 1, "launcher_min": "1.10.10", "protocol": 1000}})
                 sdk(game, commit)
@@ -213,7 +217,7 @@ def realistic(lines, builds, spare_sdks, launchers, withheld):
         for _ in range(spare_sdks):
             sdk(game, commit_of(next(ids)))
     versions = [f"1.10.{patch}" for patch in range(launchers, 0, -1)]
-    releases = [{"version": v, "tag": f"launcher@{v}", "published": at("2026-12-21"), "sums": digest,
+    releases = [{"id": 100_000_000, "version": v, "tag": f"launcher@{v}", "published": at("2026-12-21"), "sums": digest,
                  "mirror": {"repository": release_index.LAUNCHER_REPOSITORY, "tag": f"v{v}"},
                  "assets": {f"sunrise-launcher-windows-x86_64-{n}.AppImage": 100_000_000 for n in range(6)}}
                 for v in versions]
@@ -569,8 +573,9 @@ class ReleaseIndexTests(unittest.TestCase):
         first = self.live()
         self.assertEqual(first, {name: (self.work / name).read_bytes()
                                  for name in (release_index.INDEX, release_index.SIGNATURE)})
-        for serial in (SERIAL, SERIAL - 1):
-            self.refused(release_index.publish, self.signed(serial), self.hub, says="serial")
+        other = realistic(1, 1, 0, 2, 0)
+        for serial, document in ((SERIAL, other), (SERIAL - 1, None)):
+            self.refused(release_index.publish, self.signed(serial, document), self.hub, says="serial")
         self.assertEqual(self.live(), first)
         release_index.publish(self.signed(SERIAL + 1), self.hub)
         self.assertEqual(json.loads(self.live()[release_index.INDEX])["serial"], SERIAL + 1)
@@ -604,11 +609,34 @@ class ReleaseIndexTests(unittest.TestCase):
                 self.assertTrue(release_index.verifying_lines(release_index.PREFIX + file.read_bytes(),
                                                               live[release_index.SIGNATURE], [PUBLIC]))
 
+    def test_one_failed_call_does_not_stop_a_publish(self):
+        release_index.publish(self.signed(SERIAL), self.hub)
+        before, file = copy.deepcopy(self.hub), self.signed(SERIAL + 1)
+        for step, applied in itertools.product(range(1, 7), (False, True)):
+            with self.subTest(step=step, applied=applied):
+                self.hub = copy.deepcopy(before)
+                self.hub.steps, self.hub.fail_from, self.hub.fail_applies = 0, step, applied
+                self.hub.fails_once = True
+                release_index.publish(file, self.hub)
+                self.assertEqual(self.live(), {name: data for name, data in self.live().items()
+                                               if name in (release_index.INDEX, release_index.SIGNATURE)})
+                self.assertEqual(self.live()[release_index.INDEX], file.read_bytes())
+
+    def test_an_index_left_under_its_temporary_name_still_refuses_an_older_one(self):
+        release_index.publish(self.signed(SERIAL + 5), self.hub)
+        newest = self.live()[release_index.INDEX]
+        for name in (release_index.INDEX, release_index.SIGNATURE):
+            next(a for a in self.hub.get()["assets"] if a["name"] == name)["name"] = name + ".next"
+        self.refused(release_index.publish, self.signed(SERIAL + 4), self.hub, says="serial")
+        release_index.publish(self.signed(SERIAL + 5), self.hub)
+        self.assertEqual(self.live()[release_index.INDEX], newest)
+
     def test_the_old_index_keeps_verifying_until_its_own_swap(self):
         release_index.publish(self.signed(SERIAL), self.hub)
         old, before = self.live()[release_index.INDEX], copy.deepcopy(self.hub)
         # Stopped after the signature's swap; or with the signature under its temporary name, then in a rerun after it.
-        for stops in ((4,), (3, 4)):
+        # The rerun finds the signature uploaded, so its second write is the index's upload.
+        for stops in ((4,), (3, 2)):
             self.hub = copy.deepcopy(before)
             for stop in stops:
                 self.hub.steps, self.hub.fail_from = 0, stop
@@ -634,6 +662,47 @@ class ReleaseIndexTests(unittest.TestCase):
                 release_index.sign(file)
                 release_index.publish(file, self.hub)
         self.assertIn("::warning::the live release index does not verify", self.log.getvalue())
+
+    def test_a_signature_under_its_temporary_name_is_a_change(self):
+        self.hub.game("nightly", "2026-12-01", commit_of(1), tag="nightly")
+        release_index.build(self.work)
+        release_index.sign(self.work / release_index.INDEX)
+        release_index.publish(self.work / release_index.INDEX, self.hub)
+        next(a for a in self.hub.get()["assets"] if a["name"] == release_index.SIGNATURE)["name"] += ".next"
+        release_index.build(self.work)
+        self.assertTrue(self.log.getvalue().endswith("changed=true\n"))
+
+    def test_a_list_that_lacks_a_public_release_stops_the_build(self):
+        self.hub.game("nightly", "2026-12-01", commit_of(1), tag="nightly")
+        self.hub.sdk("2026-12-01", commit_of(1))
+        self.hub.launcher("1.0.0")
+        release_index.build(self.work)
+        release_index.sign(self.work / release_index.INDEX)
+        release_index.publish(self.work / release_index.INDEX, self.hub)
+        whole = self.hub.list(release_index.REPOSITORY)
+        for tag in ("nightly", f"sdk-{commit_of(1)}", "launcher@1.0.0"):
+            def stale(repository, tag=tag):
+                return [r for r in self.hub.list(repository) if r["tag_name"] != tag]
+            with self.subTest(tag=tag), mock.patch.object(release_index, "list_releases", stale):
+                self.refused(release_index.build, self.work, says=tag)
+        self.assertEqual(self.hub.list(release_index.REPOSITORY), whole)
+        # Really removed: its public address answers 404.
+        releases = self.hub.repositories[release_index.REPOSITORY]
+        releases.remove(self.hub.release(f"sdk-{commit_of(1)}"))
+        release_index.build(self.work)
+        self.assertEqual(json.loads((self.work / release_index.INDEX).read_bytes())["sdks"], [])
+
+    def test_a_stable_takes_its_commit_from_its_signed_file(self):
+        for mc, target in (("26.3", "main"), ("26.4", "main"), ("26.4.1", commit_of(3))):
+            self.hub.game("stable", "2026-12-01", commit_of(3), mc=mc, tag=f"{mc}-0.1.0")
+            self.hub.release(f"{mc}-0.1.0").update(target_commitish=target, name="Edited by hand")
+        document = self.catalog()
+        self.assertEqual(document["withheld"], [])
+        self.assertEqual([(line["stable"]["builds"][0]["commit"], line["stable"]["builds"][0]["title"])
+                          for line in document["lines"]],
+                         [(commit_of(3), f"Sunrise {mc}-0.1.0") for mc in ("26.4.1", "26.4", "26.3")])
+        self.hub.release("26.4-0.1.0")["target_commitish"] = commit_of(4)
+        self.assertEqual(self.catalog()["withheld"], [{"tag": "26.4-0.1.0", "reason": "bad-metadata"}])
 
     def test_authorize(self):
         automatic, manual = ("repository_dispatch", "schedule"), ("workflow_dispatch",)
@@ -710,7 +779,7 @@ class ReleaseIndexWiringTests(unittest.TestCase):
         self.assertEqual(set(triggers), {"repository_dispatch", "schedule", "release", "workflow_dispatch"})
         self.assertEqual(triggers["repository_dispatch"], {"types": ["release-index"]})
         self.assertEqual(triggers["schedule"], [{"cron": "17 5 * * *"}])
-        self.assertEqual(triggers["release"], {"types": ["deleted", "unpublished", "edited"]})
+        self.assertEqual(triggers["release"], {"types": ["published", "deleted", "unpublished", "edited"]})
         inputs = triggers["workflow_dispatch"]["inputs"]
         self.assertEqual({name: (spec["type"], spec["default"]) for name, spec in inputs.items()},
                          {"allow_paused": ("boolean", "false"), "dry_run": ("boolean", "false")})
@@ -819,9 +888,22 @@ class ReleaseIndexWiringTests(unittest.TestCase):
                 self.assertEqual(job["permissions"], {"contents": "write"})
                 self.assertNotIn("environment", job)
                 [step] = job["steps"]
-                self.assertEqual(step["run"].strip(), DISPATCH)
+                self.assertIn(f"if {DISPATCH}; then", step["run"])
                 self.assertEqual(set(step["env"]), {"GH_TOKEN", "ALLOW_PAUSED"})
                 self.assertEqual(step["env"]["GH_TOKEN"], "${{ github.token }}")
+
+    def test_a_refresh_is_retried_and_never_fails_the_release_it_follows(self):
+        [script] = runs(load("sdk-publish.yml")["jobs"]["release-index"])
+        for name in CALLERS:
+            self.assertEqual(runs(load(name)["jobs"]["release-index"]), [script])
+        for fails, calls, error in ((0, 1, False), (2, 3, False), (9, 4, True)):
+            with self.subTest(fails=fails), tempfile.TemporaryDirectory() as directory:
+                stub = f'n=0; sleep() {{ :; }}; gh() {{ echo CALL; n=$((n + 1)); [ "$n" -gt {fails} ]; }}\n'
+                done = subprocess.run(["bash", "-eo", "pipefail", "-c", stub + script], capture_output=True, text=True,
+                                      timeout=30, check=True,
+                                      env={"PATH": "/usr/bin:/bin", "GITHUB_REPOSITORY": "o/r", "ALLOW_PAUSED": "false",
+                                           "GITHUB_STEP_SUMMARY": f"{directory}/summary"})
+                self.assertEqual((done.stdout.count("CALL"), "::error::" in done.stdout), (calls, error))
 
     def test_only_a_forced_nightly_and_the_launcher_bridge_refresh_during_a_pause(self):
         allowed = {name: load(name)["jobs"]["release-index"]["steps"][0]["env"]["ALLOW_PAUSED"] for name in CALLERS}

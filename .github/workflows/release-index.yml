@@ -6,7 +6,7 @@ on:
   schedule:
     - cron: '17 5 * * *'
   release:
-    types: [deleted, unpublished, edited]
+    types: [published, deleted, unpublished, edited]
   workflow_dispatch:
     inputs:
       allow_paused:
@@ -71,15 +71,8 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: python3 tools/ci/release_index.py authorize
       - name: Say why nothing is refreshed
-        if: steps.authorize.outputs.run != 'true' || github.ref != 'refs/heads/main'
-        run: |
-          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
-            why="this run is on $GITHUB_REF, and only main refreshes it"
-          else
-            why="RELEASES_PAUSED=1"
-          fi
-          echo "::warning::release index not refreshed: $why"
-          echo "### Release index not refreshed: $why" >> "$GITHUB_STEP_SUMMARY"
+        if: steps.authorize.outputs.run != 'true'
+        run: 'echo "### Release index not refreshed: RELEASES_PAUSED=1" >> "$GITHUB_STEP_SUMMARY"'
 
   build:
     needs: authorize
@@ -127,12 +120,12 @@ jobs:
       contents: read
     environment: ${{ needs.authorize.outputs.publish == 'true' && 'release' || '' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: tools/ci/release_index.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-index
           path: dist
@@ -142,14 +135,14 @@ jobs:
           RELEASE_SIGNING_KEY_NEXT: ${{ needs.authorize.outputs.publish == 'true' && secrets.RELEASE_SIGNING_KEY_NEXT || '' }}
           EPHEMERAL: ${{ needs.authorize.outputs.publish != 'true' && 'yes' || '' }}
         run: python3 tools/ci/release_index.py sign dist/release-index.json ${EPHEMERAL:+--ephemeral}
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-index-signature
           path: dist/release-index.json.sig
           if-no-files-found: error
           retention-days: 3
           overwrite: true
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.authorize.outputs.publish != 'true'
         with:
           name: release-index-ephemeral.pub
