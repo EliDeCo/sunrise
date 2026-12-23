@@ -549,6 +549,15 @@ dark board whose black text would not read. They apply to the front and back tex
 dye and glow ink work on it as usual; a saved sign loads as vanilla's does. A sign and its `wall_block` declare the
 same values, so a sign does not change colour when it is hung on a wall.
 
+A native mod can choose the text at creation instead (as a mod customizing its `SignBlockEntity` subclass at
+construction time does): answer the `BlockPart::sign_default_text` hook of your sign block with
+`Some(SignDefaultText)`, a `SignSideDefault` (colour name, glow and up to four plain lines) for the front and for the
+back. It is asked when the sign's block entity is created, by a placement, `/setblock` or any level write, and again
+for each new sign, so an answer read from the mod's settings can differ between two placements. Left empty, the declared
+`sign_text_color` and `sign_text_glow` apply. A vanilla sign is never asked, and a saved sign, a chunk load or
+`block_entity_data` keeps its own text (with missing or unreadable sides decoding as `SignText.EMPTY`, matching vanilla
+`SignBlockEntity.loadAdditional`).
+
 A block can override its targeting outline with `shapes`. The declared outline also controls render
 solidity, face occlusion and default lighting: an occluding full cube is solid and blocks light; a partial
 shape uses its covered faces to stop light directionally. An empty or partial outline is not a solid

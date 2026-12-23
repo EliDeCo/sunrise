@@ -57,7 +57,7 @@ pub use mod_api::{
     BlockRim, ClientPacket, ClientPayload, ColoredLight, ContainerLootFilled, ExplosionStart,
     ItemFished, LootDrops, PanelEvent, PortalShape, ScreenView,
 };
-pub use mod_api::{Despawn, Identifier, MobRef, PermissionLevel, RailShape};
+pub use mod_api::{Despawn, Identifier, MobRef, PermissionLevel, RailShape, SignDefaultText};
 pub use std::{
     fs,
     path::{Path, PathBuf},

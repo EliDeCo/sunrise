@@ -235,6 +235,9 @@ pub(crate) mod native_registry_ids_tests;
 #[path = "modding/native_shield_totem_tests.rs"]
 pub(crate) mod native_shield_totem_tests;
 #[cfg(test)]
+#[path = "modding/native_sign_default_text_tests.rs"]
+pub(crate) mod native_sign_default_text_tests;
+#[cfg(test)]
 #[path = "modding/native_singleplayer_owner_tests.rs"]
 pub(crate) mod native_singleplayer_owner_tests;
 #[cfg(test)]
