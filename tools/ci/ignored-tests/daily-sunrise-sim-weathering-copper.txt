@@ -1,0 +1,2 @@
+# Daily-lane tests (PACKAGE TEST TARGET daily REASON; exact sorted libtest identities, checked in CI).
+sunrise-sim mod_content::tests::content_weathering_copper_matches_vanilla_random_draws_and_lightning_walks lib daily resources

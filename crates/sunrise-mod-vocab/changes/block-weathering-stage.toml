@@ -1,0 +1,6 @@
+ids = [
+    "type:BlockProperties",
+    "type:BlockProperties.weathering_stage",
+]
+why = "Content blocks could not count as `WeatheringCopper` for `ChangeOverTimeBlock.changeOverTime` oxidation probability or `LightningBolt.clearCopperOnLightningStrike` cleaning even when listed in `neoforge:oxidizables`. Adding `BlockProperties::weathering_stage` lets a content block declare its `WeatheringCopper.WeatherState` stage (`unaffected`, `exposed`, `weathered`, `oxidized`), as a `WeatheringAge` in code."
+migrate = "A `BlockProperties` literal without `..Default::default()` adds `weathering_stage: None`."

@@ -1036,6 +1036,10 @@ impl<'a> Plan<'a> {
         }
         if let Some(ticks) = &p.random_ticks {
             row.set("random_ticks", J::Bool(ticks.applies(combo)));
+        } else if let Some(stage) = p.weathering_stage {
+            // `WeatheringCopperFullBlock.isRandomlyTicking`: stages with a next oxidation
+            // step tick randomly; `Oxidized` does not unless `random_ticks` says so.
+            row.set("random_ticks", J::Bool(stage != WeatheringAge::Oxidized));
         }
         if p.destroy_overlay == Some(false) {
             row.set("no_destroy_overlay", J::Bool(true));
@@ -1295,6 +1299,24 @@ impl<'a> Plan<'a> {
                             if let Some(fields) = v.at("fields") {
                                 fields.set("declaredWaterlogged", J::Bool(true));
                             }
+                        }
+                        if let Some(stage) = b.decl.properties.weathering_stage {
+                            let mut interfaces = match v.get("interfaces") {
+                                Some(J::Arr(list)) => list.clone(),
+                                _ => Vec::new(),
+                            };
+                            if !interfaces.iter().any(
+                                |item| matches!(item, J::Str(name) if name == "WeatheringCopper"),
+                            ) {
+                                interfaces.push(J::Str("WeatheringCopper".into()));
+                            }
+                            v.set("interfaces", J::Arr(interfaces));
+                            let mut fields = v
+                                .get("fields")
+                                .cloned()
+                                .unwrap_or(J::Obj(Default::default()));
+                            fields.set("weatherState", J::Str(stage.java_name().into()));
+                            v.set("fields", fields);
                         }
                         // `SignBlock.getWoodType`: the wood's name is what
                         // the editor reads of it.

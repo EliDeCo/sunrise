@@ -41,7 +41,7 @@ use sunrise_core::{
 use sunrise_mod_package::content::{
     Block, BlockEntityType, BlockShapes, Content, ContextCollision, CreativeTab, EntityType,
     FluidLook, ForceSolid, Item, LocalDeclaration, MenuType, MobEffect, Rarity, SpawnRule,
-    StateProperty, StateValues, check_face_rule_properties,
+    StateProperty, StateValues, WeatheringAge, check_face_rule_properties,
 };
 use sunrise_mod_package::manifest::{
     JarInputsError, JarRef, collect_jar_requirements, missing_jars,
