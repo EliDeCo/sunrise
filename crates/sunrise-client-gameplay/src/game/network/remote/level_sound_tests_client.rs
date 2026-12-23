@@ -163,16 +163,17 @@ fn local_level_requests_can_mute_sound_without_undoing_prediction() {
                 let at = BlockPos::new(1, 64, 1);
                 game.predict_use(
                     lp,
-                    &(
-                        vec![(at, new)],
-                        vec![(
+                    &sunrise_gameplay_common::game::remote::DryUse {
+                        changes: vec![(at, new)],
+                        sounds: vec![(
                             at,
                             "block.wooden_door.open".into(),
                             mod_api::SoundSource::Blocks,
                             1.0,
                             0.9,
                         )],
-                    ),
+                        ate_cake: false,
+                    },
                     1,
                 );
                 assert_eq!(

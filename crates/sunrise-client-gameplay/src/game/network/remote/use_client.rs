@@ -150,7 +150,14 @@ impl crate::game::ClientGame<'_> {
                         .0,
                 ),
             };
-            (result, (level.changed.into_iter().collect(), level.sounds))
+            (
+                result,
+                DryUse {
+                    changes: level.changed.into_iter().collect(),
+                    sounds: level.sounds,
+                    ate_cake: level.ate_cake,
+                },
+            )
         })
     }
     /// A container click: the server answers with the authoritative slots.

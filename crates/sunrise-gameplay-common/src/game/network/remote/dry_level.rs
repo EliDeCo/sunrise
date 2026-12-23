@@ -28,6 +28,8 @@ pub struct DryLevel<'w> {
     pub(in crate::game) random: sunrise_core::random::LevelRandom,
     /// The sounds the use plays (a door's creak).
     pub sounds: Vec<DrySound>,
+    /// Whether the predicted block use ate a slice of cake (`PlayerEffect::EatCake`).
+    pub ate_cake: bool,
     /// The server owns liquid-container writes, including a part's replacement.
     pub filled_container: bool,
     /// The live level's ticks a mod's placement and survival hooks read, where the guess
@@ -266,23 +268,31 @@ impl sunrise_world::level::LevelAccess for DryLevel<'_> {
     }
     #[inline]
     fn emit(&mut self, event: sunrise_world::level::LevelEvent) {
-        if let sunrise_world::level::LevelEvent::Sound {
-            pos,
-            sound,
-            source,
-            volume,
-            pitch,
-        } = event
-        {
-            let source = match source {
-                // Block-use prediction already plays uncategorized sounds on Blocks.
-                None
-                | Some(
-                    sunrise_world::level::LevelSoundSource::Blocks
-                    | sunrise_world::level::LevelSoundSource::BlockPlacement { .. },
-                ) => mod_api::SoundSource::Blocks,
-            };
-            self.sounds.push((pos, sound, source, volume, pitch));
+        match event {
+            sunrise_world::level::LevelEvent::Sound {
+                pos,
+                sound,
+                source,
+                volume,
+                pitch,
+            } => {
+                let source = match source {
+                    // Block-use prediction already plays uncategorized sounds on Blocks.
+                    None
+                    | Some(
+                        sunrise_world::level::LevelSoundSource::Blocks
+                        | sunrise_world::level::LevelSoundSource::BlockPlacement { .. },
+                    ) => mod_api::SoundSource::Blocks,
+                };
+                self.sounds.push((pos, sound, source, volume, pitch));
+            }
+            sunrise_world::level::LevelEvent::Player {
+                effect: sunrise_world::level::PlayerEffect::EatCake,
+                ..
+            } => {
+                self.ate_cake = true;
+            }
+            _ => {}
         }
     }
     #[inline]
@@ -644,6 +654,7 @@ impl<'w> DryLevel<'w> {
                 sunrise_core::random::LegacyRandom::new(0),
             ),
             sounds: Vec::new(),
+            ate_cake: false,
             filled_container: false,
             reads: None,
             asks_mods: true,

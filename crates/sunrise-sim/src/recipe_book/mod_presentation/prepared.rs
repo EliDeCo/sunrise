@@ -28,11 +28,9 @@ impl ModBookPanel<'_> {
         };
         for category in self.categories() {
             let index = book.tab_ids.len();
-            book.tab_ids.push(category.id.clone());
-            book.icons
-                .push((category.icon.clone(), category.secondary_icon.clone()));
+            let mut has_recipe = false;
             for recipe in &category.displays {
-                let displays = recipe
+                let displays: Vec<_> = recipe
                     .displays
                     .iter()
                     .enumerate()
@@ -51,11 +49,23 @@ impl ModBookPanel<'_> {
                         })
                     })
                     .collect();
+                if displays.is_empty() {
+                    continue;
+                }
+                has_recipe = true;
                 book.recipes.push(PreparedRecipe {
                     category: index,
                     id: recipe.recipe.clone(),
                     displays,
                 });
+            }
+            // `RecipeBookTabButton.updateVisibility`: keep the search tab always,
+            // and show a category tab only while it has at least one known,
+            // displayable recipe (independent of craftable filtering or search text).
+            if has_recipe {
+                book.tab_ids.push(category.id.clone());
+                book.icons
+                    .push((category.icon.clone(), category.secondary_icon.clone()));
             }
         }
         book

@@ -265,14 +265,14 @@ impl crate::game::ServerGame<'_> {
                 );
                 self.common
                     .pending
-                    .record_from(&lp.common.lv.world, pos, saved);
+                    .record_from(&lp.common.lv.world, pos, saved, state);
                 None
             }
             None => {
                 if !lp.common.pl.creative
                     && let Some(tag) = spill_common::saved_entity(&lp.common.lv.world, pos)
                 {
-                    self.common.pending.record_saved(pos, &tag);
+                    self.common.pending.record_saved(pos, &tag, state);
                     // Pots and other saved-only entities have no resident object, but
                     // this is still the original entity the break is about to remove.
                     if self.native_authoritative()
@@ -332,7 +332,7 @@ impl crate::game::ServerGame<'_> {
                     );
                     self.common.pending.record_source(
                         pos,
-                        spill_common::source_snapshot(saved, name, lock.as_ref()),
+                        spill_common::source_snapshot(saved, name, lock.as_ref(), broken),
                     );
                 }
                 let silk = held

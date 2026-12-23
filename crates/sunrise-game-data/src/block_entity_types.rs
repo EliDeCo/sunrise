@@ -33,6 +33,9 @@ pub struct BlockEntityTypes {
     native: BTreeSet<String>, // LOOKUP
     /// Each registered name's numeric wire ID and tick subscription.
     registered: FxHashMap<Arc<str>, RegisteredBlockEntityType>, // LOOKUP
+    /// Declared default `(color, glowing)` text for content sign blocks that opt in via
+    /// `sign_text_color` or `sign_text_glow`.
+    sign_defaults: BTreeMap<String, (u8, bool)>, // LOOKUP
 }
 
 impl BlockEntityTypes {
@@ -78,6 +81,7 @@ impl BlockEntityTypes {
             keys,
             native: native.into_iter().collect(), // ORDER-FREE: sorted keys
             registered,
+            sign_defaults: BTreeMap::new(),
         }
     }
 
@@ -213,6 +217,16 @@ impl BlockEntityTypes {
     pub fn declares(&self, id: &str) -> bool {
         self.native.contains(id)
     }
+
+    /// Record declared default sign text `(color, glowing)` for a content sign block.
+    pub fn set_sign_text(&mut self, block: String, color: u8, glowing: bool) {
+        self.sign_defaults.insert(block, (color, glowing));
+    }
+
+    /// Declared default sign text `(color, glowing)` for a content sign block, if any.
+    pub fn sign_text(&self, block: &str) -> Option<(u8, bool)> {
+        self.sign_defaults.get(block).copied()
+    }
 }
 
 static TYPES: OnceLock<BlockEntityTypes> = OnceLock::new();
@@ -242,6 +256,11 @@ pub fn factory_block(block: &str) -> &str {
     current()
         .and_then(|types| types.template_for(block))
         .unwrap_or(block)
+}
+
+/// Declared default sign text `(color, glowing)` for a content sign block, if any.
+pub fn sign_text(block: &str) -> Option<(u8, bool)> {
+    current()?.sign_text(block)
 }
 
 pub fn current() -> Option<&'static BlockEntityTypes> {

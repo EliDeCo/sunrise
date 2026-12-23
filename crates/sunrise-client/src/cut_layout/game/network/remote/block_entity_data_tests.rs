@@ -228,3 +228,94 @@ fn block_entity_data_received_after_merge() {
         });
     });
 }
+
+#[test]
+#[ignore = "daily"]
+fn a_data_update_during_a_prediction_leaves_the_live_entity_alone_and_reaches_the_kept_one() {
+    if run_fresh_cases(
+        "cut_layout::game::remote::block_entity_data_tests::a_data_update_during_a_prediction_leaves_the_live_entity_alone_and_reaches_the_kept_one",
+        "SUNRISE_PREDICTED_CHILD",
+        &["identity"],
+    ) {
+        return;
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "notice",
+        Box::new(TestMod(seen.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods.clone(), || {
+        sunrise_gameplay_common::game::api_values::install_parts(&mods).unwrap();
+        sunrise_game_data::block_entity_types::install(
+            sunrise_game_data::block_entity_types::BlockEntityTypes::new(
+                [("minecraft:stone".into(), "notice:counter".into())].into(),
+                vec!["notice:counter".into(), "notice:silent".into()],
+                ["notice:counter".into(), "notice:silent".into()],
+            ),
+        )
+        .unwrap();
+        with_client_game(|game| {
+            game.with_here(|game, lp| {
+                use mod_api::BlockEntityDataSource::UpdatePacket;
+                use sunrise_protocol::packets::play::{BlockChangedAck, Clientbound};
+                let (pipe, _server) = sunrise_protocol::connection::Pipe::pair();
+                game.connect_local(lp, pipe, "Predicted").unwrap();
+                let remote = game.client.remote.as_mut().unwrap();
+                remote.logged_in = true;
+                Arc::make_mut(&mut remote.builtin).registries.insert(
+                    "minecraft:block_entity_type".into(),
+                    sunrise_protocol::registry::Ids::from_names(vec![
+                        "notice:counter".into(),
+                        "notice:silent".into(),
+                    ]),
+                );
+                let registry = &game.pack.assets.registry;
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                let planks = registry.default_state("minecraft:oak_planks").unwrap();
+                let chunk = sunrise_level::chunk::Chunk::empty(0, 0);
+                lp.common.lv.world.chunks.insert((0, 0), Arc::new(chunk));
+                lp.common.lv.world.set(1, 64, 1, stone).unwrap();
+                game.sync_block_entity(lp, (1, 64, 1), None, stone);
+                let tag = |n| Tag::Compound([("count".into(), Tag::Int(n))].into());
+                game.remote_block_entity_data(lp, [1, 64, 1], 0, UpdatePacket, &tag(3));
+
+                // The cell went to another block and back: its live entity is new, the first is kept.
+                let flags = mod_api::BlockUpdateFlags::NEIGHBORS;
+                game.with_use_prediction(lp, 1, [0, 64, 0], |game, lp| {
+                    for state in [planks, stone] {
+                        assert!(game.predict_set_block(lp, [1, 64, 1], state, flags));
+                    }
+                });
+                seen.lock().unwrap().clear();
+                let key = (1, 64, 1);
+                let identity = lp.common.lv.world.block_entities.generation(&key);
+                game.remote_block_entity_data(lp, [1, 64, 1], 0, UpdatePacket, &tag(5));
+                assert_eq!(lp.common.lv.world.block_entities.generation(&key), identity);
+                assert_eq!(
+                    seen.lock().unwrap().len(),
+                    1,
+                    "one notice, from the live entity"
+                );
+                assert_eq!(
+                    seen.lock().unwrap()[0].3.get_str("count"),
+                    Some(&Tag::Int(5))
+                );
+
+                // The ack brings the kept entity back, with what the server said since.
+                let ack = Clientbound::BlockChangedAck(BlockChangedAck { sequence: 1 });
+                game.handle_packet(lp, ack).unwrap();
+                seen.lock().unwrap().clear();
+                let empty = Tag::Compound(Default::default());
+                game.remote_block_entity_data(lp, [1, 64, 1], 0, UpdatePacket, &empty);
+                assert_eq!(seen.lock().unwrap().len(), 1);
+                assert_eq!(
+                    seen.lock().unwrap()[0].3.get_str("count"),
+                    Some(&Tag::Int(5))
+                );
+            });
+        });
+    });
+}
+
+mod prediction;

@@ -1720,12 +1720,11 @@ pub mod tests {
         }
     }
 
-    /// A pig hurt by a zombie of [`ZOMBIE_UUID`] in the Overworld, with the
-    /// Nether's spawn chunk forced loaded so it stays parked beside it.
-    pub fn hurt_pig(
+    /// Force the Nether's spawn chunk loaded, back in the Overworld, so it stays parked beside it.
+    pub fn force_load_the_nether(
         game: &mut crate::game::ServerGame<'_>,
         lp: &mut crate::game::server_side::ServerTurn,
-    ) -> (u32, u32) {
+    ) {
         use std::sync::Arc;
         use sunrise_gameplay_common::game::Dim;
         use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
@@ -1749,6 +1748,15 @@ pub mod tests {
         assert!(game.as_console(lp, |game, lp| game.run_command(lp, "forceload add 0 0")));
         game.set_root_dim(lp, Dim::Overworld).unwrap();
         fixture_resident_column(&mut lp.common.lv.world, (0, 0));
+    }
+
+    /// A pig hurt by a zombie of [`ZOMBIE_UUID`] in the Overworld, with the
+    /// Nether's spawn chunk forced loaded so it stays parked beside it.
+    pub fn hurt_pig(
+        game: &mut crate::game::ServerGame<'_>,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> (u32, u32) {
+        force_load_the_nether(game, lp);
         let pig = summon_mob(game, lp, "minecraft:pig", "{NoAI:1b}");
         let zombie = summon_mob(game, lp, "minecraft:zombie", ZOMBIE_NBT);
         let hit = sunrise_sim::mobs::Damage::mob(zombie, [0.5, 70.0, 0.5]);

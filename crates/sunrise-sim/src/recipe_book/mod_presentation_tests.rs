@@ -348,3 +348,201 @@ fn stock_changes_only_materialize_visible_previews() {
     assert!(filtered.recipes.is_empty());
     assert_eq!(resolver.resolves.get(), 200);
 }
+
+fn empty_category(book: &str, id: &str, icon: &str) -> RecipeBookCategory {
+    RecipeBookCategory {
+        id: id.into(),
+        book: key(book),
+        target_menu: "demo:menu".into(),
+        search_group: format!("{book}_search"),
+        icon: icon.into(),
+        secondary_icon: None,
+        recipe_type: "demo:type".into(),
+        displays: Vec::new(),
+    }
+}
+
+fn category_with_recipe(
+    book: &str,
+    id: &str,
+    icon: &str,
+    recipe: &str,
+    result_item: &str,
+) -> RecipeBookCategory {
+    RecipeBookCategory {
+        displays: vec![mod_api::RecipeBookDisplayEntry {
+            recipe: recipe.into(),
+            displays: vec![Display::Stonecutter {
+                input: item("a"),
+                result: item(result_item),
+                station: item("station"),
+            }],
+            placement: None,
+        }],
+        ..empty_category(book, id, icon)
+    }
+}
+
+#[test]
+fn empty_categories_are_omitted_while_search_tab_always_stays() {
+    // No recipe known across four declared categories: only the search tab is shown.
+    let none_known = ModBookIndex::build(
+        vec![
+            empty_category("demo:book", "demo:c0", "demo:i0"),
+            empty_category("demo:book", "demo:c1", "demo:i1"),
+            empty_category("demo:book", "demo:c2", "demo:i2"),
+            empty_category("demo:book", "demo:c3", "demo:i3"),
+        ],
+        &Resources,
+    )
+    .unwrap();
+    let book = key("demo:book");
+    let view = none_known
+        .panel("demo:menu", &book)
+        .unwrap()
+        .prepare(&Resolver)
+        .presentation(None, "", false, 0, &Resolver);
+    assert_eq!(view.tab_ids, ["demo:book_search"]);
+    assert_eq!(view.tabs.len(), 1);
+    assert_eq!(view.tabs[0].icons, ("minecraft:compass".into(), None));
+    assert!(view.tabs[0].selected);
+    assert!(view.recipes.is_empty());
+
+    // One recipe known in the third category, plus a category whose only display resolves to no
+    // result stack: only search and the third category's tab are shown, even when craftable
+    // filtering or a search query hides all recipe buttons.
+    let mut unresolved = empty_category("demo:book", "demo:c1", "demo:i1");
+    unresolved.displays.push(mod_api::RecipeBookDisplayEntry {
+        recipe: "demo:unresolvable".into(),
+        displays: vec![Display::Stonecutter {
+            input: item("a"),
+            result: Slot::Empty,
+            station: item("station"),
+        }],
+        placement: None,
+    });
+    let one_known = ModBookIndex::build(
+        vec![
+            empty_category("demo:book", "demo:c0", "demo:i0"),
+            unresolved,
+            category_with_recipe("demo:book", "demo:c2", "demo:i2", "demo:r2", "out2"),
+            empty_category("demo:book", "demo:c3", "demo:i3"),
+        ],
+        &Resources,
+    )
+    .unwrap();
+    let prepared = one_known
+        .panel("demo:menu", &book)
+        .unwrap()
+        .prepare(&Resolver);
+    let view = prepared.presentation(None, "", false, 0, &Resolver);
+    assert_eq!(view.tab_ids, ["demo:book_search", "demo:c2"]);
+    assert_eq!(
+        view.tabs
+            .iter()
+            .map(|t| (t.icons.clone(), t.selected))
+            .collect::<Vec<_>>(),
+        [
+            (("minecraft:compass".into(), None), true),
+            (("demo:i2".into(), None), false),
+        ]
+    );
+    assert_eq!(view.recipes.len(), 1);
+
+    // `RecipeBookTabButton.updateVisibility` ignores craftable filtering and search text.
+    let filtered_empty = prepared.presentation(None, "no_match", true, 0, &Resolver);
+    assert_eq!(filtered_empty.tab_ids, ["demo:book_search", "demo:c2"]);
+    assert!(filtered_empty.recipes.is_empty());
+}
+
+#[test]
+fn unlocking_and_losing_recipes_updates_tabs_in_declared_order_and_matches_java_selection() {
+    let book = key("demo:book");
+
+    // Start with one recipe known in c2, with c2 selected.
+    let initial = ModBookIndex::build(
+        vec![
+            empty_category("demo:book", "demo:c0", "demo:i0"),
+            empty_category("demo:book", "demo:c1", "demo:i1"),
+            category_with_recipe("demo:book", "demo:c2", "demo:i2", "demo:r2", "out2"),
+            empty_category("demo:book", "demo:c3", "demo:i3"),
+        ],
+        &Resources,
+    )
+    .unwrap();
+    let view = initial
+        .panel("demo:menu", &book)
+        .unwrap()
+        .prepare(&Resolver)
+        .presentation(Some("demo:c2"), "", false, 0, &Resolver);
+    assert_eq!(view.tab_ids, ["demo:book_search", "demo:c2"]);
+    assert!(!view.tabs[0].selected);
+    assert!(view.tabs[1].selected);
+
+    // Unlock a recipe in c0 while the book is open: c0 returns in its declared position ahead of
+    // c2, and c2 stays selected.
+    let unlocked = ModBookIndex::build(
+        vec![
+            category_with_recipe("demo:book", "demo:c0", "demo:i0", "demo:r0", "out0"),
+            empty_category("demo:book", "demo:c1", "demo:i1"),
+            category_with_recipe("demo:book", "demo:c2", "demo:i2", "demo:r2", "out2"),
+            empty_category("demo:book", "demo:c3", "demo:i3"),
+        ],
+        &Resources,
+    )
+    .unwrap();
+    let view = unlocked
+        .panel("demo:menu", &book)
+        .unwrap()
+        .prepare(&Resolver)
+        .presentation(Some("demo:c2"), "", false, 0, &Resolver);
+    assert_eq!(view.tab_ids, ["demo:book_search", "demo:c0", "demo:c2"]);
+    assert_eq!(
+        view.tabs.iter().map(|t| t.selected).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    assert_eq!(
+        view.recipes
+            .iter()
+            .map(|r| r.recipe.as_str())
+            .collect::<Vec<_>>(),
+        ["demo:r2"]
+    );
+
+    // Selected tab c2 loses its last recipe while c0 still has one. Java 26.3's
+    // `RecipeBookComponent.recipesUpdated()` / `updateTabs()` hides the emptied tab without
+    // changing `selectedTab`, so no visible tab is selected and the page lists no recipes until
+    // the player clicks another tab or unlocks a recipe in c2 again.
+    let c2_emptied = ModBookIndex::build(
+        vec![
+            category_with_recipe("demo:book", "demo:c0", "demo:i0", "demo:r0", "out0"),
+            empty_category("demo:book", "demo:c1", "demo:i1"),
+            empty_category("demo:book", "demo:c2", "demo:i2"),
+            empty_category("demo:book", "demo:c3", "demo:i3"),
+        ],
+        &Resources,
+    )
+    .unwrap();
+    let prepared_after_loss = c2_emptied
+        .panel("demo:menu", &book)
+        .unwrap()
+        .prepare(&Resolver);
+    let lost = prepared_after_loss.presentation(Some("demo:c2"), "", false, 0, &Resolver);
+    assert_eq!(lost.tab_ids, ["demo:book_search", "demo:c0"]);
+    assert!(lost.tabs.iter().all(|t| !t.selected));
+    assert!(lost.recipes.is_empty());
+
+    // Clicking the search tab afterwards selects search and lists c0's recipe.
+    let on_search = prepared_after_loss.presentation(None, "", false, 0, &Resolver);
+    assert_eq!(on_search.tab_ids, ["demo:book_search", "demo:c0"]);
+    assert!(on_search.tabs[0].selected);
+    assert!(!on_search.tabs[1].selected);
+    assert_eq!(
+        on_search
+            .recipes
+            .iter()
+            .map(|r| r.recipe.as_str())
+            .collect::<Vec<_>>(),
+        ["demo:r0"]
+    );
+}

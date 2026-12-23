@@ -70,6 +70,15 @@ pub struct View<'a, 'g>(
     pub &'a crate::game::server_side::ServerTurn,
 );
 impl adv::World for View<'_, '_> {
+    fn block_entity_components(
+        &self,
+        pos: [i32; 3],
+        saved: &sunrise_core::nbt::Tag,
+    ) -> sunrise_core::nbt::Compound {
+        let state = self.1.common.lv.world.block(pos[0], pos[1], pos[2]);
+        let collected = sunrise_gameplay_common::game::block_items::mod_collected(saved, state);
+        sunrise_sim::block_entity_item::collected_components_with_hooks(saved, collected.as_ref())
+    }
     fn is_loaded(&self, [x, y, z]: [i32; 3]) -> bool {
         self.1.common.lv.world.is_loaded_at(x, y, z)
     }

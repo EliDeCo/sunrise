@@ -1555,6 +1555,8 @@ impl crate::game::ServerGame<'_> {
                 .and_then(|c| c.saved.as_ref())
                 .and_then(|s| s.pending_loot.get(&key))
             {
+                let path = sunrise_sim::save::block_entity_encode::mod_items_path(block);
+                sunrise_game_data::block_entity_nbt::lift_items(map, path);
                 let items = map.get_str("Items").cloned();
                 pending.write_tags(map);
                 if world
@@ -1563,6 +1565,7 @@ impl crate::game::ServerGame<'_> {
                     .is_some_and(|e| e.slots().iter().any(Option::is_some))
                 {
                     map.extend(items.map(|items| ("Items".into(), items)));
+                    sunrise_game_data::block_entity_nbt::nest_items(map, path);
                 }
             }
         }
@@ -2105,45 +2108,25 @@ impl crate::game::ServerGame<'_> {
                         .ok()
                         .map(|(t, _)| t);
                     match (id.as_str(), value) {
-                        // `MinMaxBounds.Ints.matches`: DamagePredicate's damage-only
-                        // Int bounds shape; effective DAMAGE presence is required.
-                        // Other fields keep the entire existing predicate path.
-                        ("minecraft:damage", Some(ref v))
-                            if matches!(v, sunrise_core::nbt::Tag::Compound(c) if c.len() == 1)
-                                && match v.get("damage") {
-                                    Some(sunrise_core::nbt::Tag::Int(_)) => true,
-                                    Some(sunrise_core::nbt::Tag::Compound(bounds)) => {
-                                        bounds.iter().all(|(key, value)| {
-                                            matches!(key.to_string_lossy().as_str(), "min" | "max")
-                                                && matches!(value, sunrise_core::nbt::Tag::Int(_))
-                                        })
-                                    }
-                                    _ => false,
-                                } =>
-                        {
-                            let removed = stack
-                                .data()
-                                .is_some_and(|data| data.other("!minecraft:damage").is_some());
-                            let has_damage = !removed
-                                && (present.is_some()
-                                    || self.items().get(&stack.item).is_some_and(|item| {
-                                        item.components.iter().any(|c| c == "minecraft:damage")
-                                    }));
-                            let n = i64::from(stack.damage);
-                            has_damage
-                                && match v.get("damage").unwrap() {
-                                    sunrise_core::nbt::Tag::Int(exact) => n == i64::from(*exact),
-                                    bounds => {
-                                        let get = |key| match bounds.get(key) {
-                                            Some(sunrise_core::nbt::Tag::Int(value)) => {
-                                                Some(i64::from(*value))
-                                            }
-                                            _ => None,
-                                        };
-                                        get("min").is_none_or(|min| n >= min)
-                                            && get("max").is_none_or(|max| n <= max)
-                                    }
+                        // `DamagePredicate.matches`: effective DAMAGE presence is required;
+                        // durability is `max_damage.unwrap_or(0) - damage`.
+                        ("minecraft:damage", Some(v)) => {
+                            let damage = match present {
+                                Some(tag) => sunrise_game_data::nbt_value::number(Some(tag))
+                                    .map(|n| n as i32),
+                                None if self.stack_component_present(stack, "minecraft:damage") => {
+                                    Some(stack.damage as i32)
                                 }
+                                None => None,
+                            };
+                            damage.is_some_and(|damage| {
+                                let max_damage = components
+                                    .get(&"minecraft:max_damage".into())
+                                    .and_then(|tag| sunrise_game_data::nbt_value::number(Some(tag)))
+                                    .map_or(0, |n| n as i32);
+                                sunrise_command::item::damage_predicate(&v)
+                                    .is_ok_and(|predicate| predicate.matches(damage, max_damage))
+                            })
                         }
                         ("minecraft:enchantments" | "minecraft:stored_enchantments", Some(v)) => {
                             let levels: Vec<_> =

@@ -12,6 +12,7 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 pub struct HeldPlay {
     packet: PreparedPacket,
     cauldron: Option<(i64, PendingCauldron)>,
+    use_sequence: Option<i32>,
 }
 
 impl HeldPlay {
@@ -134,11 +135,22 @@ impl<P> Holds<P> {
     }
 
     pub fn discard(&mut self, owner: &'static str, id: HoldId) -> Result<(), HoldError> {
+        self.discard_with(owner, id, drop)
+    }
+
+    pub fn discard_with(
+        &mut self,
+        owner: &'static str,
+        id: HoldId,
+        mut dropped: impl FnMut(P),
+    ) -> Result<(), HoldError> {
         let start = self.end(owner, id)?.start;
         // This hold was active for every packet admitted from `start` onward,
         // including overlapping packets. Older packets and other leases stay put.
         let keep = self.packets.partition_point(|(tag, _)| *tag < start);
-        self.packets.truncate(keep);
+        self.packets
+            .drain(keep..)
+            .for_each(|(_, packet)| dropped(packet));
         Ok(())
     }
 }
@@ -170,7 +182,14 @@ impl ClientGame<'_> {
         let owner = current_native_mod().ok_or(HoldError::NoOwner)?;
         let mut holds = self.client.packet_holds.borrow_mut();
         holds.sync(self.hold_incarnation());
-        holds.discard(owner, hold)
+        let mut abandoned = Vec::new();
+        let ended = holds.discard_with(owner, hold, |packet| {
+            abandoned.extend(packet.use_sequence);
+        });
+        if let Some(remote) = self.client.remote.as_mut() {
+            remote.abandoned_uses.extend(abandoned);
+        }
+        ended
     }
 
     pub(in crate::game) fn publish_mod_packet(
@@ -185,6 +204,7 @@ impl ClientGame<'_> {
                 holds.queue(HeldPlay {
                     packet,
                     cauldron: None,
+                    use_sequence: None,
                 });
                 return;
             }
@@ -228,11 +248,19 @@ impl ClientGame<'_> {
         let Some((_, generation)) = holds.incarnation else {
             return PlaySend::Unavailable;
         };
+        let use_sequence = match &packet {
+            S::UseItemOn(request) => Some(request.sequence),
+            _ => cauldron.as_ref().map(|(_, click)| click.sequence),
+        };
         let result = remote
             .session
             .prepare_held_play(packet, generation)
             .and_then(|packet| {
-                let packet = HeldPlay { packet, cauldron };
+                let packet = HeldPlay {
+                    packet,
+                    cauldron,
+                    use_sequence,
+                };
                 if holds.active.is_empty() {
                     packet.publish(remote)
                 } else {

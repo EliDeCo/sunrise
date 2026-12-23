@@ -7,6 +7,10 @@ impl SideOps for crate::game::client_side::ClientState {
         self.remote.is_some()
     }
 
+    fn side_use_prediction(&self) -> Option<UsePrediction> {
+        self.remote.as_ref()?.use_prediction
+    }
+
     fn side_fire_pending_block_entity_loads(
         lp: &mut crate::game::ClientTurn,
         game: &mut Self::Game<'_>,
@@ -108,7 +112,7 @@ impl SideOps for crate::game::client_side::ClientState {
 use mod_api::PlayerRef;
 use mod_api::SwimmingCheck;
 use std::sync::Arc;
-use sunrise_gameplay_common::game::side_ops::modapi_hooks::SideOps;
+use sunrise_gameplay_common::game::side_ops::modapi_hooks::{SideOps, UsePrediction};
 use sunrise_gameplay_common::game::transactions::{BodyGuard, LevelKey, PlayerCapture, PlayerKey};
 use sunrise_items::creative_catalog::Catalog;
 use sunrise_items::creative_catalog::Holders;

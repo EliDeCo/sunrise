@@ -61,7 +61,8 @@ pub trait Notes {
 - `ItemPart::use_on` and `use_item` run on both sides (`HostSide`), version 2, with
   `Option<InteractionResult>` answers. `None` defers; `Some` replaces the template.
   Consuming answers end the client's hand loop: `Success` swings client-side, `SuccessServer`
-  server-side, `Consume` never. Client hosts permit reads/effects, not authoritative writes.
+  server-side, `Consume` never. Client hosts permit reads/effects and, in a block use's `use_on`,
+  the `predict_*` writes; never authoritative writes.
 
 - A block's own item-use behaviour on both sides: attach a `BlockPart` and implement
   `use_item_on(host: HostSide, event) -> Option<InteractionResult>`. `event.state` keys the per-state
@@ -104,7 +105,7 @@ pub trait Notes {
   fourth event phase. The Part sees the captured state's key and the hand's optional stack.
   `Some` replaces the template; `None` lets it run. Consuming results trigger DEFAULT_BLOCK_USE
   on the server. `Pass`, `Fail` and `TryWithEmptyHand` continue to the item without retrying.
-  A client Part has reads and local effects, and cannot suppress the ordinary server request.
+  A client Part has reads, local effects and `predict_*` writes, and cannot suppress the ordinary server request.
   Prediction keeps the ordinary path for a refused payload and discards a stale result.
 
 - Breaking and placing a block, on the server for every player: `break_block` hears a player break a

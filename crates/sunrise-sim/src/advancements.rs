@@ -976,6 +976,13 @@ pub trait World {
     fn block_entity_nbt(&self, _pos: [i32; 3]) -> Option<sunrise_core::nbt::Tag> {
         None
     }
+    fn block_entity_components(
+        &self,
+        _pos: [i32; 3],
+        saved: &sunrise_core::nbt::Tag,
+    ) -> sunrise_core::nbt::Compound {
+        crate::block_entity_item::collected_components(saved)
+    }
     /// Read-only contents of a loaded named predicate, when this context
     /// supplies a predicate registry. Other contexts keep references absent.
     fn predicate(&self, _id: &str) -> Option<&Value> {
@@ -1388,7 +1395,7 @@ pub fn block(v: &Value, pos: [i32; 3], w: &dyn World) -> bool {
             let nbt = w.block_entity_nbt(pos);
             let components = || {
                 nbt.as_ref()
-                    .map(crate::block_entity_item::collected_components)
+                    .map(|saved| w.block_entity_components(pos, saved))
             };
             let tags = |registry: &str, tag: &str, id: &str| w.in_tag(registry, tag, id);
             let stored = |id: &str, patch: &[(String, Option<sunrise_core::nbt::Tag>)]| {

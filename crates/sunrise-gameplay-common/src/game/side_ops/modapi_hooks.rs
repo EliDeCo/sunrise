@@ -6,10 +6,35 @@ use sunrise_items::creative_catalog::{Catalog, Holders, TabContents};
 use sunrise_items::items::ItemStack;
 use sunrise_level::chunk::Chunk;
 
+/// This side's open use prediction and what mods wrote in it, which is not a stale click.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsePrediction {
+    pub sequence: i32,
+    pub click: [i32; 3],
+    pub wrote_click: bool,
+    pub wrote_main: bool,
+    pub wrote_off: bool,
+    pub dropped: bool,
+}
+
+impl UsePrediction {
+    pub fn wrote_hand(&self, hand: mod_api::Hand) -> bool {
+        match hand {
+            mod_api::Hand::Main => self.wrote_main,
+            mod_api::Hand::Off => self.wrote_off,
+        }
+    }
+}
+
 pub trait ModapiHooksSideGameExt<'__sg>: crate::game::SideGame<'__sg> {
     #[inline(always)]
     fn side_has_remote(&self) -> bool {
         <Self::State as SideOps>::side_has_remote(self.side_state())
+    }
+
+    #[inline(always)]
+    fn side_use_prediction(&self) -> Option<UsePrediction> {
+        <Self::State as SideOps>::side_use_prediction(self.side_state())
     }
 
     fn side_fire_pending_block_entity_loads(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) {
@@ -99,6 +124,8 @@ pub trait SideOps: Sized + crate::game::HasTurn {
     type Game<'g>;
 
     fn side_has_remote(&self) -> bool;
+
+    fn side_use_prediction(&self) -> Option<UsePrediction>;
 
     fn side_fire_pending_block_entity_loads(
         lp: &mut crate::game::Turn<Self::TurnSide>,

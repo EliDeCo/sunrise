@@ -130,7 +130,7 @@ can be stopped: for a shulker box's lid, or an idle state, both calls return
 To make a dropped-item edit and a resident block-entity write atomic, run both inside
 `tick.transaction` and return `Err` if either write or the subject reacquisition is refused:
 
-```rust
+```rust,ignore
 {{#include ../../../examples/src/block_entity_transaction.rs:block_entity_transaction}}
 ```
 
@@ -497,6 +497,7 @@ fn register_machine(r: &mut dyn Registrar) -> Result<(), String> {
         outputs: vec![1],
         insert_rules: vec![],
         menu: Some(MENU.into()),
+        items_path: vec![],
     });
     r.register_menu_screen(MENU, Arc::new(
         |_: &dyn ClientHost, open: MenuScreenOpen<'_>| {

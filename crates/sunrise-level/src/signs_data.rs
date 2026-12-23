@@ -246,6 +246,49 @@ impl SignData {
         self.allow_op_features =
             matches!(tag.get("allow_op_features"), Some(Tag::Byte(b)) if *b != 0);
     }
+
+    /// Decode a content sign that declares custom default text: any side that is missing or fails
+    /// `SignText.CODEC` (`listOf(4, 4)`, checked by `block_entity_nbt::sign_side_readable`) takes
+    /// `default` instead of black unlit text, while readable sides keep their loaded text untouched.
+    pub fn decode_with_default(&mut self, tag: &Tag, default: SignText) {
+        let side = |t: Option<&Tag>| -> SignText {
+            if !sunrise_game_data::block_entity_nbt::sign_side_readable(t) {
+                return default.clone();
+            }
+            let Some(t) = t else {
+                return default.clone();
+            };
+            let mut out = SignText::default();
+            if let Some(Tag::List(messages)) = t.get("messages") {
+                for (i, m) in messages
+                    .iter()
+                    .filter(|m| sunrise_game_data::block_entity_nbt::component(m).is_some())
+                    .take(4)
+                    .enumerate()
+                {
+                    out.lines[i] = component_text(m);
+                    out.click[i] = click_event(m);
+                    out.saved[i] = is_styled(m).then(|| SavedLine {
+                        text: out.lines[i].clone(),
+                        component: m.clone(),
+                    });
+                }
+            }
+            if let Some(Tag::String(c)) = t.get("color") {
+                let name = c.to_string_lossy();
+                if let Some(i) = DYE_TEXT.iter().position(|(n, _)| *n == name) {
+                    out.color = i as u8;
+                }
+            }
+            out.glowing = nbt_flag(t, "has_glowing_text");
+            out
+        };
+        self.front = side(tag.get("front_text"));
+        self.back = side(tag.get("back_text"));
+        self.waxed = nbt_flag(tag, "is_waxed");
+        self.allow_op_features =
+            matches!(tag.get("allow_op_features"), Some(Tag::Byte(b)) if *b != 0);
+    }
 }
 /// The `click_event` in the style of a stored line: the one of a component
 /// object, or of the first component of a list (`createFromList` copies it
@@ -394,6 +437,47 @@ mod tests {
             SignText::default(),
             "a failed message list takes the side's colour and glow with it"
         );
+    }
+
+    #[test]
+    fn decode_with_default_fills_only_missing_or_unreadable_sides() {
+        let default = SignText {
+            color: 0,
+            glowing: false,
+            ..Default::default()
+        };
+        let one_side = Tag::compound([(
+            "front_text",
+            Tag::compound([(
+                "messages",
+                Tag::List(vec![
+                    Tag::String("Front".into()),
+                    Tag::String("".into()),
+                    Tag::String("".into()),
+                    Tag::String("".into()),
+                ]),
+            )]),
+        )]);
+        let mut decoded = SignData::default();
+        decoded.decode_with_default(&one_side, default.clone());
+        assert_eq!(decoded.front.lines[0], "Front");
+        assert_eq!(decoded.front.color, BLACK);
+        assert_eq!(decoded.back, default);
+
+        let short_messages = Tag::compound([(
+            "front_text",
+            Tag::compound([
+                (
+                    "messages",
+                    Tag::List(vec![Tag::String("Only".into()), Tag::String("Two".into())]),
+                ),
+                ("color", Tag::String("red".into())),
+            ]),
+        )]);
+        let mut short_decoded = SignData::default();
+        short_decoded.decode_with_default(&short_messages, default.clone());
+        assert_eq!(short_decoded.front, default);
+        assert_eq!(short_decoded.back, default);
     }
 
     #[test]

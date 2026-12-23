@@ -29,6 +29,7 @@ pub fn source_snapshot(
     mut saved: Tag,
     name: Option<Tag>,
     lock: Option<&Tag>,
+    state: BlockStateId,
 ) -> sunrise_world::loot::copy::BlockSource {
     if let Tag::Compound(fields) = &mut saved {
         if let Some(name) = name {
@@ -43,7 +44,8 @@ pub fn source_snapshot(
     if let Tag::Compound(fields) = &mut nbt {
         fields.remove_str("keepPacked");
     }
-    let components = block_entity_item::collected_components(&nbt);
+    let collected = crate::game::block_items::mod_collected(&nbt, state);
+    let components = block_entity_item::collected_components_with_hooks(&nbt, collected.as_ref());
     sunrise_world::loot::copy::BlockSource { nbt, components }
 }
 
@@ -54,6 +56,7 @@ pub fn world_source(
     block: &str,
     items: &Items,
     encode: impl FnOnce((i32, i32, i32), &BlockEntity, &str) -> Tag,
+    state: BlockStateId,
 ) -> Option<std::sync::Arc<sunrise_world::loot::copy::BlockSource>> {
     let key = (pos[0], pos[1], pos[2]);
     let saved = match world.block_entities.get(&key) {
@@ -80,6 +83,7 @@ pub fn world_source(
         saved,
         world.block_names.get(&key).cloned(),
         world.block_lock(key),
+        state,
     )))
 }
 
@@ -98,12 +102,14 @@ pub fn live_full_metadata(
         .and_then(|saved| saved.block_entity_sources.iter().find(|(p, _)| *p == key))
         .map(|(_, original)| original)
         .filter(|original| block_entity_nbt::id(original) == block_entity_nbt::id(&current));
-    match original {
-        Some(original) => {
-            sunrise_sim::save::overlay_block_entity_source(original, entity, block, &current, items)
-        }
-        None => current,
-    }
+    let Some(original) = original else {
+        return current;
+    };
+    let mut tag =
+        sunrise_sim::save::overlay_block_entity_source(original, entity, block, &current, items);
+    // Fields the loaded NBT held that vanilla drops on load (unknown keys, unreadable values) go.
+    sunrise_sim::save::admit_viewed_fields(&mut tag, items);
+    tag
 }
 
 impl Pending {
@@ -113,13 +119,27 @@ impl Pending {
     ) -> Option<std::sync::Arc<sunrise_world::loot::copy::BlockSource>> {
         self.sources.get(&pos).cloned()
     }
-    pub fn record_from(&mut self, world: &sunrise_level::world::World, pos: [i32; 3], saved: Tag) {
+    pub fn record_from(
+        &mut self,
+        world: &sunrise_level::world::World,
+        pos: [i32; 3],
+        saved: Tag,
+        state: BlockStateId,
+    ) {
         let key = (pos[0], pos[1], pos[2]);
         let name = world.block_names.get(&key).cloned();
-        self.record_source(pos, source_snapshot(saved, name, world.block_lock(key)));
+        self.record_source(
+            pos,
+            source_snapshot(saved, name, world.block_lock(key), state),
+        );
     }
-    pub fn record_saved(&mut self, pos: [i32; 3], tag: &sunrise_core::nbt::Tag) {
-        self.record_source(pos, source_snapshot(tag.clone(), None, None));
+    pub fn record_saved(
+        &mut self,
+        pos: [i32; 3],
+        tag: &sunrise_core::nbt::Tag,
+        state: BlockStateId,
+    ) {
+        self.record_source(pos, source_snapshot(tag.clone(), None, None, state));
     }
     pub fn record_source(&mut self, pos: [i32; 3], source: sunrise_world::loot::copy::BlockSource) {
         let source = std::sync::Arc::new(source);
@@ -964,6 +984,7 @@ impl GameLevel<'_> {
             &self.facts.get(state).name,
             self.items,
             |key, entity, block| self.encode_live_block_entity(key, entity, block),
+            state,
         );
         let tool = self.interacting_tool.clone();
         let drops = self.roll_block_table(BlockTableRoll {
@@ -1005,10 +1026,10 @@ impl GameLevel<'_> {
             let name = &self.facts.get(state).name;
             let current = self.encode_live_block_entity(key, entity, name);
             let saved = live_full_metadata(self.world, key, entity, name, self.items, current);
-            self.pending.record_from(self.world, at, saved);
+            self.pending.record_from(self.world, at, saved, state);
             None
         } else if let Some(tag) = saved_entity(self.world, at) {
-            self.pending.record_saved(at, &tag);
+            self.pending.record_saved(at, &tag, state);
             if self.native_authoritative
                 && mod_api::__private::listened(mod_api::HookId::BlockDrops)
             {
@@ -1670,5 +1691,154 @@ impl GameLevel<'_> {
                 delay: 0,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use sunrise_level::chunk::{Chunk, ChunkExtras};
+    use sunrise_world::registry::BlockStateId;
+
+    /// `saveWithFullMetadata` after a first load: what vanilla does not read is gone.
+    #[test]
+    fn the_full_metadata_of_a_loaded_block_entity_drops_what_vanilla_does_not_read() {
+        let items = Items::empty();
+        let snbt = |text: &str| sunrise_core::nbt::parse_snbt(text).unwrap().0;
+        let gateway = r#"{id:"minecraft:end_gateway",x:1,y:64,z:1,Age:5L,ExactTeleport:"x","#;
+        let gateway = snbt(&(gateway.to_owned() + "exit_portal:[0,64,0]}"));
+        let chest = snbt(r#"{id:"minecraft:chest",x:3,y:64,z:1,Items:[],sunrise_probe:1b}"#);
+        let extras = ChunkExtras {
+            block_entity_sources: vec![((1, 64, 1), gateway.clone()), ((3, 64, 1), chest)],
+            ..Default::default()
+        };
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.saved = Some(Arc::new(extras));
+        let mut world = sunrise_level::world::World::new(BlockStateId(0), 0);
+        world.chunks.insert((0, 0), Arc::new(chunk));
+        let decoded = sunrise_sim::save::decode_end_gateway(&gateway);
+        // `BlockPos.CODEC` reads a list of numbers and saves an int array.
+        let int_array = Tag::IntArray(vec![0, 64, 0]);
+        for (key, entity, block, exit) in [
+            (
+                (1, 64, 1),
+                BlockEntity::EndGateway(decoded),
+                "minecraft:end_gateway",
+                Some(&int_array),
+            ),
+            (
+                (3, 64, 1),
+                BlockEntity::Chest(vec![None; 27]),
+                "minecraft:chest",
+                None,
+            ),
+        ] {
+            let current =
+                sunrise_sim::save::block_entity_encode::encode(key, &entity, block, &items);
+            let view = live_full_metadata(&world, key, &entity, block, &items, current);
+            assert_eq!(view.get("ExactTeleport"), None, "{block}");
+            assert_eq!(view.get("sunrise_probe"), None, "{block}");
+            assert_eq!(view.get("keepPacked"), None, "{block}");
+            assert_eq!(view.get("exit_portal"), exit, "{block}");
+            assert_eq!(view.get("id"), Some(&Tag::String(block.into())));
+        }
+    }
+
+    /// A loaded 12-key furnace's `data get` view must not insert+remove `keepPacked` (which would
+    /// grow Java's `HashMap` from 16 to 32 buckets and scramble `snbt::pretty` key order).
+    #[test]
+    fn the_full_metadata_of_a_loaded_furnace_keeps_vanillas_key_order() {
+        let items = Items::empty();
+        let disk = sunrise_core::nbt::parse_snbt(
+            r#"{id:"minecraft:furnace",x:20,y:-60,z:0,keepPacked:0b,sunrise_probe:1b,cooking_time_spent:0,cooking_total_time:0,lit_time_remaining:0,lit_total_time:0,speed_multiplier:1.0f,Items:[],RecipesUsed:{},components:{}}"#,
+        )
+        .unwrap()
+        .0;
+        let extras = ChunkExtras {
+            block_entity_sources: vec![((20, -60, 0), disk)],
+            ..Default::default()
+        };
+        let mut chunk = Chunk::empty(1, 0);
+        chunk.saved = Some(Arc::new(extras));
+        let mut world = sunrise_level::world::World::new(BlockStateId(0), 0);
+        world.chunks.insert((1, 0), Arc::new(chunk));
+        let furnace = BlockEntity::for_block("minecraft:furnace").unwrap();
+        let current = sunrise_sim::save::block_entity_encode::data_with(
+            (20, -60, 0),
+            &furnace,
+            "minecraft:furnace",
+            sunrise_sim::save::block_entity_encode::DataFields::default(),
+            &items,
+            |_| None,
+        );
+        let view = live_full_metadata(
+            &world,
+            (20, -60, 0),
+            &furnace,
+            "minecraft:furnace",
+            &items,
+            current,
+        );
+        assert_eq!(
+            sunrise_game_data::snbt::pretty(&view).plain(),
+            r#"{lit_total_time: 0, components: {}, cooking_time_spent: 0, speed_multiplier: 1.0f, x: 20, y: -60, cooking_total_time: 0, Items: [], z: 0, id: "minecraft:furnace", lit_time_remaining: 0, RecipesUsed: {}}"#,
+        );
+    }
+
+    /// A mod type's view is its payload, from disk or not; a vanilla type's is filtered.
+    #[test]
+    #[ignore = "daily"]
+    fn the_full_metadata_of_a_mod_block_entity_is_its_own_payload() {
+        const CHILD: &str = "SUNRISE_TEST_MOD_BLOCK_ENTITY_VIEW";
+        const NAME: &str =
+            "game::spill_common::tests::the_full_metadata_of_a_mod_block_entity_is_its_own_payload";
+        // The declared types are frozen once per process: install them in a fresh one.
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--include-ignored", "--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&output.stdout);
+            assert!(report.contains("test result: ok. 1 passed;"), "{report}");
+            return;
+        }
+        use sunrise_sim::block_entity_types::{self, BlockEntityTypes};
+        let id = "test:machine";
+        let types = BlockEntityTypes::new(
+            [(id.into(), id.into())].into(),
+            vec![id.into()],
+            [id.into()],
+        );
+        block_entity_types::install(types).unwrap();
+        let items = Items::empty();
+        let snbt = |text: &str| sunrise_core::nbt::parse_snbt(text).unwrap().0;
+        let payload = "energy:5,components:{},sunrise_probe:1b}";
+        let machine = |x: i32| snbt(&format!(r#"{{id:"{id}",x:{x},y:64,z:1,{payload}"#));
+        let (loaded, resident) = (machine(1), machine(3));
+        let chest = snbt(r#"{id:"minecraft:chest",x:5,y:64,z:1,Items:[],sunrise_probe:1b}"#);
+        let extras = ChunkExtras {
+            block_entity_sources: vec![((1, 64, 1), loaded.clone()), ((5, 64, 1), chest.clone())],
+            ..Default::default()
+        };
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.saved = Some(Arc::new(extras));
+        let mut world = sunrise_level::world::World::new(BlockStateId(0), 0);
+        world.chunks.insert((0, 0), Arc::new(chunk));
+        let view = |key: (i32, i32, i32), tag: &Tag, block: &str| {
+            let (_, entity) = sunrise_sim::save::decode_block_entity(tag).unwrap();
+            let current =
+                sunrise_sim::save::block_entity_encode::encode(key, &entity, block, &items);
+            live_full_metadata(&world, key, &entity, block, &items, current)
+        };
+        let from_disk = view((1, 64, 1), &loaded, id);
+        let live = view((3, 64, 1), &resident, id);
+        for key in ["energy", "components", "sunrise_probe"] {
+            assert!(from_disk.get(key).is_some(), "{key}");
+            assert_eq!(from_disk.get(key), live.get(key), "{key}");
+        }
+        let chest_view = view((5, 64, 1), &chest, "minecraft:chest");
+        assert_eq!(chest_view.get("sunrise_probe"), None);
     }
 }

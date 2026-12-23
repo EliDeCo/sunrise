@@ -36,23 +36,27 @@ impl ModRecipeUi {
             .as_ref()
             .map_or(0, |p| p.tabs.len().saturating_sub(1).div_ceil(4))
     }
+    fn clamped_tab_page(&self) -> usize {
+        self.tab_page.min(self.category_pages().saturating_sub(1))
+    }
     fn visible_tabs(&self) -> Vec<usize> {
         let total = self.presentation.as_ref().map_or(0, |p| p.tabs.len());
         if total == 0 {
             return Vec::new();
         }
-        let first = 1 + self.tab_page * 4;
+        let first = 1 + self.clamped_tab_page() * 4;
         std::iter::once(0)
             .chain(first..total.min(first + 4))
             .collect()
     }
     fn turn_categories(&mut self, next: bool) -> bool {
+        let current = self.clamped_tab_page();
         let page = if next {
-            self.tab_page
+            current
                 .checked_add(1)
                 .filter(|p| *p < self.category_pages())
         } else {
-            self.tab_page.checked_sub(1)
+            current.checked_sub(1)
         };
         let Some(page) = page else { return false };
         self.tab_page = page;
@@ -80,16 +84,17 @@ fn tab_arrows(
     xo: f32,
     yo: f32,
 ) -> impl Iterator<Item = (bool, [f32; 4], &'static str, &'static str)> + use<> {
+    let page = ui.clamped_tab_page();
     [
         (
-            ui.tab_page > 0,
+            page > 0,
             false,
             [xo - 28.0, yo + 143.0, 12.0, 17.0],
             "page_backward",
             "gui.recipebook.previous_page",
         ),
         (
-            ui.tab_page + 1 < ui.category_pages(),
+            page + 1 < ui.category_pages(),
             true,
             [xo - 11.0, yo + 143.0, 12.0, 17.0],
             "page_forward",
@@ -336,6 +341,7 @@ impl crate::game::ClientGame<'_> {
         ui.presented_page = ui.page;
         ui.overlay = None;
         ui.presentation = Some(presentation);
+        ui.tab_page = ui.clamped_tab_page();
     }
     /// A mod menu's book toggle edges before the window moves to make room.
     #[allow(dead_code)]
@@ -1042,5 +1048,66 @@ mod tests {
         assert!(ui.turn_page(false));
         assert_eq!(ui.page, 0);
         assert!(!ui.turn_page(false));
+    }
+
+    #[test]
+    fn shrinking_visible_tabs_clamps_category_page_and_arrows() {
+        let make_tabs = |count: usize| ModPresentation {
+            tab_ids: (0..count).map(|i| format!("test:tab{i}")).collect(),
+            tabs: (0..count)
+                .map(|i| TabView {
+                    icons: (
+                        if i == 0 {
+                            "minecraft:compass".into()
+                        } else {
+                            "minecraft:stone".into()
+                        },
+                        None,
+                    ),
+                    selected: i == 0,
+                    anim: 0.0,
+                })
+                .collect(),
+            recipes: Vec::new(),
+        };
+        // Search plus six populated categories -> two category pages.
+        let mut ui = ModRecipeUi {
+            presentation: Some(make_tabs(7)),
+            ..ModRecipeUi::default()
+        };
+        assert_eq!(ui.category_pages(), 2);
+        assert_eq!(ui.visible_tabs(), vec![0, 1, 2, 3, 4]);
+        assert_eq!(
+            tab_arrows(&ui, 54.0, 37.0)
+                .map(|(next, ..)| next)
+                .collect::<Vec<_>>(),
+            vec![true]
+        );
+        assert!(ui.turn_categories(true));
+        assert_eq!(ui.tab_page, 1);
+        assert_eq!(ui.visible_tabs(), vec![0, 5, 6]);
+        assert_eq!(
+            tab_arrows(&ui, 54.0, 37.0)
+                .map(|(next, ..)| next)
+                .collect::<Vec<_>>(),
+            vec![false]
+        );
+
+        // Losing recipes leaves only three populated categories -> page 1 clamps back to 0 and
+        // no category arrows remain.
+        ui.presentation = Some(make_tabs(4));
+        assert_eq!(ui.category_pages(), 1);
+        assert_eq!(ui.visible_tabs(), vec![0, 1, 2, 3]);
+        assert!(tab_arrows(&ui, 54.0, 37.0).next().is_none());
+        assert!(!ui.turn_categories(true));
+        assert!(!ui.turn_categories(false));
+        ui.tab_page = ui.clamped_tab_page();
+        assert_eq!(ui.tab_page, 0);
+
+        // Losing the last known recipe leaves only the search tab and no category arrows.
+        ui.presentation = Some(make_tabs(1));
+        assert_eq!(ui.category_pages(), 0);
+        assert_eq!(ui.visible_tabs(), vec![0]);
+        assert!(tab_arrows(&ui, 54.0, 37.0).next().is_none());
     }
 }

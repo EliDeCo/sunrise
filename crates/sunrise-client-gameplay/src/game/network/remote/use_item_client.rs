@@ -35,12 +35,14 @@ impl crate::game::ClientGame<'_> {
         let Some(stack) = held.filter(|_| goes_on) else {
             lp.common.pl.using = None;
             lp.common.pl.use_start = Default::default();
-            // Another item stops the use (`stopUsingItem`); an emptied hand is used up.
-            if let Some(began) =
-                began.filter(|_| self.common.stack_in(&lp.common, hand_slot).is_some())
-            {
+            // Another item or switching hotbar slots stops the use (`stopUsingItem`); an emptied
+            // active hand is used up.
+            let present = self.common.stack_in(&lp.common, hand_slot).is_some();
+            if let Some(began) = began.filter(|_| slot != hand_slot || present) {
                 let time_left = ticks_left(lp.common.pl.use_duration, ticks);
-                self.stopped_using(lp, &began, Some(self.own_entity_id(lp)), hand, time_left);
+                self.with_item_slot_prediction(lp, |g, lp| {
+                    g.stopped_using(lp, &began, Some(g.own_entity_id(lp)), hand, time_left);
+                });
             }
             return;
         };
@@ -76,7 +78,9 @@ impl crate::game::ClientGame<'_> {
         // the button lets go.
         if self.held_until_released(lp, &stack) {
             if self.mod_use(lp, &stack) || self.blocks_attacks(lp, &stack).is_some() {
-                self.item_on_use_tick(lp, &stack, ticks);
+                self.with_item_slot_prediction(lp, |g, lp| {
+                    g.item_on_use_tick(lp, &stack, ticks);
+                });
             }
             lp.common.pl.using = Some((hand_slot, ticks + 1));
             return;
@@ -107,7 +111,9 @@ impl crate::game::ClientGame<'_> {
             // player's own server.
             self.emit_consume(lp, &consumable, &stack, 5);
         }
-        self.item_on_use_tick(lp, &stack, ticks);
+        self.with_item_slot_prediction(lp, |g, lp| {
+            g.item_on_use_tick(lp, &stack, ticks);
+        });
         lp.common.pl.using = Some((hand_slot, ticks + 1));
     }
     /// MultiPlayerGameMode.useItem for `hand`, if it holds something: whether
@@ -139,12 +145,26 @@ impl crate::game::ClientGame<'_> {
         if lp.common.pl.cooldowns.is_on_cooldown(&group) {
             return false;
         }
-        if let Some(handled) = self.client_item_interaction(lp, hand, &held) {
+        let mut held = held;
+        let handled = self.with_item_slot_prediction(lp, |g, lp| {
+            if let Some(handled) = g.client_item_interaction(lp, hand, &held) {
+                return Some(handled);
+            }
+            // Refresh `held` if a mod predicted a component or stack edit on the same item kind.
+            if let Some(updated) = g
+                .with_hand(lp, hand, |g, lp| g.held(&lp.common).cloned())
+                .filter(|updated| updated.item == held.item)
+            {
+                held = updated;
+            }
+            // a mod's item used over time starts here too, as the server starts it.
+            if g.with_hand(lp, hand, |g, lp| g.start_mod_use(lp, &held)) {
+                return Some(true);
+            }
+            None
+        });
+        if let Some(handled) = handled {
             return handled;
-        }
-        // a mod's item used over time starts here too, as the server starts it.
-        if self.with_hand(lp, hand, |g, lp| g.start_mod_use(lp, &held)) {
-            return true;
         }
         // Item.use: Equippable.swapWithEquipmentSlot runs on this client too, so
         // the armor slot and the hand change at once (the server confirms).

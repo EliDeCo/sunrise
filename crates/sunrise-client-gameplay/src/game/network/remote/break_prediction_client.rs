@@ -104,6 +104,7 @@ impl crate::game::ClientGame<'_> {
                 prediction.state = chunk.block(x & 15, y, z & 15);
                 prediction.group = Some(ReceivedGroup(chunk.connection_cell(x & 15, y, z & 15)));
                 prediction.removed_entity = None;
+                prediction.entity_data.clear();
             }
         }
     }
@@ -198,16 +199,30 @@ impl crate::game::ClientGame<'_> {
         let before = lp.common.lv.world.block(x, y, z);
         let here = self.player_position(lp);
         if let Some(r) = self.client.remote.as_mut() {
-            r.predictions
+            let p = r
+                .predictions
                 .entry(pos)
-                .and_modify(|e| e.sequence = seq)
+                .and_modify(|e| e.sequence = e.sequence.max(seq))
                 .or_insert(Prediction {
                     sequence: seq,
                     state: before,
                     player_pos: here,
                     removed_entity: None,
                     group: None,
+                    writes: Vec::new(),
+                    entity_data: Vec::new(),
                 });
+            match p.writes.iter_mut().find(|w| w.0 == seq) {
+                Some(write) => write.1 = state,
+                None => {
+                    p.writes.push((seq, state));
+                    p.writes.sort_by_key(|w| w.0);
+                }
+            }
+            // A delayed older use leaves the newer use's block showing.
+            if p.writes.last().is_some_and(|w| w.0 != seq) {
+                return None;
+            }
         }
         self.write_client_block(lp, pos, state, None)
     }
@@ -234,6 +249,10 @@ impl crate::game::ClientGame<'_> {
             .as_mut()
             .and_then(|r| r.predictions.get_mut(&pos))
         {
+            if self.common.res.facts().get(p.state).name != self.common.res.facts().get(state).name
+            {
+                p.entity_data.clear();
+            }
             p.state = state;
             if group.is_some() {
                 p.group = group;
@@ -263,11 +282,65 @@ impl crate::game::ClientGame<'_> {
         let Some(r) = self.client.remote.as_mut() else {
             return Ok(());
         };
-        let last_teleport = r.last_teleport_sequence;
         let settled: Vec<_> = r
             .predictions
             .extract_if(|_, p| p.sequence <= sequence)
             .collect();
+        for p in r.predictions.values_mut() {
+            p.writes.retain(|w| w.0 > sequence);
+        }
+        self.settle_cells(lp, sequence, settled)
+    }
+
+    /// Takes back the writes of the one use `sequence`, which gets no ack; other uses' writes stay.
+    pub(in crate::game) fn abandon_predictions(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        sequence: i32,
+    ) -> Result<()> {
+        let Some(r) = self.client.remote.as_mut() else {
+            return Ok(());
+        };
+        let (mut emptied, mut reshown) = (Vec::new(), Vec::new());
+        for (&pos, p) in &mut r.predictions {
+            let Some(at) = p.writes.iter().position(|w| w.0 == sequence) else {
+                continue;
+            };
+            let was_shown = at + 1 == p.writes.len();
+            p.writes.remove(at);
+            match p.writes.last() {
+                None => emptied.push(pos),
+                Some(&(top, state)) => {
+                    p.sequence = top;
+                    if was_shown {
+                        reshown.push((pos, state));
+                    }
+                }
+            }
+        }
+        let settled: Vec<_> = emptied
+            .into_iter()
+            .filter_map(|pos| r.predictions.remove_entry(&pos))
+            .collect();
+        for (pos, state) in reshown {
+            let previous = self.write_client_block(lp, pos, state, None);
+            self.finish_client_block_write(lp, pos, previous, state, true);
+        }
+        self.settle_cells(lp, sequence, settled)
+    }
+
+    /// Puts each settled cell back to what the server last said of it.
+    fn settle_cells(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        sequence: i32,
+        settled: Vec<([i32; 3], Prediction)>,
+    ) -> Result<()> {
+        let last_teleport = self
+            .client
+            .remote
+            .as_ref()
+            .map_or(-1, |r| r.last_teleport_sequence);
         let updates = settled.iter().filter_map(|&([x, y, z], ref prediction)| {
             prediction
                 .group
@@ -285,11 +358,15 @@ impl crate::game::ClientGame<'_> {
             let [x, y, z] = pos;
             let state = prediction.state;
             let changed = lp.common.lv.world.block(x, y, z) != state;
-            let previous = changed
+            // A cell that went to another block and back holds a new entity; the saved one returns.
+            let previous = (changed || prediction.removed_entity.is_some())
                 .then(|| self.write_client_block(lp, pos, state, prediction.removed_entity))
                 .flatten();
             if let Some(group) = prediction.group {
                 group.apply(&mut lp.common.lv.world, pos);
+            }
+            for (kind, source, tag) in prediction.entity_data {
+                self.remote_block_entity_data(lp, pos, kind, source, &tag);
             }
             if !changed {
                 continue;

@@ -544,10 +544,25 @@ signs `template_hanging_sign_rot_0` to `_rot_3`, `template_attached_hanging_sign
 wall form a loot table of its own, or name it `<x>_wall_sign` so that it drops what `<x>_sign`'s table does.
 
 `sign_text_color` (a `DyeColor` name such as `"white"` or `"light_blue"`, black when unset) and `sign_text_glow`
-(`true` or `false`) are the text a new sign starts with, as `SignBlockEntity.createDefaultSignText` gives it, for a
-dark board whose black text would not read. They apply to the front and back text of a sign when it is placed, and
-dye and glow ink work on it as usual; a saved sign loads as vanilla's does. A sign and its `wall_block` declare the
-same values, so a sign does not change colour when it is hung on a wall.
+(`true` or `false`) are the text a new sign starts with (replacing vanilla `SignBlockEntity`'s default `SignText.EMPTY`)
+for a dark board whose black text would not read. They apply to the front and back text of a sign when it is placed, and
+dye and glow ink work on it as usual; a saved sign keeps any readable loaded side, while missing or unreadable sides
+fall back to the declared text. A sign and its `wall_block` declare the same values, so a sign does not change colour
+when it is hung on a wall.
+
+A native mod can choose the default text dynamically instead (as a mod customizing its `SignBlockEntity` subclass
+does): answer the `BlockPart::sign_default_text` hook of your sign block with `Some(SignDefaultText)`, a
+`SignSideDefault` (colour name, glow and up to four plain lines) for the front and for the back. It is asked in a live
+level when the sign's block entity is created (by placement, `/setblock`, or any level write) and again for each new
+sign, so an answer read from the mod's settings can differ between two placements. Left empty, the declared
+`sign_text_color` and `sign_text_glow` apply. As a Sunrise content-sign-only contract, when a content sign that
+declares custom text or registers `sign_default_text` is loaded with a missing or unreadable `front_text` or
+`back_text` side, any present readable side keeps its loaded text while only the missing or unreadable side falls back
+to the sign's default text: live level loads (`/setblock`, `/data`, live structure placement, and client
+`BlockEntityData`) consult `sign_default_text` first and then the declared colour/glow, whereas chunk loads and
+worldgen structure promotion do not call `sign_default_text` and fall back only to the statically declared
+`sign_text_color` and `sign_text_glow`. Vanilla `minecraft:` signs and ordinary content signs without declared text
+or a hook are never affected and keep `SignText.EMPTY` on missing or unreadable sides.
 
 A block can override its targeting outline with `shapes`. The declared outline also controls render
 solidity, face occlusion and default lighting: an occluding full cube is solid and blocks light; a partial
@@ -1478,6 +1493,19 @@ each slot index (vanilla's `ItemStackWithSlot.CODEC`). Content files can declare
 saved block container storage. The container's `faces` say which slots each side reaches; `inputs`
 lists the slots insertion may use, and `outputs` the slots items may leave through a side.
 Per-slot `insert_rules` provide static admission, with missing entries treated as `Any`.
+`items_path` names where the saved `Items` list sits in the block entity's compound, one key per level
+(`vec!["Inventory".into(), "Items".into()]` saves `Inventory.Items`, as a Java mod using an `ItemStackHandler` does).
+Empty keeps the top-level `Items`. The nested compounds keep their other fields. An empty inventory
+is written as `Items: []` at the path, unless loot is pending or a non-compound field blocks the path.
+Ctrl + Pick Block leaves the empty list out of the item's data.
+
+Registration refuses an empty key, more than 8 keys, a first key the engine owns (`id`, `x`, `y`,
+`z`, `components`, `keepPacked`, `lock`, `CustomName`, `LootTable`, `LootTableSeed`,
+`sunrise:published_shapes`, `sunrise:attachments`, `sunrise:stack_limit`) and a path nested under
+`Items`. A list saved at the path replaces a stale top-level `Items` on load; a legacy top-level list
+loads and moves to the path on the next save. When a non-compound field or a non-list value already
+occupies the path, the load ignores it, a save keeps the list at the top-level `Items` without
+touching that field, and an error is logged.
 
 Registration validates the declared shape: `slots` must be at most 256, every index in
 `faces`, `inputs` and `outputs` must be strictly below `slots`, and `insert_rules.len()` must be at

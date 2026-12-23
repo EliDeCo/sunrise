@@ -68,6 +68,11 @@ impl sunrise_sim::beehive::SmokeLevel for LevelLocation<'_> {
 }
 
 impl World for LevelLocation<'_> {
+    fn block_entity_components(&self, pos: [i32; 3], saved: &Tag) -> sunrise_core::nbt::Compound {
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        let collected = super::block_items::mod_collected(saved, state);
+        sunrise_sim::block_entity_item::collected_components_with_hooks(saved, collected.as_ref())
+    }
     fn is_loaded(&self, [x, y, z]: [i32; 3]) -> bool {
         self.world.is_loaded_at(x, y, z)
     }

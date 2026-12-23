@@ -825,16 +825,17 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         let selected = lp.common.pl.selected;
         let epoch = self.native_lifecycle.epoch();
         let current = |game: &Self, lp: &crate::game::Turn<Self::TurnSide>| {
+            let wrote = game.side_use_prediction().unwrap_or_default();
             game.side_has_remote()
                 && game.native_lifecycle.epoch() == epoch
                 && lp.common.lv.dim().level() == click.dimension
-                && lp.common.lv.world.block(x, y, z) == state
+                && (wrote.wrote_click || lp.common.lv.world.block(x, y, z) == state)
                 && match click.hand {
                     Hand::Main => {
                         lp.common.pl.selected == selected
-                            && game.stack_in(&lp.common, selected) == held
+                            && (wrote.wrote_main || game.stack_in(&lp.common, selected) == held)
                     }
-                    Hand::Off => lp.common.pl.offhand.as_ref() == held,
+                    Hand::Off => wrote.wrote_off || lp.common.pl.offhand.as_ref() == held,
                 }
         };
         if predicting && !current(self, lp) {
@@ -921,6 +922,45 @@ pub trait SharedGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         state: BlockStateId,
     ) -> Option<BlockEntity> {
         self.with_level(lp, |_, level, _| level.new_block_entity_for_state(state))
+    }
+    /// Fill any missing or unreadable side of a loaded content sign from its declared
+    /// `sign_text_color`/`sign_text_glow` and `sign_default_text` hook.
+    fn apply_sign_defaults_for_missing_sides(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        state: BlockStateId,
+        entity: &mut BlockEntity,
+        tag: &Tag,
+    ) {
+        if !matches!(entity, BlockEntity::Sign(_)) {
+            return;
+        }
+        let Some(placed) = self.pack.assets.registry.state(state) else {
+            return;
+        };
+        if placed.name.starts_with("minecraft:") {
+            return;
+        }
+        let front_missing =
+            !sunrise_game_data::block_entity_nbt::sign_side_readable(tag.get("front_text"));
+        let back_missing =
+            !sunrise_game_data::block_entity_nbt::sign_side_readable(tag.get("back_text"));
+        if !front_missing && !back_missing {
+            return;
+        }
+        if self.res.facts().sign_text(&placed.name).is_none()
+            && !crate::game::api_values::block_state::block_listens(
+                mod_api::HookId::SignDefaultText,
+                state,
+            )
+        {
+            return;
+        }
+        if let BlockEntity::Sign(sign) = entity {
+            self.with_level(lp, |_, level, _| {
+                level.apply_sign_default_sides(state, sign, front_missing, back_missing);
+            });
+        }
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> SharedGameExt1<'__sg> for G {}
