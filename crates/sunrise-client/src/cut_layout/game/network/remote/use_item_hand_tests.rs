@@ -91,12 +91,14 @@ mod item_use_slot_prediction_tests {
         releases: Arc<AtomicU32>,
         finishes: Arc<AtomicU32>,
         stops: Arc<AtomicU32>,
+        use_ticks: Arc<AtomicU32>,
+        saw_server_sync_in_tick: Arc<AtomicU32>,
     }
 
     #[mod_api::__subscriptions]
     impl mod_api::Hooks for ToolPredictMod {
         fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
-            for id in [TOOL_ITEM, INSTANT_ITEM] {
+            for id in [TOOL_ITEM, INSTANT_ITEM, "minecraft:apple"] {
                 let key = r.item_key(id);
                 r.item_part(key, self.clone());
             }
@@ -158,6 +160,9 @@ mod item_use_slot_prediction_tests {
             let HostSide::Client(host) = host else {
                 return None;
             };
+            if mod_api::__private::item_key_id(event.stack.item()) == Some("minecraft:apple") {
+                return None;
+            }
             // Block writes are NOT open during air item use; only slot prediction is.
             let stone = host.block_state_id("minecraft:stone").unwrap();
             assert!(!host.predict_set_block(
@@ -225,6 +230,55 @@ mod item_use_slot_prediction_tests {
                 assert!(host.predict_set_inventory_slot(6, Some(returned)));
             }
             event.used = true;
+        }
+
+        fn on_use_tick(&self, host: HostSide<'_>, event: &mut mod_api::OnUseTickEvent<'_>) {
+            let HostSide::Client(host) = host else {
+                return;
+            };
+            if custom_int_api(event.stack, "tick_predict") != Some(1) {
+                return;
+            }
+            self.use_ticks.fetch_add(1, Ordering::SeqCst);
+            if custom_int_api(event.stack, "server_sync") == Some(1) {
+                self.saw_server_sync_in_tick.fetch_add(1, Ordering::SeqCst);
+            }
+            // Block writes stay closed during on_use_tick; only inventory slots open.
+            let stone = host.block_state_id("minecraft:stone").unwrap();
+            assert!(!host.predict_set_block(
+                [0, 64, 0],
+                stone,
+                mod_api::BlockUpdateFlags::NEIGHBORS,
+            ));
+            let slot = if custom_int_api(event.stack, "offhand") == Some(1) {
+                40
+            } else {
+                0
+            };
+            let mut data = match event
+                .stack
+                .components()
+                .and_then(|c| c.as_nbt().get_str("minecraft:custom_data"))
+            {
+                Some(sunrise_core::nbt::Tag::Compound(existing)) => existing.clone(),
+                _ => sunrise_core::nbt::Compound::new(),
+            };
+            data.insert(
+                "tick_remaining".into(),
+                sunrise_core::nbt::Tag::Int(event.remaining),
+            );
+            let mut updated = event.stack.clone();
+            let mut patch = sunrise_core::nbt::Compound::new();
+            patch.insert(
+                "minecraft:custom_data".into(),
+                sunrise_core::nbt::Tag::Compound(data),
+            );
+            updated.apply_components(&patch).unwrap();
+            assert!(host.predict_set_inventory_slot(slot, Some(updated)));
+            let progress = ItemStack::new("minecraft:lapis_lazuli", event.remaining as u32)
+                .try_into_api()
+                .unwrap();
+            assert!(host.predict_set_inventory_slot(4, Some(progress)));
         }
 
         fn on_stop_using(&self, host: HostSide<'_>, event: &mut mod_api::OnStopUsingEvent<'_>) {
@@ -543,6 +597,178 @@ mod item_use_slot_prediction_tests {
                 assert!(lp.common.pl.using.is_none());
                 assert_eq!(plugin.stops.load(Ordering::SeqCst), 2);
                 assert_eq!(plugin.releases.load(Ordering::SeqCst), 0);
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn predict_set_inventory_slot_works_in_on_use_tick_for_both_hands() {
+        use sunrise_protocol::packets::play::{BlockChangedAck, Clientbound, ContainerSetSlot};
+
+        let plugin = ToolPredictMod::default();
+        with_tool_predict_client(
+            "cut_layout::game::remote::interaction_event_tests::use_item_hand_tests::item_use_slot_prediction_tests::predict_set_inventory_slot_works_in_on_use_tick_for_both_hands",
+            &plugin,
+            |game, lp| {
+                // 1. Mod item (held_until_released path): main hand and offhand, first tick,
+                // server slot update in between, last tick (remaining=1), and past-zero silence.
+                for hand in [Hand::Main, Hand::Off] {
+                    lp.common.pl.inventory = vec![None; 36];
+                    lp.common.pl.offhand = None;
+                    lp.common.pl.selected = 0;
+                    lp.common.pl.using = None;
+                    let (slot, wire_slot) = if hand == Hand::Off {
+                        (40usize, 45i16)
+                    } else {
+                        (0usize, 36i16)
+                    };
+                    *game.common.stack_in_mut(&mut lp.common, slot) =
+                        Some(tagged_stack(TOOL_ITEM, 1, "tick_predict", 1));
+
+                    assert!(game.remote_use_item(lp, hand), "{hand:?}");
+                    assert!(lp.common.pl.using.is_some(), "{hand:?}");
+
+                    // First tick (ticks=0, remaining=20): updates held stack and slot 4 immediately.
+                    game.remote_tick_using(lp);
+                    assert_eq!(
+                        custom_int(game.common.stack_in(&lp.common, slot), "tick_remaining"),
+                        Some(20),
+                        "{hand:?} first tick"
+                    );
+                    assert_eq!(
+                        lp.common.pl.inventory[4]
+                            .as_ref()
+                            .map(|s| (&*s.item, s.count)),
+                        Some(("minecraft:lapis_lazuli", 20)),
+                        "{hand:?} first tick slot 4"
+                    );
+                    let synced = &game.client.remote.as_ref().unwrap().synced;
+                    assert_eq!(synced[4], lp.common.pl.inventory[4], "no creative edit");
+                    // Scope closes right after remote_tick_using returns.
+                    assert!(!game.predict_set_inventory_slot(lp, 4, None), "{hand:?}");
+
+                    // Server slot update in between replaces both slot 4 and the held stack.
+                    let mut synced_held = ItemStack::new(TOOL_ITEM, 1);
+                    let mut synced_data = sunrise_core::nbt::Compound::new();
+                    synced_data.insert("tick_predict".into(), sunrise_core::nbt::Tag::Int(1));
+                    synced_data.insert("server_sync".into(), sunrise_core::nbt::Tag::Int(1));
+                    if hand == Hand::Off {
+                        synced_data.insert("offhand".into(), sunrise_core::nbt::Tag::Int(1));
+                    }
+                    synced_held.data_mut().set_other(
+                        "minecraft:custom_data",
+                        Some(sunrise_core::nbt::Tag::Compound(synced_data)),
+                    );
+                    let net_held = game.to_network(&Some(synced_held));
+                    game.handle_packet(
+                        lp,
+                        Clientbound::ContainerSetSlot(ContainerSetSlot {
+                            container: 0,
+                            state: 1,
+                            slot: wire_slot,
+                            item: net_held,
+                        }),
+                    )
+                    .unwrap();
+                    let net_mid = game.to_network(&Some(ItemStack::new("minecraft:redstone", 5)));
+                    game.handle_packet(
+                        lp,
+                        Clientbound::ContainerSetSlot(ContainerSetSlot {
+                            container: 0,
+                            state: 2,
+                            slot: 40,
+                            item: net_mid,
+                        }),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        lp.common.pl.inventory[4]
+                            .as_ref()
+                            .map(|s| (&*s.item, s.count)),
+                        Some(("minecraft:redstone", 5)),
+                        "{hand:?} server sync mid-use"
+                    );
+
+                    // Next tick (ticks=1, remaining=19) sees server_sync=1 and writes again.
+                    game.remote_tick_using(lp);
+                    assert_eq!(
+                        custom_int(game.common.stack_in(&lp.common, slot), "server_sync"),
+                        Some(1),
+                        "{hand:?} kept server_sync"
+                    );
+                    assert_eq!(
+                        custom_int(game.common.stack_in(&lp.common, slot), "tick_remaining"),
+                        Some(19),
+                        "{hand:?} tick 2"
+                    );
+                    assert_eq!(
+                        lp.common.pl.inventory[4]
+                            .as_ref()
+                            .map(|s| (&*s.item, s.count)),
+                        Some(("minecraft:lapis_lazuli", 19)),
+                        "{hand:?} tick 2 slot 4"
+                    );
+
+                    // Advance through remaining ticks up to the last tick (ticks=19, remaining=1).
+                    for _ in 2..20 {
+                        game.remote_tick_using(lp);
+                    }
+                    assert_eq!(
+                        custom_int(game.common.stack_in(&lp.common, slot), "tick_remaining"),
+                        Some(1),
+                        "{hand:?} last tick"
+                    );
+                    assert_eq!(
+                        lp.common.pl.inventory[4]
+                            .as_ref()
+                            .map(|s| (&*s.item, s.count)),
+                        Some(("minecraft:lapis_lazuli", 1)),
+                        "{hand:?} last tick slot 4"
+                    );
+                    // Block acks do NOT undo predicted tick slot writes.
+                    let seq = game.client.remote.as_ref().unwrap().sequence;
+                    game.handle_packet(
+                        lp,
+                        Clientbound::BlockChangedAck(BlockChangedAck { sequence: seq }),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        custom_int(game.common.stack_in(&lp.common, slot), "tick_remaining"),
+                        Some(1),
+                        "{hand:?} survives block ack"
+                    );
+
+                    // Past-zero tick (ticks=20, remaining=0) does not re-fire on_use_tick.
+                    let before_zero = plugin.use_ticks.load(Ordering::SeqCst);
+                    game.remote_tick_using(lp);
+                    assert_eq!(plugin.use_ticks.load(Ordering::SeqCst), before_zero);
+                }
+                assert_eq!(plugin.use_ticks.load(Ordering::SeqCst), 40);
+                assert_eq!(plugin.saw_server_sync_in_tick.load(Ordering::SeqCst), 38);
+
+                // 2. Consumable path (non-mod_use item): on_use_tick opens slot prediction too.
+                lp.common.pl.creative = false;
+                lp.common.pl.inventory = vec![None; 36];
+                lp.common.pl.offhand = None;
+                lp.common.pl.selected = 0;
+                lp.common.pl.using = Some((0, 0));
+                lp.common.pl.use_duration = 32;
+                let apple = tagged_stack("minecraft:apple", 1, "tick_predict", 1);
+                lp.common.pl.inventory[0] = Some(apple.clone());
+                lp.common.pl.use_start.item = Some(apple);
+                game.remote_tick_using(lp);
+                assert_eq!(
+                    custom_int(lp.common.pl.inventory[0].as_ref(), "tick_remaining"),
+                    Some(32)
+                );
+                assert_eq!(
+                    lp.common.pl.inventory[4]
+                        .as_ref()
+                        .map(|s| (&*s.item, s.count)),
+                    Some(("minecraft:lapis_lazuli", 32))
+                );
+                assert!(!game.predict_set_inventory_slot(lp, 4, None));
             },
         );
     }

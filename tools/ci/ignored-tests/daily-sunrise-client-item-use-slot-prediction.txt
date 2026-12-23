@@ -1,3 +1,4 @@
 sunrise-client cut_layout::game::remote::interaction_event_tests::use_item_hand_tests::item_use_slot_prediction_tests::hotbar_switch_while_using_stops_without_running_release_using lib daily resources
 sunrise-client cut_layout::game::remote::interaction_event_tests::use_item_hand_tests::item_use_slot_prediction_tests::predict_set_inventory_slot_works_in_air_use_and_immediate_release_for_both_hands lib daily resources
+sunrise-client cut_layout::game::remote::interaction_event_tests::use_item_hand_tests::item_use_slot_prediction_tests::predict_set_inventory_slot_works_in_on_use_tick_for_both_hands lib daily resources
 sunrise-client cut_layout::game::remote::interaction_event_tests::use_item_hand_tests::item_use_slot_prediction_tests::predict_set_inventory_slot_works_on_finished_use_and_full_inventory_release lib daily resources
