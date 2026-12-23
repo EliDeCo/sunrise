@@ -126,9 +126,27 @@ impl crate::game::ServerGame<'_> {
         // `ChiseledBookShelfBlockEntity.setItem`: the slot written is the one
         // `updateState` takes, even when its occupancy does not change.
         let mut shelf_slot = None;
+        let is_hopper = sunrise_game_data::block_entity_types::factory_block(
+            &self
+                .common
+                .res
+                .facts()
+                .get(lp.common.lv.world.block(p[0], p[1], p[2]))
+                .name,
+        ) == "minecraft:hopper";
         match lp.common.lv.world.block_entities.get_mut(&key) {
             Some(BlockEntity::Furnace(f)) if i == 0 => {
-                f.set_input(&self.common.loop_context, recipes, stack)
+                // `AbstractFurnaceBlockEntity.setItem`: only calls `setChanged()`
+                // when the input item or components actually changed (or became empty).
+                let same = matches!(
+                    (&f.items[0], &stack),
+                    (Some(old), Some(new)) if old.same_item_same_components(new)
+                );
+                f.set_input(&self.common.loop_context, recipes, stack);
+                if same {
+                    lp.common.lv.world.modified.insert((p[0] >> 4, p[2] >> 4));
+                    return true;
+                }
             }
             Some(BlockEntity::Furnace(f)) => {
                 f.items[i] = stack;
@@ -155,6 +173,14 @@ impl crate::game::ServerGame<'_> {
             }
             Some(BlockEntity::Mod(m)) => {
                 *m.item_slot_mut(i) = stack;
+            }
+            Some(BlockEntity::Chest(slots)) if is_hopper => {
+                // `HopperBlockEntity.setItem`: writes the slot without calling
+                // `setChanged()`, so adjacent comparators do not re-read until
+                // another update arrives.
+                slots[i] = stack;
+                lp.common.lv.world.modified.insert((p[0] >> 4, p[2] >> 4));
+                return true;
             }
             Some(entity) => entity.slots_mut()[i] = stack,
             None => return false,
