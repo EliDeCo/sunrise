@@ -439,7 +439,6 @@ impl crate::game::ClientGame<'_> {
                 r.general.clear();
                 r.colliders.clear();
                 r.glowing.clear();
-                r.entity_event_randoms.clear();
                 // The entity ids are the old world's; the new dimension's
                 // player entities re-map to their profiles on AddEntity.
                 r.level_players.clear();
@@ -1317,7 +1316,6 @@ impl crate::game::ClientGame<'_> {
             level_player_names: HashMap::new(),
             level_player_textures: HashMap::new(),
             glowing: Default::default(),
-            entity_event_randoms: HashMap::new(),
             own_invisible: false,
             own_on_fire: false,
             own_arrows: 0,

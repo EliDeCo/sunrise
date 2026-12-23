@@ -6,7 +6,6 @@ impl crate::game::ClientGame<'_> {
     pub(in crate::game) fn ask_handle_entity_event(
         &mut self,
         lp: &mut crate::game::ClientTurn,
-        entity_id: i32,
         key: sunrise_sim::store::key::EntityKey,
         id: u8,
     ) -> bool {
@@ -24,17 +23,12 @@ impl crate::game::ClientGame<'_> {
             .get(key)
             .and_then(|pr| pr.drawn_item())
             .and_then(|stack| stack.try_into_api().ok());
-        // Match Java's `Entity.random` (`RandomSource.create()` per entity) rather than
+        // Match Java's `Entity.random` (`ColdBase.random` on the replica) rather than
         // advancing `ClientLevel.random`.
-        let mut random = self
-            .client
-            .remote
-            .as_mut()
-            .and_then(|r| r.entity_event_randoms.remove(&entity_id))
-            .unwrap_or_else(|| {
-                let fresh = sunrise_level::random_source::entity();
-                mod_api::LegacyRandomSource::from(<(u64, Option<f64>)>::from(&fresh))
-            });
+        let Some(mut random) = self.client.replica_store.random_mut(key).cloned() else {
+            log::warn!("handle_entity_event: replica {key:?} missing from replica_store");
+            return false;
+        };
         let mut handled = false;
         {
             let mut access = ClientPickEntityAccess {
@@ -45,14 +39,12 @@ impl crate::game::ClientGame<'_> {
                 subject: mod_api::EntityClientScope::new(&mut access),
                 id,
                 stack: stack.as_ref(),
-                random: &mut random,
+                random: &mut mod_api::__private::BorrowedRandom(&mut random),
                 handled: &mut handled,
             });
         }
-        if lp.common.lv.bodies.projectiles.contains(key)
-            && let Some(r) = self.client.remote.as_mut()
-        {
-            r.entity_event_randoms.insert(entity_id, random);
+        if let Some(slot) = self.client.replica_store.random_mut(key) {
+            *slot = random;
         }
         handled
     }
