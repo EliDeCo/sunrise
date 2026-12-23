@@ -226,13 +226,14 @@ fn fields(
                 }
             }
         }
+        // AbstractFurnaceBlockEntity.saveAdditional.
         BlockEntity::Furnace(f) => {
-            entries.push(("Items", encode_items(&f.items)));
-            entries.push(("lit_time_remaining", Tag::Int(f.lit_remaining)));
-            entries.push(("lit_total_time", Tag::Int(f.lit_total)));
             entries.push(("cooking_time_spent", Tag::Int(f.cooking_timer)));
             entries.push(("cooking_total_time", Tag::Int(f.cooking_total)));
+            entries.push(("lit_time_remaining", Tag::Int(f.lit_remaining)));
+            entries.push(("lit_total_time", Tag::Int(f.lit_total)));
             entries.push(("speed_multiplier", Tag::Float(f.speed.to_bits())));
+            entries.push(("Items", encode_items(&f.items)));
             let used: Compound = f
                 .recipes_used
                 .iter()
@@ -240,10 +241,11 @@ fn fields(
                 .collect();
             entries.push(("RecipesUsed", Tag::Compound(used)));
         }
+        // BrewingStandBlockEntity.saveAdditional.
         BlockEntity::Brewing(b) => {
-            entries.push(("Items", encode_items(&b.items)));
             entries.push(("BrewTime", Tag::Int(b.brew_time)));
             entries.push(("total_brew_time", Tag::Int(b.total_brew_time)));
+            entries.push(("Items", encode_items(&b.items)));
             entries.push(("Fuel", Tag::Int(b.fuel)));
             entries.push(("total_fuel", Tag::Int(b.total_fuel)));
             entries.push(("speed_multiplier", Tag::Float(b.speed.to_bits())));
@@ -291,7 +293,9 @@ fn fields(
             entries.push(("CookingTimes", Tag::IntArray(c.progress.to_vec())));
             entries.push(("CookingTotalTimes", Tag::IntArray(c.total.to_vec())));
         }
+        // CrafterBlockEntity.saveAdditional.
         BlockEntity::Crafter(c) => {
+            entries.push(("crafting_ticks_remaining", Tag::Int(c.crafting_ticks)));
             entries.push(("Items", encode_items(&c.items)));
             entries.push((
                 "disabled_slots",
@@ -303,7 +307,6 @@ fn fields(
                 ),
             ));
             entries.push(("triggered", Tag::Int(c.triggered)));
-            entries.push(("crafting_ticks_remaining", Tag::Int(c.crafting_ticks)));
         }
         BlockEntity::Banner(b) => {
             if !b.layers.is_empty() {
@@ -379,19 +382,32 @@ fn fields(
     let mut map = Compound::new();
     // BaseContainerBlockEntity.saveAdditional writes lock, then CustomName,
     // before the subclass's inventory and other fields.
-    if let Some(lock) = lock {
-        map.insert("lock".into(), lock.clone());
-    }
-    if let Some(name) = custom_name
-        && !entries.iter().any(|(key, _)| *key == "CustomName")
-    {
-        map.entry("CustomName".into())
-            .or_insert_with(|| name.clone());
+    if !matches!(e, BlockEntity::Beacon(_)) {
+        if let Some(lock) = lock {
+            map.insert("lock".into(), lock.clone());
+        }
+        if let Some(name) = custom_name
+            && !entries.iter().any(|(key, _)| *key == "CustomName")
+        {
+            map.entry("CustomName".into())
+                .or_insert_with(|| name.clone());
+        }
     }
     if let Some(pending) = pending {
         pending.write_tags(&mut map);
     }
     map.extend(entries.into_iter().map(|(key, value)| (key.into(), value)));
+    if matches!(e, BlockEntity::Beacon(_)) {
+        // BeaconBlockEntity.saveAdditional extends BlockEntity directly and writes
+        // CustomName, then lock, after primary_effect, secondary_effect, and Levels.
+        if let Some(name) = custom_name {
+            map.entry("CustomName".into())
+                .or_insert_with(|| name.clone());
+        }
+        if let Some(lock) = lock {
+            map.insert("lock".into(), lock.clone());
+        }
+    }
     if let Some(cooldown) = hopper_cooldown {
         map.insert("TransferCooldown".into(), Tag::Int(cooldown));
     }
@@ -429,6 +445,104 @@ mod tests {
             )
             .get("keepPacked"),
             Some(&Tag::Byte(0))
+        );
+    }
+
+    #[test]
+    fn furnace_brewing_crafter_and_beacon_data_match_java_save_order() {
+        use crate::items::ItemStack;
+        let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+        let lock = parse(r#"{items:"minecraft:tripwire_hook"}"#);
+
+        // Furnace / smoker / blast_furnace: cooking_total_time before Items in Java's HashMap bucket.
+        for block in [
+            "minecraft:furnace",
+            "minecraft:smoker",
+            "minecraft:blast_furnace",
+        ] {
+            let entity = BlockEntity::for_block(block).unwrap();
+            let tag = data(
+                (20, -60, 0),
+                &entity,
+                block,
+                DataFields::default(),
+                &Default::default(),
+            );
+            assert_eq!(
+                sunrise_game_data::snbt::pretty(&tag).plain(),
+                format!(
+                    r#"{{lit_total_time: 0, components: {{}}, cooking_time_spent: 0, speed_multiplier: 1.0f, x: 20, y: -60, cooking_total_time: 0, Items: [], z: 0, id: "{block}", lit_time_remaining: 0, RecipesUsed: {{}}}}"#
+                ),
+            );
+        }
+
+        let mut named_furnace = BlockEntity::for_block("minecraft:furnace").unwrap();
+        if let BlockEntity::Furnace(f) = &mut named_furnace {
+            f.cooking_total = 200;
+            f.items[0] = Some(ItemStack::new("minecraft:iron_ore", 3));
+        }
+        let furnace_name = Tag::String("\"Smelter\"".into());
+        let tag = data(
+            (23, -60, 0),
+            &named_furnace,
+            "minecraft:furnace",
+            DataFields {
+                lock: Some(&lock),
+                custom_name: Some(&furnace_name),
+                ..Default::default()
+            },
+            &Default::default(),
+        );
+        assert_eq!(
+            sunrise_game_data::snbt::pretty(&tag).plain(),
+            r#"{components: {}, lit_total_time: 0, CustomName: '"Smelter"', cooking_time_spent: 0, speed_multiplier: 1.0f, x: 23, lock: {items: "minecraft:tripwire_hook"}, y: -60, cooking_total_time: 200, Items: [{count: 3, Slot: 0b, id: "minecraft:iron_ore"}], z: 0, id: "minecraft:furnace", lit_time_remaining: 0, RecipesUsed: {}}"#,
+        );
+
+        // Brewing stand: BrewTime and total_brew_time before Items, Fuel, total_fuel, speed_multiplier.
+        let brewing = BlockEntity::for_block("minecraft:brewing_stand").unwrap();
+        let tag = data(
+            (24, -60, 0),
+            &brewing,
+            "minecraft:brewing_stand",
+            DataFields::default(),
+            &Default::default(),
+        );
+        assert_eq!(
+            sunrise_game_data::snbt::pretty(&tag).plain(),
+            r#"{components: {}, Fuel: 0, speed_multiplier: 1.0f, x: 24, y: -60, Items: [], z: 0, id: "minecraft:brewing_stand", BrewTime: 0, total_brew_time: 0, total_fuel: 0}"#,
+        );
+
+        // Crafter: crafting_ticks_remaining before Items, disabled_slots, triggered.
+        let crafter = BlockEntity::for_block("minecraft:crafter").unwrap();
+        let tag = data(
+            (26, -60, 0),
+            &crafter,
+            "minecraft:crafter",
+            DataFields::default(),
+            &Default::default(),
+        );
+        assert_eq!(
+            sunrise_game_data::snbt::pretty(&tag).plain(),
+            r#"{components: {}, crafting_ticks_remaining: 0, triggered: 0, x: 26, disabled_slots: [I;], y: -60, Items: [], z: 0, id: "minecraft:crafter"}"#,
+        );
+
+        // Beacon: Levels before CustomName and lock.
+        let beacon_name = Tag::String("\"Beam\"".into());
+        let beacon = BlockEntity::for_block("minecraft:beacon").unwrap();
+        let tag = data(
+            (29, -60, 0),
+            &beacon,
+            "minecraft:beacon",
+            DataFields {
+                lock: Some(&lock),
+                custom_name: Some(&beacon_name),
+                ..Default::default()
+            },
+            &Default::default(),
+        );
+        assert_eq!(
+            sunrise_game_data::snbt::pretty(&tag).plain(),
+            r#"{components: {}, CustomName: '"Beam"', x: 29, Levels: 0, lock: {items: "minecraft:tripwire_hook"}, y: -60, z: 0, id: "minecraft:beacon"}"#,
         );
     }
 
