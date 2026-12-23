@@ -920,3 +920,26 @@ jobs:
             ${label_args[@]+"${label_args[@]}"} \
             dist/sunrise-macos-arm64.zip dist/sdk.json dist/SHA256SUMS dist/SHA256SUMS.sig dist/SHA256SUMS.v2.sig
           echo "### Attached macOS game archive + updated sdk.json to $TAG (release $RELEASE_ID) and re-signed" >> "$GITHUB_STEP_SUMMARY"
+
+  # Refreshes the signed release index (release-index.yml), also after a failure: a half-finished job may have changed public releases.
+  release-index:
+    needs: [attach-sdk, attach-game]
+    if: always() && (needs.attach-sdk.result != 'skipped' || needs.attach-game.result != 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write  # repository_dispatch
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_PAUSED: 'false'
+        # Never fails the release it follows. release-index.yml also refreshes daily, but not while releases are paused.
+        run: |
+          for wait in 0 5 20 60; do
+            sleep "$wait"
+            if gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=release-index -f "client_payload[allow_paused]=$ALLOW_PAUSED"; then
+              exit 0
+            fi
+          done
+          echo "::error::the release index was not refreshed: run release-index.yml by hand (allow_paused while releases are paused)"
+          echo "### The release index was not refreshed: run release-index.yml by hand (allow_paused while releases are paused)" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,210 @@
+name: release index
+# The only writer of the signed `release-index` release, which launchers and the site read instead of listing releases: every run rebuilds it from the live releases.
+on:
+  repository_dispatch:
+    types: [release-index]
+  schedule:
+    - cron: '17 5 * * *'
+  release:
+    types: [published, deleted, unpublished, edited]
+  workflow_dispatch:
+    inputs:
+      allow_paused:
+        description: Refresh even while RELEASES_PAUSED is 1
+        type: boolean
+        default: false
+      dry_run:
+        description: Build and sign with a throwaway key, publish nothing
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  # A relay run has its own group, so it never waits for or replaces a refresh.
+  group: ${{ github.event_name == 'release' && format('release-index-relay-{0}', github.run_id) || 'release-index' }}
+  cancel-in-progress: false
+  queue: max
+defaults:
+  run:
+    shell: bash
+jobs:
+  # A `release` event runs on the release's tag, which the `release` environment refuses, so it starts a run on main.
+  relay:
+    # Not for the index's own release: that would loop.
+    if: github.event_name == 'release' && github.event.release.tag_name != 'release-index'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write  # repository_dispatch
+    steps:
+      - name: Start a refresh on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
+        run: |
+          if [[ "$RELEASES_PAUSED" == 1 ]]; then
+            echo "::warning::RELEASES_PAUSED=1: the release index is not refreshed for this change"
+            exit 0
+          fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=release-index
+
+  authorize:
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.authorize.outputs.run }}
+      publish: ${{ steps.authorize.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: tools/ci/release_index.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: authorize
+        env:
+          EVENT: ${{ github.event_name }}
+          RELEASES_PAUSED: ${{ vars.RELEASES_PAUSED }}
+          ALLOW_PAUSED: ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.allow_paused || inputs.allow_paused }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: python3 tools/ci/release_index.py authorize
+      - name: Say why nothing is refreshed
+        if: steps.authorize.outputs.run != 'true'
+        run: 'echo "### Release index not refreshed: RELEASES_PAUSED=1" >> "$GITHUB_STEP_SUMMARY"'
+
+  build:
+    needs: authorize
+    if: needs.authorize.outputs.run == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.build.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            tools/ci
+            tools/release_train.py
+            crates/sunrise-core/src/version.rs
+            crates/sunrise-release-sign/release-keys.txt
+            crates/sunrise-mod-package/src/sdk/package-format
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/ci/release_index.py build dist
+      - name: Say that the index is unchanged
+        if: steps.build.outputs.changed != 'true'
+        run: echo "### Release index unchanged, nothing to publish" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: steps.build.outputs.changed == 'true'
+        with:
+          name: release-index
+          path: dist/release-index.json
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  # The only job with the release signing key. It checks out nothing but the signer.
+  sign:
+    needs: [authorize, build]
+    if: needs.build.outputs.changed == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    environment: ${{ needs.authorize.outputs.publish == 'true' && 'release' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tools/ci/release_index.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-index
+          path: dist
+      - name: Sign the index
+        env:
+          RELEASE_SIGNING_KEY: ${{ needs.authorize.outputs.publish == 'true' && secrets.RELEASE_SIGNING_KEY || '' }}
+          RELEASE_SIGNING_KEY_NEXT: ${{ needs.authorize.outputs.publish == 'true' && secrets.RELEASE_SIGNING_KEY_NEXT || '' }}
+          EPHEMERAL: ${{ needs.authorize.outputs.publish != 'true' && 'yes' || '' }}
+        run: python3 tools/ci/release_index.py sign dist/release-index.json ${EPHEMERAL:+--ephemeral}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-index-signature
+          path: dist/release-index.json.sig
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: needs.authorize.outputs.publish != 'true'
+        with:
+          name: release-index-ephemeral.pub
+          path: dist/ephemeral.pub
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  publish:
+    needs: [authorize, build, sign]
+    if: needs.authorize.outputs.publish == 'true' && needs.sign.result == 'success' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write  # the release-index release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            tools/ci
+            tools/release_train.py
+            crates/sunrise-core/src/version.rs
+            crates/sunrise-release-sign/release-keys.txt
+            crates/sunrise-mod-package/src/sdk/package-format
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-index
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-index-signature
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/ci/release_index.py publish dist/release-index.json
+
+  # A dry run ends here: the throwaway signature is checked and nothing is published.
+  dry-run:
+    needs: [authorize, build, sign]
+    if: needs.authorize.outputs.publish != 'true' && needs.sign.result == 'success' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            tools/ci
+            tools/release_train.py
+            crates/sunrise-core/src/version.rs
+            crates/sunrise-release-sign/release-keys.txt
+            crates/sunrise-mod-package/src/sdk/package-format
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: release-index*
+          merge-multiple: true
+      - run: |
+          python3 tools/ci/release_index.py verify dist/release-index.json --key "$(cat dist/ephemeral.pub)"
+          echo "### Dry run: a release index of $(stat -c %s dist/release-index.json) bytes, signed with a throwaway key, not published" >> "$GITHUB_STEP_SUMMARY"
