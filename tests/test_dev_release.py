@@ -140,7 +140,7 @@ class ReleaseDevTests(unittest.TestCase):
         self.assertEqual(reuse["name"], "Reuse the merged head's passed gate")
         self.assertEqual(reuse["if"], "github.event_name == 'push' && github.ref == 'refs/heads/main'")
         promote = load("promote-dev.yml")
-        self.assertEqual(list(promote["jobs"]), ["resolve", "promote", "book"])
+        self.assertEqual(list(promote["jobs"]), ["resolve", "promote", "book", "release-index"])
         resolve_run = promote["jobs"]["resolve"]["steps"][-1]["run"]
         self.assertIn("authorize \\\n", resolve_run)
         self.assertIn("--publish-kind dev --dry-run false --require-publish", resolve_run)
