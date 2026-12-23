@@ -4319,7 +4319,10 @@ mod tests {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         };
-        assert_eq!(sent_category("mymod:craft_default").as_deref(), Some("misc"));
+        assert_eq!(
+            sent_category("mymod:craft_default").as_deref(),
+            Some("misc")
+        );
         assert_eq!(
             sent_category("mymod:craft_building").as_deref(),
             Some("building")
@@ -4351,8 +4354,7 @@ mod tests {
             Some("building")
         );
         assert_eq!(
-            client_json_category("minecraft:campfire_cooking", "mymod:campfire_default")
-                .as_deref(),
+            client_json_category("minecraft:campfire_cooking", "mymod:campfire_default").as_deref(),
             Some("misc")
         );
         assert_eq!(
@@ -4362,12 +4364,7 @@ mod tests {
 
         // The game's own recipe book keeps its existing category assignments.
         let book = crate::recipe_book::Book::build(&server, &items);
-        let book_cat = |id: &str| {
-            book.entries
-                .iter()
-                .find(|e| e.id == id)
-                .map(|e| e.category)
-        };
+        let book_cat = |id: &str| book.entries.iter().find(|e| e.id == id).map(|e| e.category);
         assert_eq!(
             book_cat("mymod:craft_default"),
             Some(crate::recipe_book::Category::CraftingMisc)
