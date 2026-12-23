@@ -268,7 +268,7 @@ fn a_mod_chooses_a_new_content_signs_text() {
                     std::sync::Arc::new(sunrise_level::chunk::Chunk::empty(0, 0)),
                 );
                 assert!(game.run_command(lp, "forceload add 0 0 15 15"));
-                assert!(game.run_command(lp, "fill 2 63 2 13 63 2 stone"));
+                assert!(game.run_command(lp, "fill 2 63 2 9 63 2 stone"));
                 assert!(game.run_command(
                     lp,
                     r#"setblock 2 64 2 sign_text:plain{front_text:{messages:["Cmd","","",""]}}"#,
@@ -336,174 +336,43 @@ fn a_mod_chooses_a_new_content_signs_text() {
                     ((15, false, line(&["Oak"])), (15, false, line(&[])))
                 );
 
-                // Placing from a sign item whose components remove a side (`!minecraft:sign_text_front`)
-                // or whose `minecraft:block_entity_data` carries an unreadable side keeps content-sign
-                // defaults (before `canonical()` turns unreadable sides black), while vanilla stays black.
-                let mut bad_bed_item = sunrise_items::items::ItemStack::new(PLAIN, 1);
-                bad_bed_item.data_mut().set_other(
-                    "minecraft:block_entity_data",
-                    Some(sunrise_core::nbt::Tag::compound([
-                        (
-                            "id",
-                            sunrise_core::nbt::Tag::String("minecraft:sign".into()),
-                        ),
-                        (
-                            "front_text",
-                            sunrise_core::nbt::Tag::compound([(
-                                "messages",
-                                sunrise_core::nbt::Tag::String("bad".into()),
-                            )]),
-                        ),
-                    ])),
+                // Placing a sign item with `minecraft:sign_text_front` (no colour) and no
+                // `minecraft:sign_text_back` preserves Java 26.3 component semantics: the given
+                // side without a colour is black, while the missing side keeps the content sign's
+                // declared default text (and stays black on vanilla signs).
+                let mut front_comp_item = sunrise_items::items::ItemStack::new(PLAIN, 1);
+                front_comp_item.data_mut().set_other(
+                    "minecraft:sign_text_front",
+                    Some(side_compound("Item front")),
                 );
                 assert!(game.run_command(lp, "setblock 8 64 2 sign_text:plain"));
                 assert_eq!(
-                    game.apply_placed_item_common(lp, [8, 64, 2], &bad_bed_item, true),
-                    Some(true)
+                    game.apply_placed_item_common(lp, [8, 64, 2], &front_comp_item, false),
+                    Some(false)
                 );
                 assert_eq!(
                     text(&sign_of(
                         lp.common.lv.world.block_entities.get(&(8, 64, 2)).cloned()
                     )),
-                    declared
+                    ((15, false, line(&["Item front"])), (3, true, line(&[])))
                 );
 
-                let mut removed_front_item = sunrise_items::items::ItemStack::new(BOARD, 1);
-                removed_front_item.data_mut().set_other(
-                    "!minecraft:sign_text_front",
-                    Some(sunrise_core::nbt::Tag::Compound(Default::default())),
+                let mut vanilla_front_comp =
+                    sunrise_items::items::ItemStack::new("minecraft:oak_sign", 1);
+                vanilla_front_comp.data_mut().set_other(
+                    "minecraft:sign_text_front",
+                    Some(side_compound("Item front")),
                 );
-                assert!(game.run_command(
-                    lp,
-                    r#"setblock 9 64 2 sign_text:board{front_text:{messages:["Old","","",""],color:"blue"},back_text:{messages:["Kept","","",""],color:"green"}}"#,
-                ));
+                assert!(game.run_command(lp, "setblock 9 64 2 minecraft:oak_sign"));
                 assert_eq!(
-                    game.apply_placed_item_common(lp, [9, 64, 2], &removed_front_item, true),
+                    game.apply_placed_item_common(lp, [9, 64, 2], &vanilla_front_comp, false),
                     Some(false)
                 );
                 assert_eq!(
                     text(&sign_of(
                         lp.common.lv.world.block_entities.get(&(9, 64, 2)).cloned()
                     )),
-                    (
-                        (14, true, line(&["Welcome", "to", "Ruby"])),
-                        (13, false, line(&["Kept"]))
-                    )
-                );
-
-                let mut vanilla_removed =
-                    sunrise_items::items::ItemStack::new("minecraft:oak_sign", 1);
-                vanilla_removed.data_mut().set_other(
-                    "!minecraft:sign_text_front",
-                    Some(sunrise_core::nbt::Tag::Compound(Default::default())),
-                );
-                assert!(game.run_command(
-                    lp,
-                    r#"setblock 10 64 2 minecraft:oak_sign{front_text:{messages:["Old","","",""],color:"blue"},back_text:{messages:["Kept","","",""],color:"green"}}"#,
-                ));
-                assert_eq!(
-                    game.apply_placed_item_common(lp, [10, 64, 2], &vanilla_removed, true),
-                    Some(false)
-                );
-                assert_eq!(
-                    text(&sign_of(
-                        lp.common.lv.world.block_entities.get(&(10, 64, 2)).cloned()
-                    )),
-                    ((15, false, line(&[])), (13, false, line(&["Kept"])))
-                );
-
-                // Partial `block_entity_data` (e.g. `front_text:{color:"red"}` without `messages`)
-                // merges over the placed sign's existing side into a readable side and must NOT be
-                // discarded as unreadable.
-                let mut partial_red_bed = sunrise_items::items::ItemStack::new(PLAIN, 1);
-                partial_red_bed.data_mut().set_other(
-                    "minecraft:block_entity_data",
-                    Some(sunrise_core::nbt::Tag::compound([
-                        (
-                            "id",
-                            sunrise_core::nbt::Tag::String("minecraft:sign".into()),
-                        ),
-                        (
-                            "front_text",
-                            sunrise_core::nbt::Tag::compound([(
-                                "color",
-                                sunrise_core::nbt::Tag::String("red".into()),
-                            )]),
-                        ),
-                    ])),
-                );
-                assert!(game.run_command(lp, "setblock 11 64 2 sign_text:plain"));
-                assert_eq!(
-                    game.apply_placed_item_common(lp, [11, 64, 2], &partial_red_bed, true),
-                    Some(true)
-                );
-                assert_eq!(
-                    text(&sign_of(
-                        lp.common.lv.world.block_entities.get(&(11, 64, 2)).cloned()
-                    )),
-                    ((14, true, line(&[])), (3, true, line(&[])))
-                );
-
-                let mut partial_blue_board = sunrise_items::items::ItemStack::new(BOARD, 1);
-                partial_blue_board.data_mut().set_other(
-                    "minecraft:block_entity_data",
-                    Some(sunrise_core::nbt::Tag::compound([
-                        (
-                            "id",
-                            sunrise_core::nbt::Tag::String("minecraft:sign".into()),
-                        ),
-                        (
-                            "front_text",
-                            sunrise_core::nbt::Tag::compound([(
-                                "color",
-                                sunrise_core::nbt::Tag::String("blue".into()),
-                            )]),
-                        ),
-                    ])),
-                );
-                assert!(game.run_command(lp, "setblock 12 64 2 sign_text:board"));
-                assert_eq!(
-                    game.apply_placed_item_common(lp, [12, 64, 2], &partial_blue_board, true),
-                    Some(true)
-                );
-                assert_eq!(
-                    text(&sign_of(
-                        lp.common.lv.world.block_entities.get(&(12, 64, 2)).cloned()
-                    )),
-                    (
-                        (11, true, line(&["Welcome", "to", "Ruby"])),
-                        (0, false, line(&["Back"]))
-                    )
-                );
-
-                let mut vanilla_partial_red =
-                    sunrise_items::items::ItemStack::new("minecraft:oak_sign", 1);
-                vanilla_partial_red.data_mut().set_other(
-                    "minecraft:block_entity_data",
-                    Some(sunrise_core::nbt::Tag::compound([
-                        (
-                            "id",
-                            sunrise_core::nbt::Tag::String("minecraft:sign".into()),
-                        ),
-                        (
-                            "front_text",
-                            sunrise_core::nbt::Tag::compound([(
-                                "color",
-                                sunrise_core::nbt::Tag::String("red".into()),
-                            )]),
-                        ),
-                    ])),
-                );
-                assert!(game.run_command(lp, "setblock 13 64 2 minecraft:oak_sign"));
-                assert_eq!(
-                    game.apply_placed_item_common(lp, [13, 64, 2], &vanilla_partial_red, true),
-                    Some(true)
-                );
-                assert_eq!(
-                    text(&sign_of(
-                        lp.common.lv.world.block_entities.get(&(13, 64, 2)).cloned()
-                    )),
-                    ((14, false, line(&[])), (15, false, line(&[])))
+                    ((15, false, line(&["Item front"])), (15, false, line(&[])))
                 );
 
                 // Chunk decode -> encode -> decode round-trip with unreadable sides:

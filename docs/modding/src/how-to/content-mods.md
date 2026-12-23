@@ -558,12 +558,11 @@ sign, so an answer read from the mod's settings can differ between two placement
 `sign_text_color` and `sign_text_glow` apply. As a Sunrise content-sign-only contract, when a content sign that
 declares custom text or registers `sign_default_text` is loaded with a missing or unreadable `front_text` or
 `back_text` side, any present readable side keeps its loaded text while only the missing or unreadable side falls back
-to the sign's default text: live level loads (`/setblock`, `/data`, live structure placement, placing a sign item with
-removed/unreadable text components or `block_entity_data`, and client `BlockEntityData`) consult `sign_default_text`
-first and then the declared colour/glow, whereas chunk loads and worldgen structure promotion do not call
-`sign_default_text` and fall back only to the statically declared `sign_text_color` and `sign_text_glow`. Vanilla
-`minecraft:` signs and ordinary content signs without declared text or a hook are never affected and keep
-`SignText.EMPTY` on missing or unreadable sides.
+to the sign's default text: live level loads (`/setblock`, `/data`, live structure placement, and client
+`BlockEntityData`) consult `sign_default_text` first and then the declared colour/glow, whereas chunk loads and
+worldgen structure promotion do not call `sign_default_text` and fall back only to the statically declared
+`sign_text_color` and `sign_text_glow`. Vanilla `minecraft:` signs and ordinary content signs without declared text
+or a hook are never affected and keep `SignText.EMPTY` on missing or unreadable sides.
 
 A block can override its targeting outline with `shapes`. The declared outline also controls render
 solidity, face occlusion and default lighting: an occluding full cube is solid and blocks light; a partial

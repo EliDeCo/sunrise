@@ -6,7 +6,7 @@ pub trait Hooks {
     /// block entity is created in a live level by a placement, a command or any level
     /// write, and for any missing or unreadable `front_text`/`back_text` side when a
     /// content sign is loaded in a live level (by a command, live structure placement,
-    /// item `block_entity_data` / components, or client `BlockEntityData`). `state` is
+    /// or client `BlockEntityData`). `state` is
     /// the sign's placed state. Put `Some(SignDefaultText)` in `answer` to give the
     /// front and back text (colour, glow and lines); left empty, the block's declared
     /// `sign_text_color` and `sign_text_glow` apply (black and unlit when it declares
