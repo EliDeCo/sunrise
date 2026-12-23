@@ -29,10 +29,11 @@ within-section insertion ordering is a separate engine correction.
 ## Entity events of a thrown type
 
 `handle_entity_event` is vanilla's `Entity.handleEntityEvent` for a content mod's thrown
-projectile, on the client. Attach an `EntityPart` to the thrown type, draw from `event.random`,
-take item crumbs from `host.item_particle_options` and spawn each with `host.add_particle`.
-`Flow::Cancel` takes the event: event 3's eight crumbs at rest are not spawned. `Flow::Continue`
-leaves the game's handling.
+projectile, on the client. Attach an `EntityPart` to the thrown type, draw from `event.random`
+(the entity's own random stream, leaving `ClientLevel.random` untouched), take item crumbs from
+`host.item_particle_options` and spawn each with `host.add_particle`. `Flow::Cancel` takes the
+event: event 3's eight crumbs at rest are not spawned. `Flow::Continue` leaves the game's
+handling.
 
 ```rust,ignore
 fn handle_entity_event(&self, event: &mut HandleEntityEventEvent<'_>) -> Flow {

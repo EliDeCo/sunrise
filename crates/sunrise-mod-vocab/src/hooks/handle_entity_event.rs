@@ -6,8 +6,8 @@ pub trait Hooks {
     /// projectile broke) for one this client holds. Only parts attached to that thrown type are
     /// asked, in dependency order; other entity types hear nothing. `event.id` is the event byte.
     /// `event.stack` is the item it is drawn as (`ThrowableItemProjectile.getItem`), `None` when
-    /// empty. `event.random` is the level's random (`ClientLevel.random`), lent as
-    /// `animate_tick`'s. `event.subject` is an
+    /// empty. `event.random` is the entity's own random (`Entity.random`), leaving
+    /// `ClientLevel.random` untouched. `event.subject` is an
     /// [`EntityClientScope`](mod_api::EntityClientScope): `with_view` lends the live
     /// [`EntityClientView`](mod_api::EntityClientView) (its position), and `host()` borrows
     /// `&mut dyn ClientHost` sequentially: take item crumbs from `item_particle_options` and

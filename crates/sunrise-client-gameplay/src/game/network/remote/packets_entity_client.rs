@@ -1456,19 +1456,62 @@ mod thrown_entity_event_tests {
                         };
                         game.add_entity_of_kind(lp, packet, kind);
                     }
-                    let mut send = |id, event| {
+                    let send = |game: &mut crate::game::ClientGame<'_>,
+                                lp: &mut crate::game::ClientTurn,
+                                id: i32,
+                                event: i8| {
                         crumbs.lock().unwrap().clear();
                         game.handle_packet(lp, C::EntityEvent(play::EntityEvent { id, event }))
                             .unwrap();
                         std::mem::take(&mut *crumbs.lock().unwrap())
                     };
 
-                    let scattered = send(31, 3);
-                    assert_eq!(scattered.len(), 12, "the part's crumbs replace the game's");
-                    assert!(scattered.iter().all(|v| *v != [0.0; 3]));
-                    assert_eq!(send(32, 3), [[0.0; 3]; 8], "a declined event 3");
-                    assert_eq!(send(33, 3), [[0.0; 3]; 8], "a type with no part");
-                    assert!(send(31, -56).is_empty());
+                    let bolt_key = game.client.replicas.key_by_wire_i32(31).unwrap();
+                    let seed = 0x5EED_CAFE_1234_5678i64;
+                    {
+                        use sunrise_core::random::RandomSource as _;
+                        game.client
+                            .replica_store
+                            .random_mut(bolt_key)
+                            .unwrap()
+                            .set_seed(seed);
+                    }
+                    let mut expected_rng = sunrise_core::random::LegacyRandom::new(seed);
+                    let expected_crumbs: Vec<[f64; 3]> = {
+                        use sunrise_core::random::RandomSource as _;
+                        (0..12)
+                            .map(|_| {
+                                std::array::from_fn(|_| {
+                                    (f64::from(expected_rng.next_float()) - 0.5) * 0.2
+                                })
+                            })
+                            .collect()
+                    };
+
+                    let level_rng_before =
+                        <(u64, Option<f64>)>::from(&*game.client.particles.0.level_random());
+                    let scattered = send(game, lp, 31, 3);
+                    assert_eq!(
+                        scattered, expected_crumbs,
+                        "the part's 12 crumbs draw from the replica's Entity.random"
+                    );
+                    assert_eq!(
+                        game.client
+                            .replica_store
+                            .random_mut(bolt_key)
+                            .unwrap()
+                            .state(),
+                        expected_rng.state(),
+                        "replica Entity.random advances with the 36 draws"
+                    );
+                    assert_eq!(
+                        <(u64, Option<f64>)>::from(&*game.client.particles.0.level_random()),
+                        level_rng_before,
+                        "entity event random must not advance ClientLevel.random"
+                    );
+                    assert_eq!(send(game, lp, 32, 3), [[0.0; 3]; 8], "a declined event 3");
+                    assert_eq!(send(game, lp, 33, 3), [[0.0; 3]; 8], "a type with no part");
+                    assert!(send(game, lp, 31, -56).is_empty());
                 });
             });
         });

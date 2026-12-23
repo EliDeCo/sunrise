@@ -23,20 +23,29 @@ impl crate::game::ClientGame<'_> {
             .get(key)
             .and_then(|pr| pr.drawn_item())
             .and_then(|stack| stack.try_into_api().ok());
+        // Match Java's `Entity.random` (`ColdBase.random` on the replica) rather than
+        // advancing `ClientLevel.random`.
+        let Some(mut random) = self.client.replica_store.random_mut(key).cloned() else {
+            log::warn!("handle_entity_event: replica {key:?} missing from replica_store");
+            return false;
+        };
         let mut handled = false;
-        self.lend_client_level_random(|g, random| {
+        {
             let mut access = ClientPickEntityAccess {
-                at: crate::game::client_side::ClientAt { g, lp },
+                at: crate::game::client_side::ClientAt { g: self, lp },
                 subject,
             };
             native_handle_entity_event(mod_api::__private::HandleEntityEventCall {
                 subject: mod_api::EntityClientScope::new(&mut access),
                 id,
                 stack: stack.as_ref(),
-                random,
+                random: &mut mod_api::__private::BorrowedRandom(&mut random),
                 handled: &mut handled,
             });
-        });
+        }
+        if let Some(slot) = self.client.replica_store.random_mut(key) {
+            *slot = random;
+        }
         handled
     }
 }
